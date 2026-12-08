@@ -21,7 +21,7 @@ cbuffer CanvasView : register(b0) {
     uint2 regionSize;  // tiles in the page table, row by row
     uint level;        // the view's level: its texels span 2^level canvas units
     uint filter;       // kFilter* in tile.ps.hlsl
-    uint selection;    // 1: the page table goes on with the selection's level-0 mask cells, outlined
+    uint selection;    // 0: none; 1..8: the page table goes on with the selection's level-0 mask cells, outlined at phase selection - 1
 };
 
 // The cell drawn at each tile of the region, kTileAtlasCellInvalid where nothing is; then, with `selection`, the

@@ -301,6 +301,7 @@ struct AppState {
     float pointerTiltX;
     float pointerTiltY;
     KeyMod keyMods;         // as of the last key event
+    std::uint8_t selectionDash; // the selection outline's 8-pixel dash phase, [0, 7]
     bool spaceDown;
     bool busy;              // AppBusy as of the last update: every window with a canvas presents each vsync
     bool modal;             // a dialog is up: its message loop still delivers events, which are dropped
@@ -316,6 +317,9 @@ extern AppState gAppState;
 void AppWindowFrame(Window window) noexcept;
 // Once per main loop iteration, outside any submit: runs the actions the UI picked.
 [[nodiscard]] Result<void> AppUpdate() noexcept;
+// Milliseconds until the next timed update (such as the selection outline's dash step), or std::nullopt when none is
+// active and the main loop can wait indefinitely for input.
+[[nodiscard]] std::optional<std::uint32_t> AppWaitTimeoutMs() noexcept;
 void AppTerminate() noexcept;
 
 // The view the keyboard, menus and panels act on: the active tab of the window's focused pane; kCanvasViewInvalid when

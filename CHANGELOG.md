@@ -5,6 +5,39 @@ All notable changes to Midori are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-08
+
+### Added
+
+- Selection
+  - Holding `Alt` while moving a selection transform locks translation to the view's horizontal or vertical axis
+    (respecting view rotation).
+  - Holding `Alt` while scaling a selection transform snaps scale to multiples of 50% (50%, 100%, 150%, 200%, ...)
+    and powers of two below 50% (25%, 12.5%, ...). Pressing or releasing `Alt` or `Shift` mid-drag updates the move,
+    scale or rotation immediately.
+
+### Changed
+
+- Selection
+  - `Alt` now snaps transform rotation to 15° (replacing `Shift`), matching navigation and brush adjustment.
+  - Distorting a transform handle (moving a corner or edge alone) moved from `Alt + drag` to `Ctrl + drag` in
+    transform mode (leaving `Ctrl`-held quick-transform on scale).
+
+## [0.2.11] - 2026-11-26
+
+### Changed
+
+- Selection
+  - *Off-theme:* The selection outline's 8-pixel black-and-white dashes now march along the edge at one pixel every
+    100 ms, waking the main loop only on each step while a selection outline is shown.
+
+### Fixed
+
+- Layers
+  - Hiding a layer or folder with more than 64 visible tiles only hid the first 64 tiles (`kCompositesPerUpdate`),
+    leaving the remaining tiles visible on screen because hidden layers still queued composite requests for positions
+    whose root composite tile had already been deleted.
+
 ## [0.2.10] - 2026-11-25
 
 ### Added

@@ -154,8 +154,8 @@ float4 CanvasColor(float2 canvas) {
     return color;
 }
 
-// The selection's outline as Photoshop draws it: one pixel wide on its inner side, still dashes of 4 black and 4 white
-// pixels running along the edge.
+// The selection's outline as Photoshop draws it: one pixel wide on its inner side, dashes of 4 black and 4 white
+// pixels marching along the edge.
 float4 PSMain(float4 position : SV_Position) : SV_Target {
     const float2 canvas =
         float2(dot(pixelToCanvasX, position.xy), dot(pixelToCanvasY, position.xy)) + canvasOffset;
@@ -165,8 +165,8 @@ float4 PSMain(float4 position : SV_Position) : SV_Target {
         const bool across = SelectionAt(canvas + down) < 0.5 || SelectionAt(canvas - down) < 0.5;
         const bool along = SelectionAt(canvas + right) < 0.5 || SelectionAt(canvas - right) < 0.5;
         if (across || along) {
-            // A horizontal edge dashes along x, a vertical one along y.
-            const uint dash = uint(across ? position.x : position.y) / 4;
+            // A horizontal edge dashes along x, a vertical one along y; selection - 1 is the phase in [0, 7].
+            const uint dash = (uint(across ? position.x : position.y) + 8 - (selection - 1)) / 4;
             return (dash & 1) != 0 ? float4(1.0, 1.0, 1.0, 1.0) : float4(0.0, 0.0, 0.0, 1.0);
         }
     }

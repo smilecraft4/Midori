@@ -78,8 +78,9 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE /*hPrevInstance
         std::array<HANDLE, kWindowMax> handles{};
         std::array<Window, kWindowMax> windows{};
         const DWORD count = GraphicsFrameWaitables(handles, windows);
+        const DWORD timeout = AppWaitTimeoutMs().value_or(INFINITE);
         DWORD wait = WAIT_FAILED;
-        wait = MsgWaitForMultipleObjectsEx(count, handles.data(), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        wait = MsgWaitForMultipleObjectsEx(count, handles.data(), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if (wait == WAIT_FAILED) {
             MIDORI_LOG_ERROR("MsgWaitForMultipleObjectsEx failed: {}", GetLastError());
             exitCode = 1;

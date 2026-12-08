@@ -49,6 +49,8 @@ constexpr float kRotateSnap = std::numbers::pi_v<float> / 12.0f; // 15 degrees
 constexpr float kWheelZoomNotches = 4.0f;
 // Wheel notches and zoom keys this close after the last one join its navigation history step.
 constexpr std::chrono::milliseconds kViewStepMerge{600};
+// One pixel of the selection outline's 8-pixel dash cycle.
+constexpr std::chrono::milliseconds kSelectionDashStep{100};
 // brush.larger and brush.smaller multiply or divide the size by it.
 constexpr float kBrushSizeStep = 1.25f;
 // How often, at most, a modified canvas is written to the recovery folder.
@@ -619,8 +621,7 @@ void TilesMarkVisible() noexcept {
                 tile.visibleFrame = frame;
             }
             if (layer != root) {
-                if (mip == 0 && !HasAnyFlag(tile.flags, TileFlags::Composite)
-                    && canvas.layerHeights[layer] != kLayerInvalid) {
+                if (mip == 0 && !HasAnyFlag(tile.flags, TileFlags::Composite) && LayerShown(canvas, layer)) {
                     canvas.compositeWants.push_back(CompositeWant{.gridPos = TileGridPosKey(tile.key), .level = level});
                 }
                 continue;
@@ -1483,6 +1484,7 @@ void BrushOpacitySet(std::uint32_t percent) noexcept {
 // Around a transform's handles, in DIPs.
 constexpr float kTransformHandleReachDips = 8.0f;
 constexpr double kTransformRotationSnap = std::numbers::pi / 12.0;
+constexpr double kTransformScaleSnap = 0.5;
 // Keeps a scale from flattening the box, which could not be turned back.
 constexpr double kTransformScaleMin = 1e-3;
 // Over the lifted box, the smallest divisor of a distortion against the largest: what one texel may grow to.
@@ -1625,11 +1627,13 @@ struct TransformHit {
     std::int8_t handleY;
 };
 
-// A handle within reach of the pointer scales, or with Alt moves alone; else inside the box moves and outside turns.
+// A handle within reach of the pointer scales, or with Ctrl in transform mode moves alone; else inside the box moves
+// and outside turns.
 [[nodiscard]] TransformHit TransformHitTest(const TransformBox& box, CanvasPoint point) noexcept {
     const double reach =
         kTransformHandleReachDips / std::max(std::abs(gAppState.canvasViews[box.view].viewport.zoomX), 1e-6f);
-    const bool alt = HasAnyFlag(gAppState.keyMods, KeyMod::Alt);
+    const bool distort =
+        AppTransforming() && !gAppState.transform.held && HasAnyFlag(gAppState.keyMods, KeyMod::Ctrl);
     for (std::int8_t y = -1; y <= 1; ++y) {
         for (std::int8_t x = -1; x <= 1; ++x) {
             if (x == 0 && y == 0) {
@@ -1638,7 +1642,7 @@ struct TransformHit {
             const CanvasPoint handle = TransformPoint(box.transform, box.source, x, y);
             if (std::hypot(point.x - handle.x, point.y - handle.y) <= reach) {
                 return TransformHit{
-                    .drag = alt ? TransformDrag::Distort : TransformDrag::Scale, .handleX = x, .handleY = y};
+                    .drag = distort ? TransformDrag::Distort : TransformDrag::Scale, .handleX = x, .handleY = y};
             }
         }
     }
@@ -1698,9 +1702,22 @@ struct TransformHit {
     return WindowCursor::Arrow;
 }
 
-// The drag from its start to `point`. A move snaps to whole texels. Scaling keeps the opposite handle in place, and
-// with Shift on a corner the box's proportions; Shift snaps a turn to 15 degrees. A handle moved alone takes its
-// corner, or the two of its edge, with the pointer while the others stay.
+// Nearest multiple of 50% at or above 50%, else nearest power of two (25%, 12.5%, ...), keeping the sign.
+[[nodiscard]] double TransformScaleSnap(double scale) noexcept {
+    const double abs = std::abs(scale);
+    if (abs < kTransformScaleMin) {
+        return std::copysign(kTransformScaleMin, scale);
+    }
+    const double snapped = abs >= kTransformScaleSnap
+                             ? std::round(abs / kTransformScaleSnap) * kTransformScaleSnap
+                             : std::exp2(std::round(std::log2(abs)));
+    return std::copysign(std::max(snapped, kTransformScaleMin), scale);
+}
+
+// The drag from its start to `point`. A move snaps to whole texels, and with Alt locks to the view's horizontal or
+// vertical axis. Scaling keeps the opposite handle in place, and with Shift on a corner the box's proportions; Alt
+// snaps scaling to 50% steps (powers of two below) and turning to 15 degrees. A handle moved alone takes its corner,
+// or the two of its edge, with the pointer while the others stay.
 void TransformDragTo(CanvasPoint point) noexcept {
     ZoneScopedN("TransformDragTo");
     AppState& app = gAppState;
@@ -1708,6 +1725,7 @@ void TransformDragTo(CanvasPoint point) noexcept {
     const SelectionBounds& source = app.stroke.selectionBefore;
     const TransformParams& start = transform.start;
     const bool shift = HasAnyFlag(app.keyMods, KeyMod::Shift);
+    const bool alt = HasAnyFlag(app.keyMods, KeyMod::Alt);
     const double width = source.maxX - source.minX;
     const double height = source.maxY - source.minY;
     const double hx = transform.handleX;
@@ -1729,15 +1747,32 @@ void TransformDragTo(CanvasPoint point) noexcept {
     };
     TransformParams params = start;
     switch (transform.drag) {
-        case TransformDrag::Move:
+        case TransformDrag::Move: {
+            double dx = point.x - transform.pointerStartX;
+            double dy = point.y - transform.pointerStartY;
+            if (alt) {
+                const double rot = static_cast<double>(app.canvasViews[app.stroke.view].viewport.rot);
+                const double vc = std::cos(rot);
+                const double vs = std::sin(rot);
+                const double vx = (dx * vc) - (dy * vs);
+                const double vy = (dx * vs) + (dy * vc);
+                if (std::abs(vx) >= std::abs(vy)) {
+                    dx = vx * vc;
+                    dy = -vx * vs;
+                } else {
+                    dx = vy * vs;
+                    dy = vy * vc;
+                }
+            }
             // Whole texels: a move alone then lands every texel on one, with nothing resampled.
-            params.offsetX = std::round(start.offsetX + point.x - transform.pointerStartX);
-            params.offsetY = std::round(start.offsetY + point.y - transform.pointerStartY);
+            params.offsetX = std::round(start.offsetX + dx);
+            params.offsetY = std::round(start.offsetY + dy);
             break;
+        }
         case TransformDrag::Rotate:
             params.rotation = start.rotation + std::atan2(flatPoint.y - center.y, flatPoint.x - center.x)
                             - std::atan2(flatStart.y - center.y, flatStart.x - center.x);
-            if (shift) {
+            if (alt) {
                 params.rotation = std::round(params.rotation / kTransformRotationSnap) * kTransformRotationSnap;
             }
             break;
@@ -1758,6 +1793,22 @@ void TransformDragTo(CanvasPoint point) noexcept {
                 const double along = ((dx * vx) + (dy * vy)) / ((vx * vx) + (vy * vy));
                 params.scaleX = start.scaleX * along;
                 params.scaleY = start.scaleY * along;
+                if (alt) {
+                    if (std::abs(start.scaleX) >= std::abs(start.scaleY)) {
+                        params.scaleX = TransformScaleSnap(params.scaleX);
+                        params.scaleY = start.scaleY * (params.scaleX / start.scaleX);
+                    } else {
+                        params.scaleY = TransformScaleSnap(params.scaleY);
+                        params.scaleX = start.scaleX * (params.scaleY / start.scaleY);
+                    }
+                }
+            } else if (alt) {
+                if (hx != 0.0) {
+                    params.scaleX = TransformScaleSnap(params.scaleX);
+                }
+                if (hy != 0.0) {
+                    params.scaleY = TransformScaleSnap(params.scaleY);
+                }
             }
             const auto clamp = [](double scale) {
                 return std::abs(scale) < kTransformScaleMin ? std::copysign(kTransformScaleMin, scale) : scale;
@@ -1875,6 +1926,12 @@ void TransformHoldEnd() noexcept {
         }
         case EventType::Key:
             TransformHoldEnd();
+            if (transform.drag == TransformDrag::Move || transform.drag == TransformDrag::Scale
+                || transform.drag == TransformDrag::Rotate) {
+                if (const auto point = CanvasPointUnderPointer(view, 1.0f)) {
+                    TransformDragTo(CanvasPoint{.x = point->x, .y = point->y});
+                }
+            }
             return false;
         case EventType::WindowFocus:
             if (!event.windowFocus.focused) {
@@ -4215,14 +4272,45 @@ Result<void> AppUpdate() noexcept {
     // Otherwise a window presents only after input, see UiWantsFrame, and sleeps in between. A benchmark keeps every
     // frame coming, but is no work: it waits for the rest to be done.
     gAppState.busy = AppBusy(streaming);
-    if (gAppState.busy || gAppState.benchmark.phase != BenchmarkPhase::None) {
-        for (const CanvasViewState& view : gAppState.canvasViews) {
-            if (view.id != kCanvasViewInvalid) {
-                GraphicsWindowRequestFrame(view.window);
-            }
+    const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
+    const auto dash = static_cast<std::uint8_t>((elapsed / kSelectionDashStep) & 7);
+    const bool dashStepped = dash != std::exchange(gAppState.selectionDash, dash);
+    for (const CanvasViewState& view : gAppState.canvasViews) {
+        if (view.id == kCanvasViewInvalid) {
+            continue;
+        }
+        const CanvasState& canvas = gAppState.canvases[view.canvas];
+        const auto transformBox = AppTransformBox(view.window);
+        const bool selectionShown = view.rect.width > 0 && view.rect.height > 0 && canvas.selection != kLayerInvalid
+                                 && !SelectionEmpty(canvas.selectionBounds)
+                                 && (!transformBox || transformBox->view != view.id);
+        if (gAppState.busy || gAppState.benchmark.phase != BenchmarkPhase::None || (dashStepped && selectionShown)) {
+            GraphicsWindowRequestFrame(view.window);
         }
     }
     return {};
+}
+
+std::optional<std::uint32_t> AppWaitTimeoutMs() noexcept {
+    const bool anySelection = std::ranges::any_of(gAppState.canvasViews, [](const CanvasViewState& view) {
+        if (view.id == kCanvasViewInvalid || view.rect.width <= 0 || view.rect.height <= 0) {
+            return false;
+        }
+        const CanvasState& canvas = gAppState.canvases[view.canvas];
+        if (canvas.selection == kLayerInvalid || SelectionEmpty(canvas.selectionBounds)) {
+            return false;
+        }
+        const auto transformBox = AppTransformBox(view.window);
+        return !transformBox || transformBox->view != view.id;
+    });
+    if (!anySelection) {
+        return std::nullopt;
+    }
+    const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
+    const auto steps = elapsed / kSelectionDashStep;
+    const auto remaining = ((steps + 1) * kSelectionDashStep) - elapsed;
+    const auto ms = std::chrono::ceil<std::chrono::milliseconds>(remaining).count();
+    return static_cast<std::uint32_t>(std::max<std::int64_t>(ms, 1));
 }
 
 // The windows still open are destroyed after this, by PlatformTerminate.

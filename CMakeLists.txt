@@ -1,7 +1,7 @@
-cmake_minimum_required(VERSION 3.26)
+﻿cmake_minimum_required(VERSION 3.26)
 
 project(midori
-    VERSION 0.2.10
+    VERSION 0.3.0
     DESCRIPTION "Infinite rasterized painting app"
     LANGUAGES C CXX
 )

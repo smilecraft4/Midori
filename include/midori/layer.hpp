@@ -37,6 +37,19 @@ void LayerCompositesTouch(CanvasState& canvas, TileKey key) noexcept;
 [[nodiscard]] std::vector<Layer> LayersSelected(const CanvasState& canvas) noexcept;
 // Layer ops wait for the canvas's merge, its stroke and its pending undo or redo steps.
 [[nodiscard]] bool LayerOpsBlocked(const CanvasState& canvas) noexcept;
+// In the order, and neither it nor any folder around it is hidden or transparent.
+[[nodiscard]] inline bool LayerShown(const CanvasState& canvas, Layer layer) noexcept {
+    if (layer >= kLayerMax || canvas.layerHeights[layer] == kLayerInvalid) {
+        return false;
+    }
+    for (Layer l = layer; l != kLayerInvalid; l = canvas.layerParents[l]) {
+        if (HasAnyFlag(canvas.layers[l].flags, LayerFlags::Hidden) || canvas.layers[l].opacity <= 0.0f) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // In the order, not a folder, neither hidden nor locked, nor inside a locked folder.
 [[nodiscard]] bool LayerPaintable(const CanvasState& canvas, Layer layer) noexcept;
 

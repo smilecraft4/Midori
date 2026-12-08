@@ -1,9 +1,11 @@
 #include "test.hpp"
 
 #include "midori/canvas.hpp"
+#include "midori/layer.hpp"
 #include "midori/tile.hpp"
 
 #include <array>
+#include <memory>
 
 namespace Midori {
 
@@ -49,6 +51,26 @@ void TestTileKeys(TestContext& t) noexcept {
     MIDORI_CHECK(t, TileLevelForZoom(1.0f) == 0 && TileLevelForZoom(0.5f) == 1 && TileLevelForZoom(0.25f) == 2);
     MIDORI_CHECK(t, TileLevelForZoom(0.5f, -0.5f) == 0 && TileLevelForZoom(0.5f, -1.0f) == 0);
     MIDORI_CHECK(t, TileLevelForZoom(1.0f, 1.0f) == 1 && TileLevelForZoom(0.75f, 0.7f) == 1);
+
+    auto canvas = std::make_unique<CanvasState>();
+    canvas->layerHeights.fill(kLayerInvalid);
+    canvas->layerParents.fill(kLayerInvalid);
+    canvas->layerHeights[0] = 0;
+    canvas->layerParents[0] = 1;
+    canvas->layerHeights[1] = 1;
+    canvas->layerParents[1] = 2;
+    canvas->layerHeights[2] = 2;
+    canvas->layers[1].flags = LayerFlags::Folder;
+    canvas->layers[2].flags = LayerFlags::Folder | LayerFlags::Internal;
+    MIDORI_CHECK(t, LayerShown(*canvas, 0) && !LayerShown(*canvas, 3));
+    canvas->layers[0].flags = LayerFlags::Hidden;
+    MIDORI_CHECK(t, !LayerShown(*canvas, 0));
+    canvas->layers[0].flags = LayerFlags::None;
+    canvas->layers[1].flags = LayerFlags::Folder | LayerFlags::Hidden;
+    MIDORI_CHECK(t, !LayerShown(*canvas, 0));
+    canvas->layers[1].flags = LayerFlags::Folder;
+    canvas->layers[1].opacity = 0.0f;
+    MIDORI_CHECK(t, !LayerShown(*canvas, 0));
 }
 
 void TestAtlasCells(TestContext& t) noexcept {

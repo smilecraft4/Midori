@@ -2095,9 +2095,9 @@ constexpr std::array kHelpTransform = {
     HelpEntry{.keys = Text::GestureDragInside, .action = Text::GestureTransformMove},
     HelpEntry{.keys = Text::GestureDragHandle, .action = Text::GestureTransformScale},
     HelpEntry{.keys = Text::GestureShiftDragCorner, .action = Text::GestureTransformRatio},
-    HelpEntry{.keys = Text::GestureAltDragHandle, .action = Text::GestureTransformDistort},
+    HelpEntry{.keys = Text::GestureCtrlDragHandle, .action = Text::GestureTransformDistort},
     HelpEntry{.keys = Text::GestureDragOutside, .action = Text::GestureTransformRotate},
-    HelpEntry{.keys = Text::GestureShiftDragOutside, .action = Text::GestureTransformSnap},
+    HelpEntry{.keys = Text::GestureAlt, .action = Text::GestureTransformSnap},
 };
 constexpr std::array kHelpStroke = {HelpEntry{.keys = Text::GestureRelease, .action = Text::GestureFinishStroke}};
 constexpr std::array kHelpNavigate = {

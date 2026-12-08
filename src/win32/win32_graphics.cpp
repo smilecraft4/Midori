@@ -89,7 +89,7 @@ struct CanvasViewConstants {
     std::uint32_t regionHeight;
     std::uint32_t level;
     std::uint32_t filter;    // CanvasFilter
-    std::uint32_t selection; // 1: the page table goes on with the selection's mask cells
+    std::uint32_t selection; // 0: none; 1..8: the page table goes on with the selection's mask cells, outlined at phase selection - 1
 };
 constexpr UINT kCanvasViewRootParameter = 0;
 constexpr UINT kPageTableRootParameter = 1;
@@ -1259,16 +1259,15 @@ void RecordTileDownloads() noexcept {
                     const CanvasState& viewCanvas = gAppState.canvases[view.canvas];
                     // A transform's box replaces the outline.
                     const auto transformBox = AppTransformBox(view.window);
-                    constants.selection = viewCanvas.selection != kLayerInvalid
-                                               && !SelectionEmpty(viewCanvas.selectionBounds)
-                                               && (!transformBox || transformBox->view != view.id)
-                                            ? 1
-                                            : 0;
+                    const bool selectionShown = viewCanvas.selection != kLayerInvalid
+                                             && !SelectionEmpty(viewCanvas.selectionBounds)
+                                             && (!transformBox || transformBox->view != view.id);
+                    constants.selection = selectionShown ? 1u + gAppState.selectionDash : 0u;
                     const Color::Srgb bg = viewCanvas.backgroundColor;
                     const float background[4] = {bg.r * bg.a, bg.g * bg.a, bg.b * bg.a, bg.a};
                     state.list->ClearRenderTargetView(rtvs[i], background, 1, &viewRect);
                     const std::size_t entries =
-                        std::size_t{constants.regionWidth} * constants.regionHeight * (constants.selection + 1);
+                        std::size_t{constants.regionWidth} * constants.regionHeight * (selectionShown ? 2 : 1);
                     const bool overflow = pageTableUsed + entries > kPageTableEntriesMax;
                     if (overflow && !std::exchange(state.pageTableOverflow[view.id], true)) {
                         MIDORI_LOG_WARN("canvas view {}: {} tiles in view, past the page table's room", view.id,
