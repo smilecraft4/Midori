@@ -468,6 +468,12 @@ namespace {
     if (const int rc = put(file.metaDbi, Val(tagHuesKey), Val(canvas.tagHues)); rc != MDBX_SUCCESS) {
         return fail("mdbx_put tag hues", rc);
     }
+    const auto exportZonesKey = std::to_underlying(CanvasFileMeta::ExportZones);
+    std::vector<std::byte> exportZonesData = ExportZonesSerialize(canvas.exportZones);
+    const MDBX_val exportZonesVal{.iov_base = exportZonesData.data(), .iov_len = exportZonesData.size()};
+    if (const int rc = put(file.metaDbi, Val(exportZonesKey), exportZonesVal); rc != MDBX_SUCCESS) {
+        return fail("mdbx_put export zones", rc);
+    }
 
     // The layers in the order, and the Deleted ones history can still bring back, with their tiles.
     for (Layer id = 0; id < canvas.largestLayer; ++id) {
@@ -1229,6 +1235,17 @@ Result<Canvas> CanvasOpen(const std::filesystem::path& path) noexcept {
         return fail("tag hues", rc);
     }
     TagIslandsBuild(canvas);
+    const auto exportZonesKey = std::to_underlying(CanvasFileMeta::ExportZones);
+    key = Val(exportZonesKey);
+    if (const int rc = mdbx_get(txn, canvas.file.metaDbi, &key, &value); rc == MDBX_SUCCESS) {
+        const std::span<const std::byte> bytes(static_cast<const std::byte*>(value.iov_base), value.iov_len);
+        if (!ExportZonesDeserialize(bytes, canvas.exportZones)) {
+            return fail("export zones", MDBX_SUCCESS);
+        }
+        canvas.nextExportZoneId = static_cast<std::uint32_t>(canvas.exportZones.size()) + 1;
+    } else if (rc != MDBX_NOTFOUND) {
+        return fail("export zones", rc);
+    }
 
     // Out of the order, only Deleted layers have an entry; with no history left to bring them back, they are purged.
     std::vector<bool> stored(canvas.largestLayer);
@@ -1463,6 +1480,11 @@ void CanvasDestroy(Canvas canvas) noexcept {
     CanvasState& state = gAppState.canvases[canvas];
     if (gAppState.exporting.canvas == canvas) {
         gAppState.exporting = {};
+    }
+    std::erase_if(gAppState.exportQueue, [canvas](const ExportJob& job) { return job.canvas == canvas; });
+    if (const CanvasView dragView = gAppState.exportZoneDrag.view;
+        dragView != kCanvasViewInvalid && gAppState.canvasViews[dragView].canvas == canvas) {
+        gAppState.exportZoneDrag = {};
     }
     // Its jobs use its envs; after them, its slots either have no copy recorded yet, or finish on the GPU orphaned.
     JobsWaitIdle();

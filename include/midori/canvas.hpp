@@ -2,6 +2,7 @@
 
 #include "midori/base.hpp"
 #include "midori/color.hpp"
+#include "midori/export_zone.hpp"
 #include "midori/platform.hpp"
 #include "midori/viewport.hpp"
 #include <array>
@@ -92,6 +93,7 @@ enum struct CanvasFileMeta : std::uint32_t {
     TagNames,    // CanvasState::tagNames, raw, an empty name for a tag that does not exist
     TagTiles,    // CanvasState::tagTiles, raw
     TagHues,     // CanvasState::tagHues, raw; a file without it has the default hues
+    ExportZones, // serialized CanvasState::exportZones; a file without it has none
 };
 
 // Written with a memcpy.
@@ -398,6 +400,8 @@ struct CanvasState {
     std::vector<TagIsland> tagSelectedIslands;
     std::array<std::array<char, kTagNameLenMax>, kTagMax> tagNames;
     std::array<float, kTagMax> tagHues{}; // 0 to 1, shown at a fixed saturation and value
+    std::vector<ExportZone> exportZones;
+    std::uint32_t nextExportZoneId{1};
     LayerMergeState merge;
     SelectionBounds selectionBounds;
     Color::Srgb backgroundColor{.r = 1.0f, .g = 1.0f, .b = 1.0f, .a = 1.0f}; // under every layer, not saved yet

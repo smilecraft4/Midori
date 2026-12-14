@@ -33,6 +33,7 @@ inline bool TestCheckNear(TestContext& t, double actual, double expected, double
 // The tests, one function each, listed in test_main.cpp.
 void TestColor(TestContext& t) noexcept;
 void TestCurve(TestContext& t) noexcept;
+void TestExportZone(TestContext& t) noexcept;
 void TestFuzzy(TestContext& t) noexcept;
 void TestKeymap(TestContext& t) noexcept;
 void TestMdsl(TestContext& t) noexcept;

@@ -1656,6 +1656,10 @@ Result<void> PlatformImageWrite(const std::filesystem::path& path, const Platfor
         }
         return std::unexpected(Error::ImageEncodeFailed);
     }
+    std::error_code ec;
+    if (!path.parent_path().empty()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
     std::filesystem::path temp = path;
     temp += L".tmp";
     bool written = false;
@@ -1666,7 +1670,6 @@ Result<void> PlatformImageWrite(const std::filesystem::path& path, const Platfor
     }
     GlobalUnlock(png);
     GlobalFree(png);
-    std::error_code ec;
     if (written) {
         std::filesystem::rename(temp, path, ec);
     }

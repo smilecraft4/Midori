@@ -36,7 +36,7 @@ constexpr std::array<std::string_view, std::to_underlying(BlendMode::Count_)> kB
     "normal", "multiply", "add", "screen", "normalOkLab", "erase", "min", "max",
 };
 constexpr std::array<std::string_view, 3> kToolShapeNames = {"path", "box", "lasso"};
-constexpr std::array<std::string_view, 4> kToolTargetNames = {"layer", "selection", "tags", "color"};
+constexpr std::array<std::string_view, 5> kToolTargetNames = {"layer", "selection", "tags", "color", "exportZone"};
 constexpr std::array<std::string_view, std::to_underlying(EyedropperSource::Count_)> kEyedropperSourceNames = {
     "canvas",
     "layer",
@@ -503,10 +503,12 @@ void ToolsDefault(ToolsState& tools, const Json& preferences) noexcept {
     tools.library.push_back(ToolMake(4, "Lasso", ToolTarget::Selection, ToolShape::Lasso, BlendMode::Normal, tools));
     tools.library.push_back(ToolMake(5, "Tag", ToolTarget::Tags, ToolShape::Box, BlendMode::Normal, tools));
     tools.library.push_back(ToolMake(6, "Eyedropper", ToolTarget::Color, ToolShape::Path, BlendMode::Normal, tools));
+    tools.library.push_back(
+        ToolMake(7, "Export zone", ToolTarget::ExportZone, ToolShape::Box, BlendMode::Normal, tools));
     tools.slots = {
         ToolbarSlot{.tools = {1}, .id = 1, .last = 1},    ToolbarSlot{.tools = {2}, .id = 2, .last = 2},
         ToolbarSlot{.tools = {3, 4}, .id = 3, .last = 3}, ToolbarSlot{.tools = {5}, .id = 4, .last = 5},
-        ToolbarSlot{.tools = {6}, .id = 5, .last = 6},
+        ToolbarSlot{.tools = {6}, .id = 5, .last = 6},    ToolbarSlot{.tools = {7}, .id = 6, .last = 7},
     };
     tools.current = 1;
     tools.slot = 1;
@@ -586,11 +588,13 @@ Result<Preferences> PreferencesLoad() noexcept {
         Read(*ui, "toolsShown", preferences.ui.toolsShown);
         Read(*ui, "layersShown", preferences.ui.layersShown);
         Read(*ui, "tagsShown", preferences.ui.tagsShown);
+        Read(*ui, "exportZonesShown", preferences.ui.exportZonesShown);
         Read(*ui, "colorShown", preferences.ui.colorShown);
         Read(*ui, "helpShown", preferences.ui.helpShown);
         Read(*ui, "menuBarShown", preferences.ui.menuBarShown);
         Read(*ui, "hidden", preferences.ui.hidden);
         Read(*ui, "tagZoneShown", preferences.ui.tagZoneShown);
+        Read(*ui, "exportZoneFramesShown", preferences.ui.exportZoneFramesShown);
         if (const auto settings = ui->find("imguiSettings"); settings != ui->end() && settings->is_string()) {
             preferences.ui.imguiSettings = settings->get_ref<const std::string&>();
         }
@@ -692,11 +696,13 @@ Result<void> PreferencesSave(const Preferences& preferences) noexcept {
              {"toolsShown", preferences.ui.toolsShown},
              {"layersShown", preferences.ui.layersShown},
              {"tagsShown", preferences.ui.tagsShown},
+             {"exportZonesShown", preferences.ui.exportZonesShown},
              {"colorShown", preferences.ui.colorShown},
              {"helpShown", preferences.ui.helpShown},
              {"menuBarShown", preferences.ui.menuBarShown},
              {"hidden", preferences.ui.hidden},
              {"tagZoneShown", preferences.ui.tagZoneShown},
+             {"exportZoneFramesShown", preferences.ui.exportZoneFramesShown},
              {"imguiSettings", preferences.ui.imguiSettings},
          }},
         {"window", windowJson},

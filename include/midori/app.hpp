@@ -216,7 +216,44 @@ struct ExportState {
     Color::Srgb background;        // under everything, as the canvas shows it; alpha 0 leaves the image transparent
     Canvas canvas{kCanvasInvalid}; // kCanvasInvalid while not exporting
     Window window{kWindowInvalid}; // the one it was asked from, which shows its errors
-    bool masked;                   // times the selection's coverage; else cropped to what is drawn
+    bool masked;                   // times the selection's coverage; else cropped to what is drawn when `crop`
+    bool crop{true};               // false keeps the exact width x height bounds (selection and export zones)
+};
+
+// One queued PNG export, started once `AppState::exporting` finishes (for batch-exporting selected export zones).
+struct ExportJob {
+    std::filesystem::path path;
+    std::int64_t x{};
+    std::int64_t y{};
+    std::uint32_t width{};
+    std::uint32_t height{};
+    Color::Srgb background;
+    Canvas canvas{kCanvasInvalid};
+    Window window{kWindowInvalid};
+    bool masked{};
+    bool crop{true};
+};
+
+// An interactive create, move or resize of export zones on `view`.
+struct ExportZoneDragState {
+    struct SavedPos {
+        std::uint32_t id;
+        std::int64_t x;
+        std::int64_t y;
+    };
+    std::vector<SavedPos> moved; // original positions of every selected zone being moved
+    ExportZone resizeStart;      // original zone being resized
+    double startX{};             // canvas units at press
+    double startY{};
+    double currentX{};           // canvas units at last pointer move
+    double currentY{};
+    std::uint32_t zoneId{};      // Resize: the zone being resized; Move: the zone pressed
+    CanvasView view{kCanvasViewInvalid};
+    ExportZoneDragMode mode{};   // None while not dragging
+    std::int8_t handleX{};       // -1, 0 or 1 for Resize
+    std::int8_t handleY{};
+    bool wasModified{};          // canvas.modified before drag started, restored on Escape
+    bool movedAny{};             // true once the drag actually changed a zone
 };
 
 enum struct BenchmarkPhase : std::uint8_t {
@@ -266,8 +303,10 @@ struct AppState {
     PasteState paste;
     CopyState copy;
     TagDragState tagDrag;
+    ExportZoneDragState exportZoneDrag;
     EyedropperState eyedropper;
     ExportState exporting;
+    std::vector<ExportJob> exportQueue;
     BenchmarkState benchmark;
     ToolsState tools;
     std::chrono::steady_clock::time_point brushCheckTime; // debug builds: when the shaders' files were last looked at
@@ -376,6 +415,9 @@ void AppTagRename(Window window, std::uint32_t tag, const char* name) noexcept;
 void AppTagHue(Window window, std::uint32_t tag, float hue) noexcept;
 // Once the user confirms: the tag leaves every tile and its id is free for the next new tag. No undo.
 void AppTagDelete(Window window, std::uint32_t tag) noexcept;
+
+// Export zones on the window's canvas, outside history.
+void AppExportZoneNew(Window window, bool fromSelection = false) noexcept;
 
 // A left drag picks a color rather than paints or selects: the current tool is a Color tool, or a brush in paint mode
 // (a Layer tool's path, not erasing) while a tool.eyedropper binding is held.

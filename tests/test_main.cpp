@@ -14,6 +14,7 @@ struct TestCase {
 constexpr std::array kTests = {
     TestCase{.name = "color", .run = Midori::TestColor},
     TestCase{.name = "curve", .run = Midori::TestCurve},
+    TestCase{.name = "export zone", .run = Midori::TestExportZone},
     TestCase{.name = "fuzzy", .run = Midori::TestFuzzy},
     TestCase{.name = "keymap", .run = Midori::TestKeymap},
     TestCase{.name = "mdsl", .run = Midori::TestMdsl},

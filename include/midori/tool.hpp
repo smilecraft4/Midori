@@ -88,8 +88,9 @@ enum struct ToolShape : std::uint8_t {
 enum struct ToolTarget : std::uint8_t {
     Layer,
     Selection,
-    Tags,  // the canvas's checked tags
-    Color, // the current color slot, from the color shown under the pointer: no brush, no shape
+    Tags,       // the canvas's checked tags
+    Color,      // the current color slot, from the color shown under the pointer: no brush, no shape
+    ExportZone, // rectangular regions on the canvas exported to PNG files
 };
 
 // How a new selection, or tagged area, combines with the one before it.

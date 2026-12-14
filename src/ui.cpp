@@ -481,6 +481,7 @@ void BrushEdit(Window window, BrushState& brush, const ToolShader& shader) noexc
     ImGui::EndTable();
 }
 
+#if !defined(MIDORI_DEBUG)
 // A square button with a circular arrow, for reading a file again.
 bool ReloadButton(const char* id) noexcept {
     const float size = ImGui::GetFrameHeight();
@@ -499,6 +500,7 @@ bool ReloadButton(const char* id) noexcept {
                             ImVec2(end.x - (head * 0.5f), end.y + head), color);
     return pressed;
 }
+#endif
 
 // Where the tool's shader comes from, and why it, or its last change, does not paint yet.
 void BrushSourceEdit(Window window, const ToolShader& source) noexcept {
@@ -707,6 +709,192 @@ void TagsWindow(Window window) noexcept {
     ImGui::End();
 }
 
+[[nodiscard]] std::string ExportZoneLabel(const ExportZone& zone) noexcept {
+    std::string name = ExportZoneFileName(zone);
+    return name.empty() ? TextFormat(Text::ExportZoneName, zone.id) : name;
+}
+
+// Edits one export zone's resolution, position, output path and background toggle.
+void ExportZoneInspector(Window window, CanvasState& canvas, ExportZone& zone) noexcept {
+    ImGui::PushID(static_cast<int>(zone.id));
+    const float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
+    const float halfWidth = std::max(1.0f, (ImGui::GetContentRegionAvail().x - spacing) * 0.5f);
+
+    ImGui::TextUnformatted(TextGet(Text::ExportZoneResolution));
+    int width = static_cast<int>(zone.width);
+    int height = static_cast<int>(zone.height);
+    ImGui::SetNextItemWidth(halfWidth);
+    if (ImGui::DragInt("##width", &width, 1.0f, 1, static_cast<int>(kPlatformImageSideMax), "W %d",
+                       ImGuiSliderFlags_AlwaysClamp)) {
+        zone.width = static_cast<std::uint32_t>(std::clamp(width, 1, static_cast<int>(kPlatformImageSideMax)));
+        canvas.modified = true;
+    }
+    ImGui::SameLine(0.0f, spacing);
+    ImGui::SetNextItemWidth(halfWidth);
+    if (ImGui::DragInt("##height", &height, 1.0f, 1, static_cast<int>(kPlatformImageSideMax), "H %d",
+                       ImGuiSliderFlags_AlwaysClamp)) {
+        zone.height = static_cast<std::uint32_t>(std::clamp(height, 1, static_cast<int>(kPlatformImageSideMax)));
+        canvas.modified = true;
+    }
+
+    ImGui::TextUnformatted(TextGet(Text::ExportZonePosition));
+    std::int64_t x = zone.x;
+    std::int64_t y = zone.y;
+    ImGui::SetNextItemWidth(halfWidth);
+    if (ImGui::DragScalar("##x", ImGuiDataType_S64, &x, 1.0f, nullptr, nullptr, "X %lld")) {
+        zone.x = x;
+        canvas.modified = true;
+    }
+    ImGui::SameLine(0.0f, spacing);
+    ImGui::SetNextItemWidth(halfWidth);
+    if (ImGui::DragScalar("##y", ImGuiDataType_S64, &y, 1.0f, nullptr, nullptr, "Y %lld")) {
+        zone.y = y;
+        canvas.modified = true;
+    }
+
+    ImGui::TextUnformatted(TextGet(Text::ExportZoneOutputPath));
+    auto& buf = gUiState.exportZonePath[window];
+    const std::string currentUtf8 = PathUtf8(zone.path);
+    const bool syncPath = gUiState.exportZonePathId[window] != zone.id
+                       || (ImGui::GetActiveID() != ImGui::GetID("##path") && currentUtf8 != buf.data());
+    if (syncPath) {
+        buf = {};
+        std::copy_n(currentUtf8.begin(), std::min(currentUtf8.size(), buf.size() - 1), buf.begin());
+        gUiState.exportZonePathId[window] = zone.id;
+    }
+    const char* browseLabel = TextLabel(Text::ExportZoneBrowse);
+    const float browseWidth =
+        ImGui::CalcTextSize(TextGet(Text::ExportZoneBrowse)).x + (ImGui::GetStyle().FramePadding.x * 2.0f);
+    ImGui::SetNextItemWidth(std::max(1.0f, ImGui::GetContentRegionAvail().x - browseWidth - spacing));
+    if (ImGui::InputTextWithHint("##path", TextGet(Text::ExportZoneOutputPathHint), buf.data(), buf.size())) {
+        const std::string_view text(buf.data());
+        zone.path = std::filesystem::path(std::u8string(text.begin(), text.end()));
+        canvas.modified = true;
+    }
+    ImGui::SameLine(0.0f, spacing);
+    if (ImGui::Button(browseLabel)) {
+        ActionRequestPush(window, ActionId::ExportZoneBrowse, zone.id);
+    }
+
+    if (ImGui::Checkbox(TextLabel(Text::ExportBackground), &zone.background)) {
+        canvas.modified = true;
+    }
+
+    const Text exportBlocked = ActionBlocked(window, ActionId::ExportZoneExport, zone.id);
+    ImGui::BeginDisabled(exportBlocked != Text::Count_);
+    if (ImGui::Button(TextLabel(Text::ExportZoneExport))) {
+        ActionRequestPush(window, ActionId::ExportZoneExport, zone.id);
+    }
+    ImGui::EndDisabled();
+    if (exportBlocked != Text::Count_ && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("%s", TextGet(exportBlocked));
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(TextLabel(Text::ExportZoneDelete))) {
+        ActionRequestPush(window, ActionId::ExportZoneDelete, zone.id);
+    }
+    ImGui::PopID();
+}
+
+// The canvas's export zones: add, select, inspect parameters (resolution and output path), and export one or all
+// selected zones.
+void ExportZonesWindow(Window window) noexcept {
+    ZoneScopedN("ExportZonesWindow");
+    if (!ImGui::Begin(TextLabel(Text::ExportZones), &gUiState.exportZonesShown[window])) {
+        ImGui::End();
+        return;
+    }
+    CanvasState* canvas = WindowCanvasGet(window);
+    if (!canvas) {
+        ImGui::TextDisabled("%s", TextGet(Text::NoCanvas));
+        ImGui::End();
+        return;
+    }
+    if (ImGui::Button(TextLabel(Text::ExportZoneNew))) {
+        AppExportZoneNew(window, false);
+    }
+    if (canvas->selection != kLayerInvalid && !SelectionEmpty(canvas->selectionBounds)) {
+        ImGui::SameLine();
+        if (ImGui::Button(TextLabel(Text::ExportZoneFromSelection))) {
+            AppExportZoneNew(window, true);
+        }
+    }
+    ImGui::SameLine();
+    const Text exportSelectedBlocked = ActionBlocked(window, ActionId::ExportZoneExportSelected, 0);
+    ImGui::BeginDisabled(exportSelectedBlocked != Text::Count_);
+    if (ImGui::Button(TextLabel(Text::ExportZoneExportSelected))) {
+        ActionRequestPush(window, ActionId::ExportZoneExportSelected);
+    }
+    ImGui::EndDisabled();
+    if (exportSelectedBlocked != Text::Count_ && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("%s", TextGet(exportSelectedBlocked));
+    }
+    ImGui::Checkbox(TextLabel(Text::ExportZoneFramesShown), &gUiState.preferences.exportZoneFramesShown);
+    ImGui::SetItemTooltip("%s", TextGet(Text::ExportZoneFramesShownTip));
+    ImGui::Separator();
+
+    if (canvas->exportZones.empty()) {
+        ImGui::TextDisabled("%s", TextGet(Text::NoExportZones));
+    }
+    int selectedCount = 0;
+    ExportZone* onlySelected = nullptr;
+    const float exportWidth =
+        ImGui::CalcTextSize(TextGet(Text::ExportZoneExport)).x + (ImGui::GetStyle().FramePadding.x * 2.0f);
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    for (ExportZone& zone : canvas->exportZones) {
+        ImGui::PushID(static_cast<int>(zone.id));
+        ImGui::Checkbox("##sel", &zone.selected);
+        ImGui::SameLine();
+        const std::string label = std::format("{}  {}x{}", ExportZoneLabel(zone), zone.width, zone.height);
+        const float rowWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x - exportWidth - spacing);
+        const bool clicked =
+            ImGui::Selectable(label.c_str(), zone.selected, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(rowWidth, 0));
+        if (ImGui::BeginPopupContextItem("##zoneMenu")) {
+            MenuAction(window, Text::ExportZoneExport, ActionId::ExportZoneExport, false, zone.id);
+            MenuAction(window, Text::ExportZoneFocus, ActionId::ExportZoneFocus, false, zone.id);
+            MenuAction(window, Text::ExportZoneDuplicate, ActionId::ExportZoneDuplicate, false, zone.id);
+            MenuAction(window, Text::ExportZoneDelete, ActionId::ExportZoneDelete, false, zone.id);
+            ImGui::EndPopup();
+        }
+        if (clicked) {
+            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                ActionRequestPush(window, ActionId::ExportZoneFocus, zone.id);
+            } else if (ImGui::GetIO().KeyCtrl) {
+                zone.selected = !zone.selected;
+            } else {
+                for (ExportZone& other : canvas->exportZones) {
+                    other.selected = other.id == zone.id;
+                }
+            }
+        }
+        ImGui::SameLine();
+        const Text rowExportBlocked = ActionBlocked(window, ActionId::ExportZoneExport, zone.id);
+        ImGui::BeginDisabled(rowExportBlocked != Text::Count_);
+        if (ImGui::Button(TextLabel(Text::ExportZoneExport))) {
+            ActionRequestPush(window, ActionId::ExportZoneExport, zone.id);
+        }
+        ImGui::EndDisabled();
+        if (rowExportBlocked != Text::Count_ && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("%s", TextGet(rowExportBlocked));
+        }
+        ImGui::PopID();
+    }
+    for (ExportZone& zone : canvas->exportZones) {
+        if (zone.selected) {
+            ++selectedCount;
+            onlySelected = &zone;
+        }
+    }
+    if (selectedCount == 1 && onlySelected) {
+        ImGui::Separator();
+        ExportZoneInspector(window, *canvas, *onlySelected);
+    } else if (selectedCount > 1) {
+        ImGui::Separator();
+        ImGui::TextDisabled(TextGet(Text::ExportZoneSelectedCount), selectedCount);
+    }
+    ImGui::End();
+}
+
 // The current color slot's picker, every slot, and the colors painted with lately.
 void ColorWindow(Window window, ToolsState& tools) noexcept {
     ZoneScopedN("ColorWindow");
@@ -804,8 +992,53 @@ void ToolWindow(Window window, ToolsState& tools) noexcept {
         if (ImGui::RadioButton(TextLabel(Text::TargetColor), tool.target == ToolTarget::Color)) {
             tool.target = ToolTarget::Color;
         }
+        if (ImGui::RadioButton(TextLabel(Text::TargetExportZone), tool.target == ToolTarget::ExportZone)) {
+            tool.target = ToolTarget::ExportZone;
+        }
         ImGui::Separator();
-        if (tool.target == ToolTarget::Color) {
+        if (tool.target == ToolTarget::ExportZone) {
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextDisabled("%s", TextGet(Text::ExportZoneToolTip));
+            ImGui::PopTextWrapPos();
+            if (CanvasState* canvas = WindowCanvasGet(window)) {
+                if (ImGui::Button(TextLabel(Text::ExportZoneNew))) {
+                    AppExportZoneNew(window, false);
+                }
+                if (canvas->selection != kLayerInvalid && !SelectionEmpty(canvas->selectionBounds)) {
+                    ImGui::SameLine();
+                    if (ImGui::Button(TextLabel(Text::ExportZoneFromSelection))) {
+                        AppExportZoneNew(window, true);
+                    }
+                }
+                const Text exportSelectedBlocked = ActionBlocked(window, ActionId::ExportZoneExportSelected, 0);
+                ImGui::BeginDisabled(exportSelectedBlocked != Text::Count_);
+                if (ImGui::Button(TextLabel(Text::ExportZoneExportSelected))) {
+                    ActionRequestPush(window, ActionId::ExportZoneExportSelected);
+                }
+                ImGui::EndDisabled();
+                if (exportSelectedBlocked != Text::Count_
+                    && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip("%s", TextGet(exportSelectedBlocked));
+                }
+                int selectedCount = 0;
+                ExportZone* onlySelected = nullptr;
+                for (ExportZone& zone : canvas->exportZones) {
+                    if (zone.selected) {
+                        ++selectedCount;
+                        onlySelected = &zone;
+                    }
+                }
+                if (selectedCount == 1 && onlySelected) {
+                    ImGui::Separator();
+                    ExportZoneInspector(window, *canvas, *onlySelected);
+                } else if (selectedCount > 1) {
+                    ImGui::Separator();
+                    ImGui::TextDisabled(TextGet(Text::ExportZoneSelectedCount), selectedCount);
+                }
+            } else {
+                ImGui::TextDisabled("%s", TextGet(Text::NoCanvas));
+            }
+        } else if (tool.target == ToolTarget::Color) {
             ImGui::ColorEdit4(TextLabel(Text::Color), &tools.colors[tools.colorSlot].r);
             const auto sourceNames = TextsGet(kEyedropperSourceTexts);
             int source = std::to_underlying(tools.eyedropperSource);
@@ -1278,6 +1511,114 @@ void TagsOverlay(const CanvasViewState* view, const WindowState& windowState, co
                           drag.shape == ToolShape::Lasso ? ImDrawFlags_Closed : ImDrawFlags_None);
 }
 
+// Document-like frames and labels for every export zone of `view`'s canvas, plus resize handles on selected zones
+// while an ExportZone tool is active and the preview box while creating one. Behind the UI windows.
+void ExportZonesOverlay(const CanvasViewState* view, const WindowState& windowState,
+                        const ToolsState& tools) noexcept {
+    const CanvasState& canvas = gAppState.canvases[view->canvas];
+    const bool toolActive = ToolCurrent(tools).target == ToolTarget::ExportZone;
+    const ExportZoneDragState& drag = gAppState.exportZoneDrag;
+    const bool creating = drag.mode == ExportZoneDragMode::Create && drag.view == view->id;
+    if (!toolActive && !gUiState.preferences.exportZoneFramesShown && !creating) {
+        return;
+    }
+    if (canvas.exportZones.empty() && !creating) {
+        return;
+    }
+    ZoneScopedN("ExportZonesOverlay");
+    ImDrawList* drawList = ImGui::GetBackgroundDrawList();
+    ImFont* font = ImGui::GetFont();
+    const float fontSize = ImGui::GetFontSize() * 0.85f;
+    const float dpi = windowState.dpiScale;
+    const ImVec4 accentVec = ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);
+    const ImU32 accent = ImGui::GetColorU32(accentVec);
+    const ImU32 frameIdle = IM_COL32(120, 128, 140, 220);
+    const ImU32 badgeBg = IM_COL32(22, 24, 28, 200);
+    const float padX = std::round(5.0f * dpi);
+    const float padY = std::round(2.0f * dpi);
+    const float half = std::round(4.0f * dpi);
+
+    std::uint32_t hoveredZone = 0;
+    const ImVec2 mouse = ImGui::GetMousePos();
+    if (!creating && ImGui::IsMousePosValid() && !ImGui::IsWindowHovered(ImGuiHoveredFlags_AnyWindow)
+        && !ImGui::IsAnyItemActive() && mouse.x >= static_cast<float>(view->rect.x)
+        && mouse.x < static_cast<float>(view->rect.x + view->rect.width) && mouse.y >= static_cast<float>(view->rect.y)
+        && mouse.y < static_cast<float>(view->rect.y + view->rect.height)) {
+        const TagPoint point = ScreenToCanvas(*view, dpi, mouse);
+        const double reach = toolActive ? 8.0 / std::max(std::abs(view->viewport.zoomX), 1e-6f) : 0.0;
+        hoveredZone = ExportZoneHitTest(canvas.exportZones, point.x, point.y, reach).id;
+    }
+
+    const auto drawLabel = [&](ImVec2 anchor, const std::string& text, bool selected) {
+        const ImVec2 extent = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text.c_str());
+        const ImVec2 bgMin(std::floor(anchor.x), std::floor(anchor.y - extent.y - (padY * 2.0f) - (2.0f * dpi)));
+        const ImVec2 bgMax(std::ceil(bgMin.x + extent.x + (padX * 2.0f)), std::ceil(anchor.y - (2.0f * dpi)));
+        drawList->AddRectFilled(bgMin, bgMax, badgeBg, std::round(2.0f * dpi));
+        if (selected) {
+            drawList->AddRect(bgMin, bgMax, accent, std::round(2.0f * dpi), 1.0f);
+        }
+        drawList->AddText(font, fontSize, ImVec2(bgMin.x + padX, bgMin.y + padY),
+                          selected ? IM_COL32_WHITE : IM_COL32(225, 230, 235, 240), text.c_str());
+    };
+
+    for (const ExportZone& zone : canvas.exportZones) {
+        const double x0 = static_cast<double>(zone.x);
+        const double y0 = static_cast<double>(zone.y);
+        const double x1 = x0 + static_cast<double>(zone.width);
+        const double y1 = y0 + static_cast<double>(zone.height);
+        const ImVec2 p0 = CanvasToScreen(*view, dpi, x0, y0);
+        const ImVec2 p1 = CanvasToScreen(*view, dpi, x1, y0);
+        const ImVec2 p2 = CanvasToScreen(*view, dpi, x1, y1);
+        const ImVec2 p3 = CanvasToScreen(*view, dpi, x0, y1);
+        if (zone.selected && toolActive) {
+            drawList->AddQuadFilled(p0, p1, p2, p3,
+                                    ImGui::GetColorU32(ImVec4(accentVec.x, accentVec.y, accentVec.z, 0.06f)));
+        }
+        drawList->AddQuad(p0, p1, p2, p3, zone.selected ? accent : frameIdle, 1.0f);
+        if (zone.selected || zone.id == hoveredZone) {
+            const std::string caption = std::format("{}  {}x{}", ExportZoneLabel(zone), zone.width, zone.height);
+            drawLabel(p0, caption, zone.selected);
+        }
+        if (zone.selected && toolActive) {
+            for (int hy = -1; hy <= 1; ++hy) {
+                for (int hx = -1; hx <= 1; ++hx) {
+                    if (hx == 0 && hy == 0) {
+                        continue;
+                    }
+                    const double cx = x0 + ((static_cast<double>(hx) + 1.0) * 0.5 * static_cast<double>(zone.width));
+                    const double cy = y0 + ((static_cast<double>(hy) + 1.0) * 0.5 * static_cast<double>(zone.height));
+                    const ImVec2 handle = CanvasToScreen(*view, dpi, cx, cy);
+                    const ImVec2 min(handle.x - half, handle.y - half);
+                    const ImVec2 max(handle.x + half, handle.y + half);
+                    drawList->AddRectFilled(min, max, IM_COL32_WHITE);
+                    drawList->AddRect(min, max, accent, 0.0f, 1.0f);
+                }
+            }
+        }
+    }
+
+    if (creating) {
+        std::int64_t x = 0;
+        std::int64_t y = 0;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        if (ExportZoneFromPoints(drag.startX, drag.startY, drag.currentX, drag.currentY, x, y, width, height)) {
+            const double x0 = static_cast<double>(x);
+            const double y0 = static_cast<double>(y);
+            const double x1 = x0 + static_cast<double>(width);
+            const double y1 = y0 + static_cast<double>(height);
+            const ImVec2 p0 = CanvasToScreen(*view, dpi, x0, y0);
+            const ImVec2 p1 = CanvasToScreen(*view, dpi, x1, y0);
+            const ImVec2 p2 = CanvasToScreen(*view, dpi, x1, y1);
+            const ImVec2 p3 = CanvasToScreen(*view, dpi, x0, y1);
+            drawList->AddQuadFilled(p0, p1, p2, p3,
+                                    ImGui::GetColorU32(ImVec4(accentVec.x, accentVec.y, accentVec.z, 0.12f)));
+            drawList->AddQuad(p0, p1, p2, p3, accent, 1.0f);
+            drawLabel(p0, std::format("{}x{}", width, height), true);
+        }
+    }
+}
+
 // The box of the selection's transform and its handles over its view, behind the UI windows.
 void TransformOverlay(Window window, const WindowState& windowState) noexcept {
     const auto box = AppTransformBox(window);
@@ -1402,7 +1743,7 @@ void StateOverlay(const WindowState& windowState, const CanvasViewState* view, c
                          channel(color.g), channel(color.b));
     }
     const ToolState& tool = ToolCurrent(tools);
-    if (tool.target == ToolTarget::Color) {
+    if (tool.target == ToolTarget::Color || tool.target == ToolTarget::ExportZone) {
         std::format_to_n(lines[kTool].data(), lines[kTool].size() - 1, "{}", tool.name.data());
     } else {
         const char* mode = tool.target == ToolTarget::Layer
@@ -1514,7 +1855,11 @@ void StatisticsWindow(Window window) noexcept {
         ImGui::TableNextColumn();
         ImGui::TextUnformatted(label);
         ImGui::TableNextColumn();
-        ImGui::Text(format, args...);
+        if constexpr (sizeof...(args) == 0) {
+            ImGui::TextUnformatted(format);
+        } else {
+            ImGui::Text(format, args...);
+        }
     };
     const auto table = [](const char* id) {
         return ImGui::BeginTable(id, 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp);
@@ -2058,6 +2403,8 @@ void SettingsWindow(Window window) noexcept {
     }
     ImGui::Checkbox(TextLabel(Text::TagZoneShown), &gUiState.preferences.tagZoneShown);
     ImGui::SetItemTooltip("%s", TextGet(Text::TagZoneShownTip));
+    ImGui::Checkbox(TextLabel(Text::ExportZoneFramesShown), &gUiState.preferences.exportZoneFramesShown);
+    ImGui::SetItemTooltip("%s", TextGet(Text::ExportZoneFramesShownTip));
     ImGui::SeparatorText(TextGet(Text::SettingsFiles));
     ImGui::Checkbox(TextLabel(Text::ReopenFiles), &gAppState.reopenFiles);
     ImGui::End();
@@ -2090,6 +2437,12 @@ constexpr std::array kHelpLasso = {
 constexpr std::array kHelpEyedropper = {
     HelpEntry{.keys = Text::GestureLeftDrag, .action = Text::GestureEyedropper},
     HelpEntry{.keys = Text::GestureCtrlHold, .action = Text::GestureCtrlTransform},
+};
+constexpr std::array kHelpExportZone = {
+    HelpEntry{.keys = Text::GestureLeftDrag, .action = Text::GestureExportZoneCreate},
+    HelpEntry{.keys = Text::GestureDragInside, .action = Text::GestureExportZoneMove},
+    HelpEntry{.keys = Text::GestureDragHandle, .action = Text::GestureExportZoneResize},
+    HelpEntry{.keys = Text::GestureShiftDragCorner, .action = Text::GestureTransformRatio},
 };
 constexpr std::array kHelpTransform = {
     HelpEntry{.keys = Text::GestureDragInside, .action = Text::GestureTransformMove},
@@ -2206,6 +2559,9 @@ void HelpWindow(Window window, const ToolsState& tools) noexcept {
         } else if (ToolCurrent(tools).target == ToolTarget::Selection) {
             title = Text::HelpLasso;
             gestures = kHelpLasso;
+        } else if (ToolCurrent(tools).target == ToolTarget::ExportZone) {
+            title = Text::HelpExportZone;
+            gestures = kHelpExportZone;
         }
         ImGui::TextUnformatted(TextGet(title));
         HelpTable("tool", gestures, ActionContext::Canvas, HelpBindings::NotLayers);
@@ -2271,6 +2627,12 @@ void SearchEntriesBuild(Window window) noexcept {
                 add(ActionId::TagSelect, tag, canvas.tagNames[tag].data());
                 add(ActionId::TagDelete, tag, canvas.tagNames[tag].data());
             }
+        }
+        for (const ExportZone& zone : canvas.exportZones) {
+            const std::string label = ExportZoneLabel(zone);
+            add(ActionId::ExportZoneExport, zone.id, label);
+            add(ActionId::ExportZoneFocus, zone.id, label);
+            add(ActionId::ExportZoneDelete, zone.id, label);
         }
     }
     for (std::size_t i = 0; i < app.recentFiles.size(); ++i) {
@@ -2539,11 +2901,14 @@ Result<ImGuiContext*> UiWindowInit(Window window) noexcept {
     gUiState.toolRenaming[window] = 0;
     gUiState.layersShown[window] = gUiState.preferences.layersShown;
     gUiState.tagsShown[window] = gUiState.preferences.tagsShown;
+    gUiState.exportZonesShown[window] = gUiState.preferences.exportZonesShown;
     gUiState.colorShown[window] = gUiState.preferences.colorShown;
     gUiState.settingsShown[window] = false;
     gUiState.layerFoldersClosed[window].clear();
     gUiState.layerRenaming[window] = -1;
     gUiState.tagRenaming[window] = -1;
+    gUiState.exportZonePathId[window] = 0;
+    gUiState.exportZonePath[window] = {};
     return context;
 }
 
@@ -2831,6 +3196,9 @@ void UiWindowFrame(Window window, Viewport* viewport, Color::Srgb* backgroundCol
                                         static_cast<float>(shown.rect.y + shown.rect.height)),
                                  true);
         TagsOverlay(&shown, *state, tools);
+        if (!gUiState.hidden[window]) {
+            ExportZonesOverlay(&shown, *state, tools);
+        }
         if (gUiState.tileCellsShown[window] && !gUiState.hidden[window]) {
             TileCellsOverlay(&shown, *state);
         }
@@ -2859,6 +3227,7 @@ void UiWindowFrame(Window window, Viewport* viewport, Color::Srgb* backgroundCol
             MenuAction(window, Text::Save, ActionId::CanvasSave);
             MenuAction(window, Text::SaveAs, ActionId::CanvasSaveAs);
             MenuAction(window, Text::Export, ActionId::CanvasExport);
+            MenuAction(window, Text::ExportZoneExportSelected, ActionId::ExportZoneExportSelected);
             // The file name, its folder on the right.
             const std::vector<std::filesystem::path>& recent = gAppState.recentFiles;
             if (ImGui::BeginMenu(TextLabel(Text::OpenRecent), !recent.empty())) {
@@ -2906,6 +3275,7 @@ void UiWindowFrame(Window window, Viewport* viewport, Color::Srgb* backgroundCol
             MenuAction(window, Text::Tool, ActionId::PanelTool, gUiState.toolShown[window]);
             MenuAction(window, Text::Layers, ActionId::PanelLayers, gUiState.layersShown[window]);
             MenuAction(window, Text::Tags, ActionId::PanelTags, gUiState.tagsShown[window]);
+            MenuAction(window, Text::ExportZones, ActionId::PanelExportZones, gUiState.exportZonesShown[window]);
             MenuAction(window, Text::Color, ActionId::PanelColor, gUiState.colorShown[window]);
             MenuAction(window, Text::Help, ActionId::PanelHelp, gUiState.helpShown[window]);
             MenuAction(window, Text::MenuBar, ActionId::PanelMenuBar, gUiState.menuBarShown[window]);
@@ -2986,6 +3356,9 @@ void UiWindowFrame(Window window, Viewport* viewport, Color::Srgb* backgroundCol
     if (gUiState.tagsShown[window]) {
         TagsWindow(window);
     }
+    if (gUiState.exportZonesShown[window]) {
+        ExportZonesWindow(window);
+    }
     if (gUiState.colorShown[window]) {
         ColorWindow(window, tools);
     }
@@ -3004,6 +3377,7 @@ void UiWindowFrame(Window window, Viewport* viewport, Color::Srgb* backgroundCol
     preferences.toolsShown = gUiState.toolsShown[window];
     preferences.layersShown = gUiState.layersShown[window];
     preferences.tagsShown = gUiState.tagsShown[window];
+    preferences.exportZonesShown = gUiState.exportZonesShown[window];
     preferences.colorShown = gUiState.colorShown[window];
     preferences.helpShown = gUiState.helpShown[window];
     preferences.menuBarShown = gUiState.menuBarShown[window];

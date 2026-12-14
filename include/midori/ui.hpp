@@ -37,12 +37,15 @@ struct UiPreferences {
     bool toolsShown{true};
     bool layersShown{true};
     bool tagsShown{false};
+    bool exportZonesShown{false};
     bool colorShown{true};
     bool helpShown{true};
     bool menuBarShown{true};
     bool hidden{false};
     bool tagZoneShown{
         false}; // the tags panel's selected tag's tiles over the canvas, while the Tag tool is not current
+    bool exportZoneFramesShown{
+        true}; // export zone frames and labels over the canvas, while the Export zone tool is not current
 };
 
 // One Dear ImGui context per window: its own input state, style, font atlas and draw data. Owned by
@@ -68,6 +71,7 @@ struct UiState {
     std::array<bool, kWindowMax> toolsShown;
     std::array<bool, kWindowMax> layersShown;
     std::array<bool, kWindowMax> tagsShown;
+    std::array<bool, kWindowMax> exportZonesShown;
     std::array<bool, kWindowMax> colorShown;
     std::array<bool, kWindowMax> settingsShown; // closed at first, opened from Edit > Settings
     UiPreferences preferences;                  // what a window opens with; the last window drawn sets it
@@ -79,6 +83,8 @@ struct UiState {
     std::array<std::uint32_t, kWindowMax> toolRenaming;    // the tool whose name is being edited, 0 for none
     std::array<int, kWindowMax> tagRenaming;               // the tag whose name is being edited, -1 for none
     std::array<std::array<char, 32>, kWindowMax> tagRename;
+    std::array<std::uint32_t, kWindowMax> exportZonePathId; // the export zone whose output path buffer is cached
+    std::array<std::array<char, 512>, kWindowMax> exportZonePath;
     std::array<std::array<char, 64>, kWindowMax> slotKeys; // a toolbar slot's keys being edited
     std::array<bool, kWindowMax> slotKeysInvalid;          // KeymapBind refused them
     std::array<bool, kWindowMax> searchShown;

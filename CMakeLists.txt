@@ -90,6 +90,7 @@ set(MIDORI_SOURCES
     src/canvas.cpp
     src/color.cpp
     src/curve.cpp
+    src/export_zone.cpp
     src/history.cpp
     src/job.cpp
     src/layer.cpp
@@ -203,6 +204,7 @@ add_executable(${PROJECT_NAME}_tests
     tests/test_main.cpp
     tests/test_color.cpp
     tests/test_curve.cpp
+    tests/test_export_zone.cpp
     tests/test_fuzzy.cpp
     tests/test_keymap.cpp
     tests/test_mdsl.cpp

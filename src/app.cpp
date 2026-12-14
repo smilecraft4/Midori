@@ -282,6 +282,9 @@ void CanvasViewDetach(CanvasView view) noexcept {
     if (gAppState.eyedropper.view == view) {
         gAppState.eyedropper = {};
     }
+    if (gAppState.exportZoneDrag.view == view) {
+        gAppState.exportZoneDrag = {};
+    }
     if (gAppState.stroke.view == view) {
         StrokeRelease();
     }
@@ -933,7 +936,8 @@ void ViewZoom(Window window, ActionId action) noexcept {
     const bool turning = app.navigate.mode == NavigateMode::Pan && app.navigate.button == Button::Right;
     const bool busy = (app.stroke.canvas != kCanvasInvalid && !app.stroke.ended && !AppTransforming())
                    || app.transform.drag != TransformDrag::None || app.eyedropper.view != kCanvasViewInvalid
-                   || app.tagDrag.view != kCanvasViewInvalid || app.navigate.mode != NavigateMode::None;
+                   || app.tagDrag.view != kCanvasViewInvalid || app.exportZoneDrag.mode != ExportZoneDragMode::None
+                   || app.navigate.mode != NavigateMode::None;
     if (wheel.window >= kWindowMax || wheel.deltaY == 0.0f || (!turning && (uiWants || busy))) {
         return turning;
     }
@@ -1007,7 +1011,8 @@ void ViewZoom(Window window, ActionId action) noexcept {
             if (button == Button::Right && !app.spaceDown
                 && (app.stroke.canvas == kCanvasInvalid || app.stroke.ended || AppTransforming())
                 && app.transform.drag == TransformDrag::None && app.eyedropper.view == kCanvasViewInvalid
-                && app.tagDrag.view == kCanvasViewInvalid) {
+                && app.tagDrag.view == kCanvasViewInvalid
+                && app.exportZoneDrag.mode == ExportZoneDragMode::None) {
                 NavigateBegin(view, NavigateMode::Pan, Button::Right);
                 return true;
             }
@@ -1946,6 +1951,56 @@ void TransformHoldEnd() noexcept {
     }
 }
 
+// The resize arrow closest to the handle direction in screen space, accounting for rotation and flips.
+[[nodiscard]] WindowCursor ExportZoneResizeCursor(const Viewport& viewport, std::int8_t handleX,
+                                                  std::int8_t handleY) noexcept {
+    const double dx = static_cast<double>(handleX);
+    const double dy = static_cast<double>(handleY);
+    const double c = std::cos(static_cast<double>(viewport.rot));
+    const double s = std::sin(static_cast<double>(viewport.rot));
+    const double screenX = ((dx * c) - (dy * s)) * viewport.zoomX;
+    const double screenY = ((dx * s) + (dy * c)) * viewport.zoomY;
+    double angle = std::atan2(screenY, screenX);
+    if (angle < 0.0) {
+        angle += std::numbers::pi;
+    }
+    constexpr std::array kCursors = {WindowCursor::ResizeEW, WindowCursor::ResizeNWSE, WindowCursor::ResizeNS,
+                                     WindowCursor::ResizeNESW};
+    return kCursors[static_cast<std::size_t>(std::lround(angle / (std::numbers::pi / 4.0))) % kCursors.size()];
+}
+
+[[nodiscard]] WindowCursor ExportZoneCursor(CanvasView view) noexcept {
+    const AppState& app = gAppState;
+    const CanvasViewState& viewState = app.canvasViews[view];
+    const ExportZoneDragState& drag = app.exportZoneDrag;
+    if (drag.mode == ExportZoneDragMode::Resize && drag.view == view) {
+        return ExportZoneResizeCursor(viewState.viewport, drag.handleX, drag.handleY);
+    }
+    if (drag.mode == ExportZoneDragMode::Move && drag.view == view) {
+        return WindowCursor::Move;
+    }
+    if (drag.mode == ExportZoneDragMode::Create && drag.view == view) {
+        return WindowCursor::Crosshair;
+    }
+    const auto point = CanvasPointUnderPointer(view, 1.0f);
+    if (!point) {
+        return WindowCursor::Arrow;
+    }
+    const double reach = kTransformHandleReachDips / std::max(std::abs(viewState.viewport.zoomX), 1e-6f);
+    const ExportZoneHit hit =
+        ExportZoneHitTest(app.canvases[viewState.canvas].exportZones, point->x, point->y, reach);
+    switch (hit.mode) {
+        case ExportZoneDragMode::Resize:
+            return ExportZoneResizeCursor(viewState.viewport, hit.handleX, hit.handleY);
+        case ExportZoneDragMode::Move:
+            return WindowCursor::Move;
+        case ExportZoneDragMode::Create:
+        case ExportZoneDragMode::None:
+            break;
+    }
+    return WindowCursor::Crosshair;
+}
+
 // The UI's cursor over the UI. Over the canvas: navigation's while Space is held, the transform's over its box, a
 // crosshair with a Color tool, none with a Layer tool, the brush outline showing where the paint or erase lands, else
 // the arrow. Zoom drags right or up, like the NE-SW arrow; rotation has no system cursor.
@@ -1983,6 +2038,9 @@ void TransformHoldEnd() noexcept {
     }
     if (app.eyedropper.view != kCanvasViewInvalid || (app.stroke.canvas == kCanvasInvalid && AppEyedropperActive())) {
         return WindowCursor::Crosshair;
+    }
+    if (ToolCurrent(app.tools).target == ToolTarget::ExportZone) {
+        return ExportZoneCursor(view);
     }
     return ToolCurrent(app.tools).target == ToolTarget::Layer ? WindowCursor::None : WindowCursor::Arrow;
 }
@@ -2517,19 +2575,21 @@ constexpr std::size_t kExportWindow = 16;
     return any;
 }
 
-// What an export covers: the selection's bounds, times its coverage, or else every tile drawn, cropped to what shows
-// once composited. Canvas texels, max exclusive.
+// What an export covers: the selection's bounds, times its coverage, an export zone's exact bounds, or else every tile
+// drawn, cropped to what shows once composited. Canvas texels, max exclusive.
 struct ExportRegion {
     std::int64_t minX;
     std::int64_t minY;
     std::int64_t maxX;
     std::int64_t maxY;
     bool masked;
+    bool crop{true};
 };
 
 // False when nothing is drawn and nothing selected.
 [[nodiscard]] bool ExportRegionGet(const CanvasState& canvas, ExportRegion& region) noexcept {
     region.masked = canvas.selection != kLayerInvalid && !SelectionEmpty(canvas.selectionBounds);
+    region.crop = !region.masked;
     if (region.masked) {
         region.minX = static_cast<std::int64_t>(std::floor(canvas.selectionBounds.minX));
         region.minY = static_cast<std::int64_t>(std::floor(canvas.selectionBounds.minY));
@@ -2549,9 +2609,9 @@ struct ExportRegion {
     return true;
 }
 
-// ExportUpdate then writes `path` over the next updates, the canvas's background colour under it when `background`.
+// ExportUpdate then writes `path` over the next updates, with `background` under it (alpha 0 leaves it transparent).
 void ExportStart(Window window, const CanvasState& canvas, const ExportRegion& region, std::filesystem::path path,
-                 bool background) noexcept {
+                 Color::Srgb background) noexcept {
     const auto tileOf = [](std::int64_t pos) {
         return static_cast<TileAxis>(pos >= 0 ? pos / kTileSize : ((pos + 1) / kTileSize) - 1);
     };
@@ -2565,15 +2625,36 @@ void ExportStart(Window window, const CanvasState& canvas, const ExportRegion& r
         .y = region.minY,
         .width = static_cast<std::uint32_t>(region.maxX - region.minX),
         .height = static_cast<std::uint32_t>(region.maxY - region.minY),
-        .background = background ? canvas.backgroundColor : Color::Srgb{},
+        .background = background,
         .canvas = canvas.id,
         .window = window,
         .masked = region.masked,
+        .crop = region.crop,
     };
     for (TileAxis y = tileOf(region.minY); y <= tileOf(region.maxY - 1); ++y) {
         for (TileAxis x = tileOf(region.minX); x <= tileOf(region.maxX - 1); ++x) {
             job.remaining.push_back(TileKeyMake(0, 0, TileGridPos{.x = x, .y = y}));
         }
+    }
+}
+
+void ExportQueuePump() noexcept {
+    while (gAppState.exporting.canvas == kCanvasInvalid && !gAppState.exportQueue.empty()) {
+        ExportJob next = std::move(gAppState.exportQueue.front());
+        gAppState.exportQueue.erase(gAppState.exportQueue.begin());
+        if (next.canvas >= kCanvasMax || gAppState.canvases[next.canvas].id != next.canvas) {
+            continue;
+        }
+        const ExportRegion region{
+            .minX = next.x,
+            .minY = next.y,
+            .maxX = next.x + static_cast<std::int64_t>(next.width),
+            .maxY = next.y + static_cast<std::int64_t>(next.height),
+            .masked = next.masked,
+            .crop = next.crop,
+        };
+        ExportStart(next.window, gAppState.canvases[next.canvas], region, std::move(next.path), next.background);
+        break;
     }
 }
 
@@ -2613,8 +2694,213 @@ void AppExport(Window window) noexcept {
         return;
     }
     if (!path->empty()) {
-        ExportStart(window, canvas, region, *path, gAppState.exportBackground);
+        ExportStart(window, canvas, region, *path,
+                    gAppState.exportBackground ? canvas.backgroundColor : Color::Srgb{});
     }
+}
+
+// Opens a save dialog for an export zone's output PNG path and stores the result on the zone. False when canceled or
+// failed.
+[[nodiscard]] bool ExportZoneBrowseDialog(Window window, Canvas canvasId, std::uint32_t zoneId) noexcept {
+    if (canvasId >= kCanvasMax || gAppState.canvases[canvasId].id != canvasId) {
+        return false;
+    }
+    CanvasState& canvas = gAppState.canvases[canvasId];
+    ExportZone* zone = ExportZoneFind(canvas.exportZones, zoneId);
+    if (!zone) {
+        return false;
+    }
+    std::filesystem::path initial = ExportZoneResolvePath(zone->path, canvas.path);
+    if (initial.empty()) {
+        const std::string fallback = std::format("export-zone-{}.png", zone->id);
+        initial = canvas.path.empty() ? std::filesystem::path(std::u8string(fallback.begin(), fallback.end()))
+                                      : canvas.path.parent_path() / std::u8string(fallback.begin(), fallback.end());
+    }
+    bool background = zone->background;
+    gAppState.modal = true;
+    const auto path = DialogFileSave(DialogFileInfo{
+        .initial = initial,
+        .typeName = TextGet(Text::ExportFileType),
+        .extension = "png",
+        .check = TextGet(Text::ExportBackground),
+        .checked = &background,
+        .window = window,
+    });
+    gAppState.modal = false;
+    if (!path) {
+        AppError(window, TextGet(Text::ErrorFileDialog), path.error());
+        return false;
+    }
+    if (path->empty()) {
+        return false;
+    }
+    if (gAppState.canvases[canvasId].id != canvasId) {
+        return false;
+    }
+    ExportZone* updated = ExportZoneFind(gAppState.canvases[canvasId].exportZones, zoneId);
+    if (!updated) {
+        return false;
+    }
+    const bool wasModified = gAppState.canvases[canvasId].modified;
+    updated->path = *path;
+    updated->background = background;
+    gAppState.canvases[canvasId].modified = true;
+    CanvasEdited(canvasId, wasModified);
+    return true;
+}
+
+void AppExportZoneBrowse(Window window, std::uint32_t zoneId) noexcept {
+    ZoneScopedN("AppExportZoneBrowse");
+    if (ActionBlocked(window, ActionId::ExportZoneBrowse, zoneId) != Text::Count_) {
+        return;
+    }
+    const CanvasState* canvas = WindowCanvas(window);
+    if (canvas) {
+        static_cast<void>(ExportZoneBrowseDialog(window, canvas->id, zoneId));
+    }
+}
+
+void AppExportZoneExport(Window window, std::uint32_t zoneId) noexcept {
+    ZoneScopedN("AppExportZoneExport");
+    if (ActionBlocked(window, ActionId::ExportZoneExport, zoneId) != Text::Count_) {
+        return;
+    }
+    CanvasState* canvas = WindowCanvas(window);
+    if (!canvas) {
+        return;
+    }
+    const Canvas canvasId = canvas->id;
+    ExportZone* zone = ExportZoneFind(canvas->exportZones, zoneId);
+    if (!zone) {
+        return;
+    }
+    if (zone->path.empty()) {
+        if (!ExportZoneBrowseDialog(window, canvasId, zoneId)) {
+            return;
+        }
+        if (gAppState.canvases[canvasId].id != canvasId) {
+            return;
+        }
+        zone = ExportZoneFind(gAppState.canvases[canvasId].exportZones, zoneId);
+        if (!zone || zone->path.empty()) {
+            return;
+        }
+    }
+    const CanvasState& current = gAppState.canvases[canvasId];
+    const ExportRegion region{
+        .minX = zone->x,
+        .minY = zone->y,
+        .maxX = zone->x + static_cast<std::int64_t>(zone->width),
+        .maxY = zone->y + static_cast<std::int64_t>(zone->height),
+        .masked = false,
+        .crop = false,
+    };
+    ExportStart(window, current, region, ExportZoneResolvePath(zone->path, current.path),
+                zone->background ? current.backgroundColor : Color::Srgb{});
+}
+
+void AppExportZoneExportSelected(Window window) noexcept {
+    ZoneScopedN("AppExportZoneExportSelected");
+    if (ActionBlocked(window, ActionId::ExportZoneExportSelected, 0) != Text::Count_) {
+        return;
+    }
+    const CanvasState& canvas = *WindowCanvas(window);
+    for (const ExportZone& zone : canvas.exportZones) {
+        if (!zone.selected) {
+            continue;
+        }
+        gAppState.exportQueue.push_back(ExportJob{
+            .path = ExportZoneResolvePath(zone.path, canvas.path),
+            .x = zone.x,
+            .y = zone.y,
+            .width = zone.width,
+            .height = zone.height,
+            .background = zone.background ? canvas.backgroundColor : Color::Srgb{},
+            .canvas = canvas.id,
+            .window = window,
+            .masked = false,
+            .crop = false,
+        });
+    }
+    ExportQueuePump();
+}
+
+void AppExportZoneFocus(Window window, std::uint32_t zoneId) noexcept {
+    ZoneScopedN("AppExportZoneFocus");
+    AppState& app = gAppState;
+    const CanvasView view = WindowCanvasView(window);
+    const auto windowState = WindowGetState(window);
+    if (view == kCanvasViewInvalid || !windowState) {
+        return;
+    }
+    const CanvasState& canvas = app.canvases[app.canvasViews[view].canvas];
+    const ExportZone* zone = ExportZoneFind(canvas.exportZones, zoneId);
+    if (!zone) {
+        return;
+    }
+    const Viewport& viewport = app.canvasViews[view].viewport;
+    const double width = static_cast<double>(zone->width);
+    const double height = static_cast<double>(zone->height);
+    const double c = std::abs(std::cos(viewport.rot));
+    const double s = std::abs(std::sin(viewport.rot));
+    const CanvasViewRect& rect = app.canvasViews[view].rect;
+    const double fit = 0.9
+                     * std::min(static_cast<double>(rect.width) / ((width * c) + (height * s)),
+                                static_cast<double>(rect.height) / ((width * s) + (height * c)));
+    const float zoom = std::clamp(static_cast<float>(fit / windowState->dpiScale), app.zoomMin, app.zoomMax);
+    Viewport fitted = viewport;
+    fitted.posX = static_cast<double>(zone->x) + (width * 0.5);
+    fitted.posY = static_cast<double>(zone->y) + (height * 0.5);
+    fitted.zoomX = std::copysign(zoom, viewport.zoomX);
+    fitted.zoomY = std::copysign(zoom, viewport.zoomY);
+    if (app.navigate.mode == NavigateMode::None) {
+        NavigationPush(view, viewport);
+    }
+    app.canvasViews[view].viewport = ViewportSnap(fitted, windowState->dpiScale);
+    if (app.navigate.mode != NavigateMode::None) {
+        NavigateBegin(app.navigate.view, app.navigate.mode);
+    }
+}
+
+void AppExportZoneDelete(Window window, std::uint32_t zoneId) noexcept {
+    ZoneScopedN("AppExportZoneDelete");
+    CanvasState* canvas = WindowCanvas(window);
+    if (!canvas) {
+        return;
+    }
+    const bool wasModified = canvas->modified;
+    if (std::erase_if(canvas->exportZones, [zoneId](const ExportZone& zone) { return zone.id == zoneId; }) > 0) {
+        if (gAppState.exportZoneDrag.zoneId == zoneId) {
+            gAppState.exportZoneDrag = {};
+        }
+        canvas->modified = true;
+        CanvasEdited(canvas->id, wasModified);
+    }
+}
+
+void AppExportZoneDuplicate(Window window, std::uint32_t zoneId) noexcept {
+    ZoneScopedN("AppExportZoneDuplicate");
+    CanvasState* canvas = WindowCanvas(window);
+    if (!canvas) {
+        return;
+    }
+    const ExportZone* source = ExportZoneFind(canvas->exportZones, zoneId);
+    if (!source) {
+        return;
+    }
+    ExportZone copy = *source;
+    copy.id = canvas->nextExportZoneId++;
+    copy.x += 64;
+    copy.y += 64;
+    copy.path.clear();
+    copy.selected = true;
+    for (ExportZone& zone : canvas->exportZones) {
+        zone.selected = false;
+    }
+    const bool wasModified = canvas->modified;
+    canvas->exportZones.push_back(std::move(copy));
+    canvas->modified = true;
+    CanvasEdited(canvas->id, wasModified);
 }
 
 // An export's background, premultiplied, from 0 to 255; all 0 for none.
@@ -2655,8 +2941,8 @@ void ExportFinish() noexcept {
             }
         }
     }
-    // A selection keeps its bounds; an image with nothing showing stays whole.
-    if (job.masked || right == 0) {
+    // A selection or export zone keeps its exact bounds; an image with nothing showing stays whole.
+    if (!job.crop || job.masked || right == 0) {
         image.pixels = std::move(job.pixels);
     } else {
         image.width = right - left;
@@ -2680,6 +2966,7 @@ void ExportFinish() noexcept {
     if (const auto res = PlatformImageWrite(path, image); !res) {
         AppError(window, TextFormat(Text::ErrorExport, PathUtf8(path.filename()).c_str()), res.error());
     }
+    ExportQueuePump();
 }
 
 // Each update, after TilesMarkVisible: the export's next positions whose root composite is current are copied, the
@@ -2687,7 +2974,10 @@ void ExportFinish() noexcept {
 void ExportUpdate() noexcept {
     ExportState& job = gAppState.exporting;
     if (job.canvas == kCanvasInvalid) {
-        return;
+        ExportQueuePump();
+        if (job.canvas == kCanvasInvalid) {
+            return;
+        }
     }
     ZoneScopedN("ExportUpdate");
     CanvasState& canvas = gAppState.canvases[job.canvas];
@@ -2733,6 +3023,7 @@ void ExportUpdate() noexcept {
             const std::string name = PathUtf8(job.path.filename());
             job = {};
             AppError(window, TextFormat(Text::ErrorExport, name.c_str()), res.error());
+            ExportQueuePump();
             return;
         }
         constexpr std::int64_t kSize = kTileSize;
@@ -2794,7 +3085,8 @@ void BenchmarkRecord(std::string_view name, double milliseconds) noexcept {
 // What the phase started is done: no stroke, export or work of the app's for kBenchmarkSettleUpdates updates.
 [[nodiscard]] bool BenchmarkSettled() noexcept {
     AppState& app = gAppState;
-    const bool idle = !app.busy && app.stroke.canvas == kCanvasInvalid && app.exporting.canvas == kCanvasInvalid;
+    const bool idle = !app.busy && app.stroke.canvas == kCanvasInvalid && app.exporting.canvas == kCanvasInvalid
+                   && app.exportQueue.empty();
     app.benchmark.idleUpdates = idle ? app.benchmark.idleUpdates + 1 : 0;
     return app.benchmark.idleUpdates >= kBenchmarkSettleUpdates;
 }
@@ -3055,7 +3347,8 @@ void BenchmarkUpdate() noexcept {
                 return;
             }
             std::filesystem::path png = bench.file;
-            ExportStart(bench.window, app.canvases[bench.canvas], region, png.replace_extension(".png"), true);
+            ExportStart(bench.window, app.canvases[bench.canvas], region, png.replace_extension(".png"),
+                        app.canvases[bench.canvas].backgroundColor);
             bench.phase = BenchmarkPhase::Export;
             bench.phaseStart = std::chrono::steady_clock::now();
             return;
@@ -3143,6 +3436,272 @@ void TagDragEnd() noexcept {
         case EventType::WindowFocus:
             if (dragging && !event.windowFocus.focused) {
                 TagDragEnd();
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
+void ExportZoneDragCancel() noexcept {
+    ExportZoneDragState& drag = gAppState.exportZoneDrag;
+    if (drag.mode == ExportZoneDragMode::None || drag.view == kCanvasViewInvalid) {
+        drag = {};
+        return;
+    }
+    CanvasState& canvas = gAppState.canvases[gAppState.canvasViews[drag.view].canvas];
+    if (drag.mode == ExportZoneDragMode::Move) {
+        for (const ExportZoneDragState::SavedPos& saved : drag.moved) {
+            if (ExportZone* zone = ExportZoneFind(canvas.exportZones, saved.id)) {
+                zone->x = saved.x;
+                zone->y = saved.y;
+            }
+        }
+        canvas.modified = drag.wasModified;
+        CanvasTitlesUpdate(canvas.id);
+    } else if (drag.mode == ExportZoneDragMode::Resize) {
+        if (ExportZone* zone = ExportZoneFind(canvas.exportZones, drag.zoneId)) {
+            *zone = drag.resizeStart;
+        }
+        canvas.modified = drag.wasModified;
+        CanvasTitlesUpdate(canvas.id);
+    }
+    drag = {};
+}
+
+void ExportZoneDragApply(CanvasPoint point) noexcept {
+    ExportZoneDragState& drag = gAppState.exportZoneDrag;
+    if (drag.mode == ExportZoneDragMode::None || drag.view == kCanvasViewInvalid) {
+        return;
+    }
+    drag.currentX = point.x;
+    drag.currentY = point.y;
+    const CanvasViewState& viewState = gAppState.canvasViews[drag.view];
+    CanvasState& canvas = gAppState.canvases[viewState.canvas];
+    const bool shift = HasAnyFlag(gAppState.keyMods, KeyMod::Shift);
+    const bool alt = HasAnyFlag(gAppState.keyMods, KeyMod::Alt);
+    if (drag.mode == ExportZoneDragMode::Move) {
+        double dx = point.x - drag.startX;
+        double dy = point.y - drag.startY;
+        if (alt) {
+            const double rot = static_cast<double>(viewState.viewport.rot);
+            const double vc = std::cos(rot);
+            const double vs = std::sin(rot);
+            const double vx = (dx * vc) - (dy * vs);
+            const double vy = (dx * vs) + (dy * vc);
+            if (std::abs(vx) >= std::abs(vy)) {
+                dx = vx * vc;
+                dy = -vx * vs;
+            } else {
+                dx = vy * vs;
+                dy = vy * vc;
+            }
+        }
+        const auto stepX = static_cast<std::int64_t>(std::llround(dx));
+        const auto stepY = static_cast<std::int64_t>(std::llround(dy));
+        for (const ExportZoneDragState::SavedPos& saved : drag.moved) {
+            if (ExportZone* zone = ExportZoneFind(canvas.exportZones, saved.id)) {
+                const std::int64_t nextX = saved.x + stepX;
+                const std::int64_t nextY = saved.y + stepY;
+                if (zone->x != nextX || zone->y != nextY) {
+                    zone->x = nextX;
+                    zone->y = nextY;
+                    drag.movedAny = true;
+                    canvas.modified = true;
+                }
+            }
+        }
+    } else if (drag.mode == ExportZoneDragMode::Resize) {
+        if (ExportZone* zone = ExportZoneFind(canvas.exportZones, drag.zoneId)) {
+            const ExportZone resized =
+                ExportZoneResize(drag.resizeStart, drag.handleX, drag.handleY, point.x, point.y, shift);
+            if (zone->x != resized.x || zone->y != resized.y || zone->width != resized.width
+                || zone->height != resized.height) {
+                zone->x = resized.x;
+                zone->y = resized.y;
+                zone->width = resized.width;
+                zone->height = resized.height;
+                drag.movedAny = true;
+                canvas.modified = true;
+            }
+        }
+    }
+}
+
+void ExportZoneDragEnd() noexcept {
+    ExportZoneDragState& drag = gAppState.exportZoneDrag;
+    if (drag.mode == ExportZoneDragMode::None || drag.view == kCanvasViewInvalid) {
+        drag = {};
+        return;
+    }
+    CanvasState& canvas = gAppState.canvases[gAppState.canvasViews[drag.view].canvas];
+    if (drag.mode == ExportZoneDragMode::Create) {
+        std::int64_t x = 0;
+        std::int64_t y = 0;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        if (ExportZoneFromPoints(drag.startX, drag.startY, drag.currentX, drag.currentY, x, y, width, height)) {
+            for (ExportZone& existing : canvas.exportZones) {
+                existing.selected = false;
+            }
+            const bool wasModified = canvas.modified;
+            canvas.exportZones.push_back(ExportZone{
+                .path = {},
+                .x = x,
+                .y = y,
+                .width = width,
+                .height = height,
+                .id = canvas.nextExportZoneId++,
+                .background = true,
+                .selected = true,
+            });
+            canvas.modified = true;
+            CanvasEdited(canvas.id, wasModified);
+        }
+    } else if (drag.movedAny) {
+        CanvasEdited(canvas.id, drag.wasModified);
+    }
+    drag = {};
+}
+
+// Left drag with an ExportZone tool creates, moves or resizes export zones on the canvas. Escape cancels a drag.
+[[nodiscard]] bool ExportZoneEvent(const Event& event, bool uiWants) noexcept {
+    ZoneScopedN("ExportZoneEvent");
+    ExportZoneDragState& drag = gAppState.exportZoneDrag;
+    const bool dragging = drag.mode != ExportZoneDragMode::None;
+    switch (event.type) {
+        case EventType::Button: {
+            if (event.button.button != Button::Left) {
+                return false;
+            }
+            if (event.button.inputState == InputState::Release) {
+                if (dragging) {
+                    ExportZoneDragEnd();
+                }
+                return dragging;
+            }
+            const ToolState& tool = ToolCurrent(gAppState.tools);
+            const CanvasView view = WindowCanvasView(event.button.window);
+            if (event.button.inputState != InputState::Press || uiWants || view == kCanvasViewInvalid || dragging
+                || tool.target != ToolTarget::ExportZone || gAppState.stroke.canvas != kCanvasInvalid) {
+                return false;
+            }
+            const auto point = CanvasPointUnderPointer(view, 1.0f);
+            if (!point) {
+                return false;
+            }
+            const CanvasViewState& viewState = gAppState.canvasViews[view];
+            CanvasState& canvas = gAppState.canvases[viewState.canvas];
+            const double reach = kTransformHandleReachDips / std::max(std::abs(viewState.viewport.zoomX), 1e-6f);
+            const ExportZoneHit hit = ExportZoneHitTest(canvas.exportZones, point->x, point->y, reach);
+            const bool ctrl = HasAnyFlag(gAppState.keyMods, KeyMod::Ctrl);
+            if (hit.mode == ExportZoneDragMode::Resize) {
+                const ExportZone* zone = ExportZoneFind(canvas.exportZones, hit.id);
+                if (!zone) {
+                    return false;
+                }
+                drag = ExportZoneDragState{
+                    .moved = {},
+                    .resizeStart = *zone,
+                    .startX = point->x,
+                    .startY = point->y,
+                    .currentX = point->x,
+                    .currentY = point->y,
+                    .zoneId = hit.id,
+                    .view = view,
+                    .mode = ExportZoneDragMode::Resize,
+                    .handleX = hit.handleX,
+                    .handleY = hit.handleY,
+                    .wasModified = canvas.modified,
+                    .movedAny = false,
+                };
+                return true;
+            }
+            if (hit.mode == ExportZoneDragMode::Move) {
+                ExportZone* zone = ExportZoneFind(canvas.exportZones, hit.id);
+                if (!zone) {
+                    return false;
+                }
+                if (ctrl) {
+                    zone->selected = !zone->selected;
+                    if (!zone->selected) {
+                        return true;
+                    }
+                } else if (!zone->selected) {
+                    for (ExportZone& other : canvas.exportZones) {
+                        other.selected = other.id == hit.id;
+                    }
+                }
+                drag = ExportZoneDragState{
+                    .moved = {},
+                    .resizeStart = {},
+                    .startX = point->x,
+                    .startY = point->y,
+                    .currentX = point->x,
+                    .currentY = point->y,
+                    .zoneId = hit.id,
+                    .view = view,
+                    .mode = ExportZoneDragMode::Move,
+                    .handleX = 0,
+                    .handleY = 0,
+                    .wasModified = canvas.modified,
+                    .movedAny = false,
+                };
+                for (const ExportZone& selected : canvas.exportZones) {
+                    if (selected.selected) {
+                        drag.moved.push_back(ExportZoneDragState::SavedPos{
+                            .id = selected.id, .x = selected.x, .y = selected.y});
+                    }
+                }
+                return true;
+            }
+            if (!ctrl) {
+                for (ExportZone& other : canvas.exportZones) {
+                    other.selected = false;
+                }
+            }
+            drag = ExportZoneDragState{
+                .moved = {},
+                .resizeStart = {},
+                .startX = point->x,
+                .startY = point->y,
+                .currentX = point->x,
+                .currentY = point->y,
+                .zoneId = 0,
+                .view = view,
+                .mode = ExportZoneDragMode::Create,
+                .handleX = 0,
+                .handleY = 0,
+                .wasModified = canvas.modified,
+                .movedAny = false,
+            };
+            return true;
+        }
+        case EventType::Pointer:
+            if (!dragging || gAppState.canvasViews[drag.view].window != event.pointer.window) {
+                return false;
+            }
+            if (const auto point = CanvasPointUnderPointer(drag.view, 1.0f)) {
+                ExportZoneDragApply(CanvasPoint{.x = point->x, .y = point->y});
+            }
+            return true;
+        case EventType::Key:
+            if (!dragging) {
+                return false;
+            }
+            if (event.key.inputState == InputState::Press && event.key.key == Key::Escape) {
+                ExportZoneDragCancel();
+                return true;
+            }
+            if (drag.mode == ExportZoneDragMode::Move || drag.mode == ExportZoneDragMode::Resize) {
+                if (const auto point = CanvasPointUnderPointer(drag.view, 1.0f)) {
+                    ExportZoneDragApply(CanvasPoint{.x = point->x, .y = point->y});
+                }
+            }
+            return false;
+        case EventType::WindowFocus:
+            if (dragging && !event.windowFocus.focused) {
+                ExportZoneDragEnd();
             }
             return false;
         default:
@@ -3322,7 +3881,7 @@ void EyedropperSample() noexcept {
                 return false;
             }
             const ToolState& tool = ToolCurrent(gAppState.tools);
-            if (tool.target == ToolTarget::Tags || AppEyedropperActive()) {
+            if (tool.target == ToolTarget::Tags || tool.target == ToolTarget::ExportZone || AppEyedropperActive()) {
                 return false;
             }
             const bool selecting = tool.target == ToolTarget::Selection;
@@ -3466,6 +4025,27 @@ void ViewTabStep(Window window, int step) noexcept {
         case ActionId::CanvasExport:
             AppExport(window);
             return {};
+        case ActionId::ExportZoneNew:
+            AppExportZoneNew(window, false);
+            return {};
+        case ActionId::ExportZoneExport:
+            AppExportZoneExport(window, arg);
+            return {};
+        case ActionId::ExportZoneExportSelected:
+            AppExportZoneExportSelected(window);
+            return {};
+        case ActionId::ExportZoneBrowse:
+            AppExportZoneBrowse(window, arg);
+            return {};
+        case ActionId::ExportZoneDelete:
+            AppExportZoneDelete(window, arg);
+            return {};
+        case ActionId::ExportZoneFocus:
+            AppExportZoneFocus(window, arg);
+            return {};
+        case ActionId::ExportZoneDuplicate:
+            AppExportZoneDuplicate(window, arg);
+            return {};
         case ActionId::DebugBenchmark:
             AppBenchmarkStart(window);
             return {};
@@ -3573,6 +4153,7 @@ void ViewTabStep(Window window, int step) noexcept {
         case ActionId::PanelTools:
         case ActionId::PanelLayers:
         case ActionId::PanelTags:
+        case ActionId::PanelExportZones:
         case ActionId::PanelColor:
         case ActionId::PanelHelp:
         case ActionId::PanelMenuBar:
@@ -3588,6 +4169,7 @@ void ViewTabStep(Window window, int step) noexcept {
                             : action == ActionId::PanelTools        ? gUiState.toolsShown[window]
                             : action == ActionId::PanelLayers       ? gUiState.layersShown[window]
                             : action == ActionId::PanelTags         ? gUiState.tagsShown[window]
+                            : action == ActionId::PanelExportZones  ? gUiState.exportZonesShown[window]
                             : action == ActionId::PanelColor        ? gUiState.colorShown[window]
                             : action == ActionId::PanelHelp         ? gUiState.helpShown[window]
                             : action == ActionId::PanelMenuBar      ? gUiState.menuBarShown[window]
@@ -3815,7 +4397,7 @@ void ActionEnd(ActionId action) noexcept {
     const AppState& app = gAppState;
     const StrokeState& stroke = app.stroke;
     if (streaming || app.paste.canvas != kCanvasInvalid || app.exporting.canvas != kCanvasInvalid
-        || !app.historyPool.ops.empty()
+        || !app.exportQueue.empty() || !app.historyPool.ops.empty()
         || std::ranges::any_of(app.tools.shaders,
                                [](const ToolShader& shader) { return shader.compiling || shader.ready; })
         || (stroke.canvas != kCanvasInvalid
@@ -3853,7 +4435,8 @@ void Autosave() noexcept {
     const auto now = std::chrono::steady_clock::now();
     if (!app.autosaveInput || now - app.autosaveTime < kAutosaveInterval || app.modal
         || (app.stroke.canvas != kCanvasInvalid && !app.stroke.ended) || app.paste.canvas != kCanvasInvalid
-        || app.navigate.mode != NavigateMode::None || app.brushAdjust.mode != BrushAdjustMode::None) {
+        || app.navigate.mode != NavigateMode::None || app.brushAdjust.mode != BrushAdjustMode::None
+        || app.exportZoneDrag.mode != ExportZoneDragMode::None) {
         return;
     }
     app.autosaveTime = now;
@@ -4128,7 +4711,8 @@ Result<void> AppEvent(Event event) noexcept {
         && event.button.window < kWindowMax && gAppState.navigate.mode == NavigateMode::None
         && gAppState.brushAdjust.mode == BrushAdjustMode::None
         && (gAppState.stroke.canvas == kCanvasInvalid || gAppState.stroke.ended) && !AppTransforming()
-        && gAppState.eyedropper.view == kCanvasViewInvalid && gAppState.tagDrag.view == kCanvasViewInvalid) {
+        && gAppState.eyedropper.view == kCanvasViewInvalid && gAppState.tagDrag.view == kCanvasViewInvalid
+        && gAppState.exportZoneDrag.mode == ExportZoneDragMode::None) {
         WindowLayout& layout = gAppState.layouts[event.button.window];
         const std::uint8_t pane = LayoutPaneAt(event.button.window, gAppState.pointerX, gAppState.pointerY);
         if (pane != layout.focused && layout.nodes[pane].active != kCanvasViewInvalid) {
@@ -4136,7 +4720,7 @@ Result<void> AppEvent(Event event) noexcept {
         }
     }
     if (BrushAdjust(event) || Navigate(event, uiWants) || TransformEvent(event, uiWants) || TagDrag(event, uiWants)
-        || Eyedropper(event, uiWants) || Paint(event, uiWants)) {
+        || ExportZoneEvent(event, uiWants) || Eyedropper(event, uiWants) || Paint(event, uiWants)) {
         return {};
     }
     if (event.type == EventType::Key) {
@@ -4166,6 +4750,11 @@ Result<void> AppEvent(Event event) noexcept {
                 drag.view != kCanvasViewInvalid
                 && gAppState.canvasViews[drag.view].window == event.windowDestroy.window) {
                 gAppState.tagDrag = {};
+            }
+            if (const ExportZoneDragState& drag = gAppState.exportZoneDrag;
+                drag.view != kCanvasViewInvalid
+                && gAppState.canvasViews[drag.view].window == event.windowDestroy.window) {
+                gAppState.exportZoneDrag = {};
             }
             // The window owns its views.
             for (CanvasViewState& view : gAppState.canvasViews) {
@@ -4522,6 +5111,51 @@ void AppTagDelete(Window window, std::uint32_t tag) noexcept {
     CanvasEdited(canvas->id, wasModified);
 }
 
+void AppExportZoneNew(Window window, bool fromSelection) noexcept {
+    ZoneScopedN("AppExportZoneNew");
+    const CanvasView view = WindowCanvasView(window);
+    if (view == kCanvasViewInvalid) {
+        return;
+    }
+    const CanvasViewState& viewState = gAppState.canvasViews[view];
+    CanvasState& canvas = gAppState.canvases[viewState.canvas];
+    std::int64_t x = 0;
+    std::int64_t y = 0;
+    std::uint32_t width = kExportZoneWidthDefault;
+    std::uint32_t height = kExportZoneHeightDefault;
+    if (fromSelection && canvas.selection != kLayerInvalid && !SelectionEmpty(canvas.selectionBounds)) {
+        const auto minX = static_cast<std::int64_t>(std::floor(canvas.selectionBounds.minX));
+        const auto minY = static_cast<std::int64_t>(std::floor(canvas.selectionBounds.minY));
+        const auto maxX = static_cast<std::int64_t>(std::ceil(canvas.selectionBounds.maxX));
+        const auto maxY = static_cast<std::int64_t>(std::ceil(canvas.selectionBounds.maxY));
+        x = minX;
+        y = minY;
+        width = static_cast<std::uint32_t>(
+            std::clamp(maxX - minX, std::int64_t{1}, static_cast<std::int64_t>(kPlatformImageSideMax)));
+        height = static_cast<std::uint32_t>(
+            std::clamp(maxY - minY, std::int64_t{1}, static_cast<std::int64_t>(kPlatformImageSideMax)));
+    } else {
+        x = static_cast<std::int64_t>(std::llround(viewState.viewport.posX - (static_cast<double>(width) * 0.5)));
+        y = static_cast<std::int64_t>(std::llround(viewState.viewport.posY - (static_cast<double>(height) * 0.5)));
+    }
+    for (ExportZone& existing : canvas.exportZones) {
+        existing.selected = false;
+    }
+    const bool wasModified = canvas.modified;
+    canvas.exportZones.push_back(ExportZone{
+        .path = {},
+        .x = x,
+        .y = y,
+        .width = width,
+        .height = height,
+        .id = canvas.nextExportZoneId++,
+        .background = true,
+        .selected = true,
+    });
+    canvas.modified = true;
+    CanvasEdited(canvas.id, wasModified);
+}
+
 Text ActionBlocked(Window window, ActionId action, std::uint32_t arg) noexcept {
     const AppState& app = gAppState;
     const CanvasView view = WindowCanvasView(window);
@@ -4554,7 +5188,7 @@ Text ActionBlocked(Window window, ActionId action, std::uint32_t arg) noexcept {
             if (blocked != Text::Count_) {
                 return blocked;
             }
-            if (app.exporting.canvas != kCanvasInvalid) {
+            if (app.exporting.canvas != kCanvasInvalid || !app.exportQueue.empty()) {
                 return Text::ReasonExporting;
             }
             TileGridPos min{};
@@ -4562,11 +5196,52 @@ Text ActionBlocked(Window window, ActionId action, std::uint32_t arg) noexcept {
             const bool selected = canvas->selection != kLayerInvalid && !SelectionEmpty(canvas->selectionBounds);
             return selected || CanvasDrawnGrid(*canvas, min, max) ? Text::Count_ : Text::ReasonNothingDrawn;
         }
+        case ActionId::ExportZoneNew:
+            return needsCanvas();
+        case ActionId::ExportZoneExport: {
+            const Text blocked = needsEdit();
+            if (blocked != Text::Count_) {
+                return blocked;
+            }
+            if (app.exporting.canvas != kCanvasInvalid || !app.exportQueue.empty()) {
+                return Text::ReasonExporting;
+            }
+            return ExportZoneFind(canvas->exportZones, arg) ? Text::Count_ : Text::ReasonNoExportZone;
+        }
+        case ActionId::ExportZoneExportSelected: {
+            const Text blocked = needsEdit();
+            if (blocked != Text::Count_) {
+                return blocked;
+            }
+            if (app.exporting.canvas != kCanvasInvalid || !app.exportQueue.empty()) {
+                return Text::ReasonExporting;
+            }
+            bool anySelected = false;
+            for (const ExportZone& zone : canvas->exportZones) {
+                if (!zone.selected) {
+                    continue;
+                }
+                anySelected = true;
+                if (zone.path.empty()) {
+                    return Text::ReasonExportZoneNoPath;
+                }
+            }
+            return anySelected ? Text::Count_ : Text::ReasonNoExportZoneSelected;
+        }
+        case ActionId::ExportZoneBrowse:
+        case ActionId::ExportZoneDelete:
+        case ActionId::ExportZoneFocus:
+        case ActionId::ExportZoneDuplicate:
+            if (!canvas) {
+                return Text::ReasonNoCanvas;
+            }
+            return ExportZoneFind(canvas->exportZones, arg) ? Text::Count_ : Text::ReasonNoExportZone;
         case ActionId::DebugBenchmark:
             if (app.benchmark.phase != BenchmarkPhase::None) {
                 return Text::ReasonBenchmarking;
             }
-            return app.exporting.canvas != kCanvasInvalid ? Text::ReasonExporting : Text::Count_;
+            return app.exporting.canvas != kCanvasInvalid || !app.exportQueue.empty() ? Text::ReasonExporting
+                                                                                      : Text::Count_;
         case ActionId::HistoryUndo:
         case ActionId::HistoryRedo: {
             if (!canvas) {

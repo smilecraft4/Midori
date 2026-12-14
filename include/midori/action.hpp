@@ -107,6 +107,14 @@ enum struct ActionId : std::uint8_t {
     ViewZoomActual,
     CanvasExport,
     DebugBenchmark,
+    PanelExportZones,
+    ExportZoneNew,
+    ExportZoneExport,
+    ExportZoneExportSelected,
+    ExportZoneBrowse,
+    ExportZoneDelete,
+    ExportZoneFocus,
+    ExportZoneDuplicate,
     Count_,
 };
 
@@ -248,6 +256,17 @@ constexpr std::array<ActionInfo, std::to_underlying(ActionId::Count_)> kActions 
      .description = "Export what the canvas shows as a PNG image: the selection, or else everything drawn"},
     {.name = "debug.benchmark",
      .description = "Time painting, navigating, saving, opening and exporting a generated canvas, in a tab of its own"},
+    {.name = "panel.exportZones", .description = "Show or hide the export zones panel"},
+    {.name = "exportZone.new", .description = "New export zone at the view center"},
+    {.name = "exportZone.export", .description = "Export an export zone to its output PNG path", .argName = "id"},
+    {.name = "exportZone.exportSelected",
+     .description = "Export every selected export zone to its output PNG path"},
+    {.name = "exportZone.browse",
+     .description = "Pick the output PNG path of an export zone",
+     .argName = "id"},
+    {.name = "exportZone.delete", .description = "Delete an export zone", .argName = "id"},
+    {.name = "exportZone.focus", .description = "Frame an export zone in the view", .argName = "id"},
+    {.name = "exportZone.duplicate", .description = "Duplicate an export zone", .argName = "id"},
 }};
 
 // Where a binding applies. Each lies within the one before, so Navigate is active with Canvas and Global around it, and
