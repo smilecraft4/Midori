@@ -926,7 +926,7 @@ void ColorWindow(Window window, ToolsState& tools) noexcept {
             const ImVec2 min = ImGui::GetItemRectMin();
             const ImVec2 max = ImGui::GetItemRectMax();
             ImGui::GetWindowDrawList()->AddRect(ImVec2(min.x - 2.0f, min.y - 2.0f), ImVec2(max.x + 2.0f, max.y + 2.0f),
-                                                accent, 0.0f, 2.0f);
+                                                accent, 0.0f, 1.0f);
         }
         if (ImGui::BeginPopupContextItem("##slotMenu")) {
             ImGui::BeginDisabled(tools.colors.size() <= kColorSlotsMin);
@@ -1404,7 +1404,7 @@ void TagsOverlay(const CanvasViewState* view, const WindowState& windowState, co
     };
     // The tiles carrying every tag of `mask`: a faint fill, and a line along every tile side the zone does not continue
     // past. One tag's zone is in its color, several tags' in the accent.
-    const float thickness = std::max(1.0f, std::round(windowState.dpiScale));
+    constexpr float kThickness = 1.0f;
     std::vector<TileKey> keys;
     const auto zoneDraw = [&](std::uint64_t mask) {
         keys.clear();
@@ -1425,7 +1425,7 @@ void TagsOverlay(const CanvasViewState* view, const WindowState& windowState, co
         };
         const auto side = [&](double x0, double y0, double x1, double y1) {
             drawList->AddLine(CanvasToScreen(*view, windowState.dpiScale, x0, y0),
-                              CanvasToScreen(*view, windowState.dpiScale, x1, y1), edge, thickness);
+                              CanvasToScreen(*view, windowState.dpiScale, x1, y1), edge, kThickness);
         };
         for (const TileKey key : keys) {
             const TileGridPos pos = TileKeyGridPos(key);
@@ -1778,7 +1778,7 @@ void StateOverlay(const WindowState& windowState, const CanvasViewState* view, c
             drawList->AddRectFilled(ImVec2(min.x + shadow, min.y + shadow), ImVec2(max.x + shadow, max.y + shadow),
                                     IM_COL32(0, 0, 0, 100));
             drawList->AddRectFilled(min, max, ImGui::ColorConvertFloat4ToU32(ImVec4(color.r, color.g, color.b, 1.0f)));
-            drawList->AddRect(min, max, IM_COL32(255, 255, 255, 170), 0.0f, shadow);
+            drawList->AddRect(min, max, IM_COL32(255, 255, 255, 170), 0.0f, 1.0f);
             right = min.x;
         }
         right -= gap;
@@ -2799,6 +2799,19 @@ void ApplyDpiScale(float dpiScale) noexcept {
     ImGuiStyle style{};
     ImGui::StyleColorsDark(&style);
     style.ScaleAllSizes(dpiScale);
+    // Keep every UI border and separator at most 1 physical pixel, even on HiDPI monitors.
+    style.WindowBorderSize = std::min(style.WindowBorderSize, 1.0f);
+    style.ChildBorderSize = std::min(style.ChildBorderSize, 1.0f);
+    style.PopupBorderSize = std::min(style.PopupBorderSize, 1.0f);
+    style.FrameBorderSize = std::min(style.FrameBorderSize, 1.0f);
+    style.ImageBorderSize = std::min(style.ImageBorderSize, 1.0f);
+    style.TabBorderSize = std::min(style.TabBorderSize, 1.0f);
+    style.TabBarBorderSize = std::min(style.TabBarBorderSize, 1.0f);
+    style.TabBarOverlineSize = std::min(style.TabBarOverlineSize, 1.0f);
+    style.DragDropTargetBorderSize = std::min(style.DragDropTargetBorderSize, 1.0f);
+    style.SeparatorSize = std::min(style.SeparatorSize, 1.0f);
+    style.SeparatorTextBorderSize = std::min(style.SeparatorTextBorderSize, 1.0f);
+    style.DockingSeparatorSize = std::min(style.DockingSeparatorSize, 1.0f);
     style.FontSizeBase = kFontSize;
     style.FontScaleDpi = dpiScale;
     ImGui::GetStyle() = style;
@@ -3063,6 +3076,13 @@ void PanesDraw(Window window, const WindowState& windowState) noexcept {
         background->AddRectFilled(ImVec2(right, top), ImVec2(width, bottom), fill);
     }
     const float strip = std::round(kLayoutTabStripDips * windowState.dpiScale);
+    const bool gestureActive =
+        (gAppState.stroke.canvas != kCanvasInvalid && !gAppState.stroke.ended)
+        || gAppState.navigate.mode != NavigateMode::None || gAppState.brushAdjust.mode != BrushAdjustMode::None
+        || gAppState.transform.drag != TransformDrag::None || gAppState.tagDrag.view != kCanvasViewInvalid
+        || gAppState.exportZoneDrag.mode != ExportZoneDragMode::None
+        || gAppState.eyedropper.view != kCanvasViewInvalid;
+    const ImVec2 mouse = ImGui::GetMousePos();
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
     ImGui::PushStyleColor(ImGuiCol_WindowBg, opaque(ImGuiCol_WindowBg));
@@ -3072,14 +3092,33 @@ void PanesDraw(Window window, const WindowState& windowState) noexcept {
         if (node.split == LayoutSplit::None) {
             std::array<CanvasView, kCanvasViewMax> tabs{};
             const std::uint32_t count = AppPaneTabs(window, i, tabs);
-            if (count > 1) {
+            // Auto-hide the tab strip unless the pointer is in the top reveal zone and no stroke/drag is active.
+            const bool inStrip =
+                !gestureActive && windowState.hovered && ImGui::IsMousePosValid()
+                && mouse.x >= static_cast<float>(node.rect.x)
+                && mouse.x < static_cast<float>(node.rect.x + node.rect.width)
+                && mouse.y >= static_cast<float>(node.rect.y)
+                && mouse.y < static_cast<float>(node.rect.y) + strip;
+            if (count > 1 && inStrip) {
                 ImGui::SetNextWindowPos(ImVec2(static_cast<float>(node.rect.x), static_cast<float>(node.rect.y)));
                 ImGui::SetNextWindowSize(ImVec2(static_cast<float>(node.rect.width), strip));
-                ImGui::PushStyleVar(
-                    ImGuiStyleVar_WindowPadding,
-                    ImVec2(ImGui::GetStyle().FramePadding.x, std::max(0.0f, (strip - ImGui::GetFrameHeight()) * 0.5f)));
+                ImGui::SetNextWindowBgAlpha(0.0f);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ImGui::GetStyle().FramePadding.x, 0.0f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1.0f, 1.0f));
+                ImGui::PushStyleVar(ImGuiStyleVar_TabRounding, 0.0f);
+                ImGui::PushStyleVar(ImGuiStyleVar_TabBorderSize, 1.0f);
+                ImGui::PushStyleVar(ImGuiStyleVar_TabBarBorderSize, 0.0f);
+                ImVec4 tabBg = ImGui::GetStyleColorVec4(ImGuiCol_Tab);
+                tabBg.w = 0.78f;
+                ImVec4 tabActive = ImGui::GetStyleColorVec4(ImGuiCol_TabSelected);
+                tabActive.w = 0.90f;
+                ImVec4 tabHover = ImGui::GetStyleColorVec4(ImGuiCol_TabHovered);
+                tabHover.w = 0.90f;
+                ImGui::PushStyleColor(ImGuiCol_Tab, tabBg);
+                ImGui::PushStyleColor(ImGuiCol_TabSelected, tabActive);
+                ImGui::PushStyleColor(ImGuiCol_TabHovered, tabHover);
                 const std::string name = std::format("##tabs{}", i);
-                if (ImGui::Begin(name.c_str(), nullptr, kChrome)
+                if (ImGui::Begin(name.c_str(), nullptr, kChrome | ImGuiWindowFlags_NoBackground)
                     && ImGui::BeginTabBar("##tabBar", ImGuiTabBarFlags_FittingPolicyScroll)) {
                     for (std::uint32_t t = 0; t < count; ++t) {
                         const CanvasView view = tabs[t];
@@ -3104,7 +3143,8 @@ void PanesDraw(Window window, const WindowState& windowState) noexcept {
                     ImGui::EndTabBar();
                 }
                 ImGui::End();
-                ImGui::PopStyleVar();
+                ImGui::PopStyleColor(3);
+                ImGui::PopStyleVar(5);
             }
             ImGui::PopID();
             continue;
@@ -3146,7 +3186,6 @@ void PanesDraw(Window window, const WindowState& windowState) noexcept {
             const float room =
                 (columns ? static_cast<float>(node.rect.width) : static_cast<float>(node.rect.height)) - gap;
             if (active && room > 0.0f) {
-                const ImVec2 mouse = ImGui::GetIO().MousePos;
                 const float along =
                     columns ? mouse.x - static_cast<float>(node.rect.x) : mouse.y - static_cast<float>(node.rect.y);
                 layout.nodes[i].share = std::clamp((along - (gap * 0.5f)) / room, 0.05f, 0.95f);

@@ -204,21 +204,16 @@ void ViewTabRemove(CanvasView view) noexcept {
     }
 }
 
-// The node and what it holds over `area`: a split's two sides around its handle, a pane's active view under its tab
-// strip, which shows with two tabs or more.
-void LayoutLay(Window window, float dpiScale, std::uint8_t index, CanvasViewRect area) noexcept {
+// The node and what it holds over `area`: a split's two sides around its handle, or a pane's active view filling the
+// whole pane (its tab strip overlays the top on hover).
+void LayoutLay(Window window, std::uint8_t index, CanvasViewRect area) noexcept {
     LayoutNode& node = gAppState.layouts[window].nodes[index];
     node.rect = area;
     if (node.split == LayoutSplit::None) {
         if (node.active == kCanvasViewInvalid) {
             return;
         }
-        std::array<CanvasView, kCanvasViewMax> tabs{};
-        const int strip = AppPaneTabs(window, index, tabs) > 1
-                            ? std::min(static_cast<int>(std::lround(kLayoutTabStripDips * dpiScale)), area.height)
-                            : 0;
-        gAppState.canvasViews[node.active].rect =
-            CanvasViewRect{.x = area.x, .y = area.y + strip, .width = area.width, .height = area.height - strip};
+        gAppState.canvasViews[node.active].rect = area;
         return;
     }
     const int gap = kLayoutSplitterPixels;
@@ -238,8 +233,8 @@ void LayoutLay(Window window, float dpiScale, std::uint8_t index, CanvasViewRect
     }
     const std::uint8_t firstNode = node.first;
     const std::uint8_t secondNode = node.second;
-    LayoutLay(window, dpiScale, firstNode, a);
-    LayoutLay(window, dpiScale, secondNode, b);
+    LayoutLay(window, firstNode, a);
+    LayoutLay(window, secondNode, b);
 }
 
 // The pane holding the client-area point, the focused one when none does.
@@ -5543,7 +5538,7 @@ void AppLayoutUpdate(Window window) noexcept {
     std::array<CanvasView, kCanvasViewMax> tabs{};
     const bool divided = layout.count > 1 || AppPaneTabs(window, 0, tabs) > 1;
     const CanvasViewRect& area = layout.area;
-    LayoutLay(window, state->dpiScale, 0,
+    LayoutLay(window, 0,
               divided && area.width > 0 && area.height > 0
                   ? area
                   : CanvasViewRect{.x = 0, .y = 0, .width = state->width, .height = state->height});

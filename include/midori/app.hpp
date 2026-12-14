@@ -161,8 +161,9 @@ enum struct LayoutSplit : std::uint8_t {
     Rows,    // `first` above `second`
 };
 
-// A pane's tab strip, shown with two tabs or more, in DIPs. The line between the two sides of a split is one physical
-// pixel; its handle reaches kLayoutSplitterGrabDips over both sides.
+// A pane's tab strip, auto-shown when hovering the top of a pane with two tabs or more while no stroke or drag is in
+// progress, in DIPs. The line between the two sides of a split is one physical pixel; its handle reaches
+// kLayoutSplitterGrabDips over both sides.
 constexpr float kLayoutTabStripDips = 26.0f;
 constexpr int kLayoutSplitterPixels = 1;
 constexpr float kLayoutSplitterGrabDips = 3.0f;
