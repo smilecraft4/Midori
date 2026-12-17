@@ -36,7 +36,11 @@ constexpr std::array<std::string_view, std::to_underlying(BlendMode::Count_)> kB
     "normal", "multiply", "add", "screen", "normalOkLab", "erase", "min", "max",
 };
 constexpr std::array<std::string_view, 3> kToolShapeNames = {"path", "box", "lasso"};
-constexpr std::array<std::string_view, 5> kToolTargetNames = {"layer", "selection", "tags", "color", "exportZone"};
+constexpr std::array<std::string_view, 6> kToolTargetNames = {"layer", "selection",  "tags",
+                                                              "color", "exportZone", "ruler"};
+constexpr std::array<std::string_view, std::to_underlying(RulerKind::Count_)> kRulerKindNames = {
+    "line",
+};
 constexpr std::array<std::string_view, std::to_underlying(EyedropperSource::Count_)> kEyedropperSourceNames = {
     "canvas",
     "layer",
@@ -45,7 +49,7 @@ constexpr std::array<std::string_view, std::to_underlying(SelectionOp::Count_)> 
     "replace", "add", "subtract", "intersect", "exclude",
 };
 // Bumped like kPreferencesVersion, for tools.json and workspace.json.
-constexpr int kToolsVersion = 3;
+constexpr int kToolsVersion = 4;
 constexpr std::array<std::string_view, kBrushInputCount> kBrushInputNames = {
     "pressure", "tiltX", "tiltY", "speed", "random",
 };
@@ -456,6 +460,9 @@ ToolState ReadTool(const Json& json, ToolsState& tools) noexcept {
     if (const int target = ReadName(json, "target", kToolTargetNames); target >= 0) {
         tool.target = static_cast<ToolTarget>(target);
     }
+    if (const int rulerKind = ReadName(json, "rulerKind", kRulerKindNames); rulerKind >= 0) {
+        tool.rulerKind = static_cast<RulerKind>(rulerKind);
+    }
     if (const int shape = ReadName(json, "shape", kToolShapeNames); shape >= 0) {
         tool.shape = static_cast<ToolShape>(shape);
     }
@@ -473,6 +480,7 @@ Json ToolJson(const ToolState& tool, const ToolsState& tools) noexcept {
         {"id", tool.id},
         {"name", tool.name.data()},
         {"target", kToolTargetNames[std::to_underlying(tool.target)]},
+        {"rulerKind", kRulerKindNames[std::to_underlying(tool.rulerKind)]},
         {"shape", kToolShapeNames[std::to_underlying(tool.shape)]},
         {"blendMode", kBlendModeNames[std::to_underlying(tool.blendMode)]},
         {"selectionOp", kSelectionOpNames[std::to_underlying(tool.selectionOp)]},
@@ -503,8 +511,9 @@ ToolState ToolMake(std::uint32_t id, std::string_view name, ToolTarget target, T
     return tool;
 }
 
-// Six distinct categories: Paint (Paint, Paint Lasso), Erase (Erase, Erase Lasso), Select (Select Box, Select
-// Lasso), Tag (Tag Box, Tag Lasso), Eyedropper, and Export. Paint and Erase start with pressure-sensitive brushes.
+// Seven distinct categories: Paint (Paint, Paint Lasso), Erase (Erase, Erase Lasso), Select (Select Box, Select
+// Lasso), Tag (Tag Box, Tag Lasso), Eyedropper, Export, and Ruler. Paint and Erase start with pressure-sensitive
+// brushes.
 void ToolsDefault(ToolsState& tools, const Json& preferences) noexcept {
     tools.library.push_back(ToolMake(1, "Paint", ToolTarget::Layer, ToolShape::Path, BlendMode::Normal, tools, true));
     tools.library.push_back(
@@ -519,6 +528,7 @@ void ToolsDefault(ToolsState& tools, const Json& preferences) noexcept {
     tools.library.push_back(ToolMake(8, "Tag Lasso", ToolTarget::Tags, ToolShape::Lasso, BlendMode::Normal, tools));
     tools.library.push_back(ToolMake(9, "Eyedropper", ToolTarget::Color, ToolShape::Path, BlendMode::Normal, tools));
     tools.library.push_back(ToolMake(10, "Export", ToolTarget::ExportZone, ToolShape::Box, BlendMode::Normal, tools));
+    tools.library.push_back(ToolMake(11, "Line Ruler", ToolTarget::Ruler, ToolShape::Path, BlendMode::Normal, tools));
     tools.slots = {
         ToolbarSlot{.tools = {1, 2}, .id = 1, .last = 1},
         ToolbarSlot{.tools = {3, 4}, .id = 2, .last = 3},
@@ -526,6 +536,7 @@ void ToolsDefault(ToolsState& tools, const Json& preferences) noexcept {
         ToolbarSlot{.tools = {7, 8}, .id = 4, .last = 7},
         ToolbarSlot{.tools = {9}, .id = 5, .last = 9},
         ToolbarSlot{.tools = {10}, .id = 6, .last = 10},
+        ToolbarSlot{.tools = {11}, .id = 7, .last = 11},
     };
     tools.current = 1;
     tools.slot = 1;

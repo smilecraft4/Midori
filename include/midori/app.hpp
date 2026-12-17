@@ -257,6 +257,26 @@ struct ExportZoneDragState {
     bool movedAny{};             // true once the drag actually changed a zone
 };
 
+// An interactive create, move or handle drag of rulers on `view`.
+struct RulerDragState {
+    struct SavedLine {
+        std::uint32_t id;
+        LineRuler line;
+    };
+    std::vector<SavedLine> moved; // original endpoints of every selected ruler being moved
+    Ruler handleStart;            // original ruler whose handle is being dragged
+    double startX{};              // canvas units at press
+    double startY{};
+    double currentX{};            // canvas units at last pointer move
+    double currentY{};
+    std::uint32_t rulerId{};      // Handle: ruler being edited; Move: ruler pressed
+    CanvasView view{kCanvasViewInvalid};
+    RulerDragMode mode{};         // None while not dragging
+    std::uint8_t handleIndex{};   // Line: 0 = point A, 1 = point B
+    bool wasModified{};           // canvas.modified before drag started, restored on Escape
+    bool movedAny{};              // true once the drag actually changed a ruler
+};
+
 enum struct BenchmarkPhase : std::uint8_t {
     None,
     Paint,    // strokes over a generated scene, until every tile is composited
@@ -305,6 +325,8 @@ struct AppState {
     CopyState copy;
     TagDragState tagDrag;
     ExportZoneDragState exportZoneDrag;
+    RulerDragState rulerDrag;
+    std::uint32_t strokeRulerId{}; // ruler id locked for the active stroke, 0 for none
     EyedropperState eyedropper;
     ExportState exporting;
     std::vector<ExportJob> exportQueue;
@@ -419,6 +441,11 @@ void AppTagDelete(Window window, std::uint32_t tag) noexcept;
 
 // Export zones on the window's canvas, outside history.
 void AppExportZoneNew(Window window, bool fromSelection = false) noexcept;
+
+// Snaps a canvas point `(x, y)` on `view` to the canvas's rulers when `canvas.rulerSnap` is enabled.
+// When `lockedId != 0`, snaps directly to that ruler regardless of distance (used during an active stroke).
+[[nodiscard]] RulerSnap AppRulerSnapForView(CanvasView view, double x, double y,
+                                            std::uint32_t lockedId = 0) noexcept;
 
 // A left drag picks a color rather than paints or selects: the current tool is a Color tool, or a brush in paint mode
 // (a Layer tool's path, not erasing) while a tool.eyedropper binding is held.

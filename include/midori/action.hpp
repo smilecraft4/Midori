@@ -115,6 +115,10 @@ enum struct ActionId : std::uint8_t {
     ExportZoneDelete,
     ExportZoneFocus,
     ExportZoneDuplicate,
+    RulerSnapToggle,
+    RulerDelete,
+    RulerClear,
+    RulerToggleEnabled,
     Count_,
 };
 
@@ -267,6 +271,10 @@ constexpr std::array<ActionInfo, std::to_underlying(ActionId::Count_)> kActions 
     {.name = "exportZone.delete", .description = "Delete an export zone", .argName = "id"},
     {.name = "exportZone.focus", .description = "Frame an export zone in the view", .argName = "id"},
     {.name = "exportZone.duplicate", .description = "Duplicate an export zone", .argName = "id"},
+    {.name = "ruler.snapToggle", .description = "Toggle snapping painting strokes to rulers"},
+    {.name = "ruler.delete", .description = "Delete a ruler, or the selected rulers when id is 0", .argName = "id"},
+    {.name = "ruler.clear", .description = "Delete every ruler on the canvas"},
+    {.name = "ruler.toggleEnabled", .description = "Enable or disable snapping for a ruler", .argName = "id"},
 }};
 
 // Where a binding applies. Each lies within the one before, so Navigate is active with Canvas and Global around it, and
@@ -338,6 +346,7 @@ constexpr std::array kDefaultBindings = {
     KeyBindingText{.keys = "M", .action = ActionId::ToolbarSlot, .arg = 3, .context = ActionContext::Canvas},
     KeyBindingText{.keys = "T", .action = ActionId::ToolbarSlot, .arg = 4, .context = ActionContext::Canvas},
     KeyBindingText{.keys = "I", .action = ActionId::ToolbarSlot, .arg = 5, .context = ActionContext::Canvas},
+    KeyBindingText{.keys = "R", .action = ActionId::ToolbarSlot, .arg = 7, .context = ActionContext::Canvas},
     KeyBindingText{.keys = "Alt", .action = ActionId::ToolEyedropper, .context = ActionContext::Canvas},
     KeyBindingText{.keys = "Shift(Hold)", .action = ActionId::SelectionOp, .arg = 1, .context = ActionContext::Canvas},
     KeyBindingText{.keys = "Alt(Hold)", .action = ActionId::SelectionOp, .arg = 2, .context = ActionContext::Canvas},

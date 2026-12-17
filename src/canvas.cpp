@@ -474,6 +474,12 @@ namespace {
     if (const int rc = put(file.metaDbi, Val(exportZonesKey), exportZonesVal); rc != MDBX_SUCCESS) {
         return fail("mdbx_put export zones", rc);
     }
+    const auto rulersKey = std::to_underlying(CanvasFileMeta::Rulers);
+    std::vector<std::byte> rulersData = RulersSerialize(canvas.rulers);
+    const MDBX_val rulersVal{.iov_base = rulersData.data(), .iov_len = rulersData.size()};
+    if (const int rc = put(file.metaDbi, Val(rulersKey), rulersVal); rc != MDBX_SUCCESS) {
+        return fail("mdbx_put rulers", rc);
+    }
 
     // The layers in the order, and the Deleted ones history can still bring back, with their tiles.
     for (Layer id = 0; id < canvas.largestLayer; ++id) {
@@ -1246,6 +1252,17 @@ Result<Canvas> CanvasOpen(const std::filesystem::path& path) noexcept {
     } else if (rc != MDBX_NOTFOUND) {
         return fail("export zones", rc);
     }
+    const auto rulersKey = std::to_underlying(CanvasFileMeta::Rulers);
+    key = Val(rulersKey);
+    if (const int rc = mdbx_get(txn, canvas.file.metaDbi, &key, &value); rc == MDBX_SUCCESS) {
+        const std::span<const std::byte> bytes(static_cast<const std::byte*>(value.iov_base), value.iov_len);
+        if (!RulersDeserialize(bytes, canvas.rulers)) {
+            return fail("rulers", MDBX_SUCCESS);
+        }
+        canvas.nextRulerId = static_cast<std::uint32_t>(canvas.rulers.size()) + 1;
+    } else if (rc != MDBX_NOTFOUND) {
+        return fail("rulers", rc);
+    }
 
     // Out of the order, only Deleted layers have an entry; with no history left to bring them back, they are purged.
     std::vector<bool> stored(canvas.largestLayer);
@@ -1485,6 +1502,10 @@ void CanvasDestroy(Canvas canvas) noexcept {
     if (const CanvasView dragView = gAppState.exportZoneDrag.view;
         dragView != kCanvasViewInvalid && gAppState.canvasViews[dragView].canvas == canvas) {
         gAppState.exportZoneDrag = {};
+    }
+    if (const CanvasView dragView = gAppState.rulerDrag.view;
+        dragView != kCanvasViewInvalid && gAppState.canvasViews[dragView].canvas == canvas) {
+        gAppState.rulerDrag = {};
     }
     // Its jobs use its envs; after them, its slots either have no copy recorded yet, or finish on the GPU orphaned.
     JobsWaitIdle();

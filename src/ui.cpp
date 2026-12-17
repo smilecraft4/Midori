@@ -995,8 +995,109 @@ void ToolWindow(Window window, ToolsState& tools) noexcept {
         if (ImGui::RadioButton(TextLabel(Text::TargetExportZone), tool.target == ToolTarget::ExportZone)) {
             tool.target = ToolTarget::ExportZone;
         }
+        ImGui::SameLine();
+        if (ImGui::RadioButton(TextLabel(Text::TargetRuler), tool.target == ToolTarget::Ruler)) {
+            tool.target = ToolTarget::Ruler;
+        }
         ImGui::Separator();
-        if (tool.target == ToolTarget::ExportZone) {
+        if (tool.target == ToolTarget::Ruler) {
+            constexpr std::array<Text, std::to_underlying(RulerKind::Count_)> kRulerKindTexts = {
+                Text::RulerKindLine,
+            };
+            const auto kindNames = TextsGet(kRulerKindTexts);
+            int kind = std::to_underlying(tool.rulerKind);
+            if (ImGui::Combo(TextLabel(Text::RulerKindLabel), &kind, kindNames.data(),
+                             static_cast<int>(kindNames.size()))) {
+                tool.rulerKind = static_cast<RulerKind>(kind);
+            }
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextDisabled("%s", TextGet(Text::RulerToolTip));
+            ImGui::PopTextWrapPos();
+            if (CanvasState* canvas = WindowCanvasGet(window)) {
+                ImGui::Checkbox(TextLabel(Text::RulerSnap), &canvas->rulerSnap);
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+                    ImGui::SetTooltip("%s", TextGet(Text::RulerSnapTip));
+                }
+                if (!canvas->rulers.empty()) {
+                    ImGui::SameLine();
+                    if (ImGui::Button(TextLabel(Text::RulerClear))) {
+                        ActionRequestPush(window, ActionId::RulerClear);
+                    }
+                }
+                ImGui::Separator();
+                if (canvas->rulers.empty()) {
+                    ImGui::TextDisabled("%s", TextGet(Text::NoRulers));
+                } else {
+                    std::uint32_t deleteId = 0;
+                    for (std::size_t i = 0; i < canvas->rulers.size(); ++i) {
+                        Ruler& ruler = canvas->rulers[i];
+                        ImGui::PushID(static_cast<int>(ruler.id));
+                        if (ImGui::Checkbox("##enabled", &ruler.enabled)) {
+                            canvas->modified = true;
+                        }
+                        ImGui::SameLine();
+                        char nameBuf[64]{};
+                        std::snprintf(nameBuf, sizeof(nameBuf), TextGet(Text::RulerLineName), ruler.id);
+                        const std::string rowLabel =
+                            std::format("{}  ({:.1f} deg)", nameBuf, RulerLineAngleDegrees(ruler.line));
+                        const float deleteWidth =
+                            ImGui::CalcTextSize("X").x + (ImGui::GetStyle().FramePadding.x * 2.0f);
+                        const float selectableWidth =
+                            std::max(1.0f, ImGui::GetContentRegionAvail().x - deleteWidth - ImGui::GetStyle().ItemSpacing.x);
+                        if (ImGui::Selectable(rowLabel.c_str(), ruler.selected, ImGuiSelectableFlags_None,
+                                              ImVec2(selectableWidth, 0.0f))) {
+                            if (ImGui::GetIO().KeyCtrl) {
+                                ruler.selected = !ruler.selected;
+                            } else {
+                                for (Ruler& other : canvas->rulers) {
+                                    other.selected = other.id == ruler.id;
+                                }
+                            }
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("X")) {
+                            deleteId = ruler.id;
+                        }
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+                            ImGui::SetTooltip("%s", TextGet(Text::RulerDelete));
+                        }
+                        ImGui::PopID();
+                    }
+                    if (deleteId != 0) {
+                        ActionRequestPush(window, ActionId::RulerDelete, deleteId);
+                    }
+                    Ruler* onlySelected = nullptr;
+                    int selectedCount = 0;
+                    for (Ruler& ruler : canvas->rulers) {
+                        if (ruler.selected) {
+                            ++selectedCount;
+                            onlySelected = &ruler;
+                        }
+                    }
+                    if (selectedCount == 1 && onlySelected && onlySelected->kind == RulerKind::Line) {
+                        ImGui::Separator();
+                        auto angleDeg = static_cast<float>(RulerLineAngleDegrees(onlySelected->line));
+                        if (ImGui::DragFloat(TextLabel(Text::RulerAngle), &angleDeg, 0.5f, -180.0f, 180.0f, "%.1f°")) {
+                            const double rad = static_cast<double>(angleDeg) * (std::numbers::pi / 180.0);
+                            const double midX = (onlySelected->line.ax + onlySelected->line.bx) * 0.5;
+                            const double midY = (onlySelected->line.ay + onlySelected->line.by) * 0.5;
+                            const double halfLen =
+                                std::max(std::hypot(onlySelected->line.bx - onlySelected->line.ax,
+                                                    onlySelected->line.by - onlySelected->line.ay)
+                                             * 0.5,
+                                         1.0);
+                            onlySelected->line.ax = midX - (std::cos(rad) * halfLen);
+                            onlySelected->line.ay = midY - (std::sin(rad) * halfLen);
+                            onlySelected->line.bx = midX + (std::cos(rad) * halfLen);
+                            onlySelected->line.by = midY + (std::sin(rad) * halfLen);
+                            canvas->modified = true;
+                        }
+                    }
+                }
+            } else {
+                ImGui::TextDisabled("%s", TextGet(Text::NoCanvas));
+            }
+        } else if (tool.target == ToolTarget::ExportZone) {
             ImGui::PushTextWrapPos(0.0f);
             ImGui::TextDisabled("%s", TextGet(Text::ExportZoneToolTip));
             ImGui::PopTextWrapPos();
@@ -1162,6 +1263,8 @@ void SlotKeysEdit(Window window, std::uint32_t slot) noexcept {
             return "\xEE\xBC\xBC"; // Eyedropper
         case ToolTarget::ExportZone:
             return "\xEE\xA2\x98"; // Upload / Export
+        case ToolTarget::Ruler:
+            return "\xEE\xB5\x9E"; // Ruler (U+ED5E)
     }
     return "";
 }
@@ -1182,6 +1285,8 @@ void SlotKeysEdit(Window window, std::uint32_t slot) noexcept {
             return "Export";
         case ToolTarget::Color:
             return "Eyedropper";
+        case ToolTarget::Ruler:
+            return "Ruler";
     }
     return "";
 }
@@ -1629,6 +1734,117 @@ void ExportZonesOverlay(const CanvasViewState* view, const WindowState& windowSt
             drawList->AddQuad(p0, p1, p2, p3, accent, 1.0f);
             drawLabel(p0, std::format("{}x{}", width, height), true);
         }
+    }
+}
+
+// Purple guide lines for rulers on `view`'s canvas: shows all rulers (with handles and angle readouts) while a Ruler
+// tool is active, otherwise only shows the ruler currently snapped to on hover (and hides it while actively stroking).
+// Behind the UI windows.
+void RulersOverlay(const CanvasViewState* view, const WindowState& windowState, const ToolsState& tools) noexcept {
+    const CanvasState& canvas = gAppState.canvases[view->canvas];
+    const bool toolActive = ToolCurrent(tools).target == ToolTarget::Ruler;
+    const RulerDragState& drag = gAppState.rulerDrag;
+    const bool creating = drag.mode == RulerDragMode::Create && drag.view == view->id;
+    if (canvas.rulers.empty() && !creating) {
+        return;
+    }
+    ZoneScopedN("RulersOverlay");
+    ImDrawList* drawList = ImGui::GetBackgroundDrawList();
+    ImFont* font = ImGui::GetFont();
+    const float fontSize = ImGui::GetFontSize() * 0.85f;
+    const float dpi = windowState.dpiScale;
+
+    constexpr ImU32 kPurpleActive = IM_COL32(168, 85, 247, 130);
+    constexpr ImU32 kPurpleBright = IM_COL32(200, 120, 255, 180);
+    constexpr ImU32 kPurpleMuted = IM_COL32(168, 85, 247, 50);
+    constexpr ImU32 kBadgeBg = IM_COL32(24, 18, 34, 215);
+
+    const double minX = static_cast<double>(view->rect.x);
+    const double minY = static_cast<double>(view->rect.y);
+    const double maxX = static_cast<double>(view->rect.x + view->rect.width);
+    const double maxY = static_cast<double>(view->rect.y + view->rect.height);
+
+    // Hide the ruler while actively stroking along it; highlight the snapped ruler on hover.
+    const StrokeState& stroke = gAppState.stroke;
+    const std::uint32_t drawingRulerId =
+        (stroke.canvas == view->canvas && !stroke.ended) ? gAppState.strokeRulerId : 0;
+    std::uint32_t hoveredSnapRulerId = 0;
+    if (drawingRulerId == 0 && !toolActive && canvas.rulerSnap && ToolCurrent(tools).target == ToolTarget::Layer
+        && ToolCurrent(tools).shape == ToolShape::Path && !AppEyedropperActive()) {
+        const ImVec2 mouse = ImGui::GetMousePos();
+        if (ImGui::IsMousePosValid() && !ImGui::IsWindowHovered(ImGuiHoveredFlags_AnyWindow)
+            && !ImGui::IsAnyItemActive() && mouse.x >= static_cast<float>(view->rect.x)
+            && mouse.x < static_cast<float>(view->rect.x + view->rect.width)
+            && mouse.y >= static_cast<float>(view->rect.y)
+            && mouse.y < static_cast<float>(view->rect.y + view->rect.height)) {
+            const TagPoint pt = ScreenToCanvas(*view, dpi, mouse);
+            hoveredSnapRulerId = AppRulerSnapForView(view->id, pt.x, pt.y, 0).id;
+        }
+    }
+
+    const float padX = std::round(5.0f * dpi);
+    const float padY = std::round(2.0f * dpi);
+    const auto drawAngleBadge = [&](ImVec2 anchor, double degrees) {
+        const std::string caption = std::format("{:.1f}\xC2\xB0", degrees);
+        const ImVec2 extent = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, caption.c_str());
+        const ImVec2 bgMin(std::floor(anchor.x + (10.0f * dpi)),
+                           std::floor(anchor.y - extent.y - (padY * 2.0f) - (6.0f * dpi)));
+        const ImVec2 bgMax(std::ceil(bgMin.x + extent.x + (padX * 2.0f)), std::ceil(anchor.y - (6.0f * dpi)));
+        drawList->AddRectFilled(bgMin, bgMax, kBadgeBg, std::round(3.0f * dpi));
+        drawList->AddRect(bgMin, bgMax, kPurpleBright, std::round(3.0f * dpi), 1.0f);
+        drawList->AddText(font, fontSize, ImVec2(bgMin.x + padX, bgMin.y + padY), IM_COL32_WHITE, caption.c_str());
+    };
+
+    const auto drawLine = [&](const LineRuler& line, bool enabled, bool selected, bool snapped, bool showHandles,
+                              bool showAngle, ImVec2 angleAnchor) {
+        const ImVec2 pA = CanvasToScreen(*view, dpi, line.ax, line.ay);
+        const ImVec2 pB = CanvasToScreen(*view, dpi, line.bx, line.by);
+        double x0 = 0.0;
+        double y0 = 0.0;
+        double x1 = 0.0;
+        double y1 = 0.0;
+        if (RulerLineClipToRect(pA.x, pA.y, pB.x, pB.y, minX, minY, maxX, maxY, x0, y0, x1, y1)) {
+            const ImVec2 c0(static_cast<float>(x0), static_cast<float>(y0));
+            const ImVec2 c1(static_cast<float>(x1), static_cast<float>(y1));
+            const ImU32 color = (snapped || (selected && toolActive)) ? kPurpleBright
+                              : (enabled && canvas.rulerSnap)         ? kPurpleActive
+                                                                      : kPurpleMuted;
+            drawList->AddLine(c0, c1, color, 1.0f);
+        }
+        if (showHandles) {
+            const float radius = (selected ? 5.0f : 3.5f) * dpi;
+            const ImU32 fill = selected ? IM_COL32_WHITE : kPurpleActive;
+            const ImU32 ring = selected ? kPurpleBright : IM_COL32(30, 20, 45, 220);
+            for (const ImVec2 pt : {pA, pB}) {
+                drawList->AddCircleFilled(pt, radius, fill);
+                drawList->AddCircle(pt, radius, ring, 0, 1.0f);
+            }
+            if (showAngle) {
+                drawAngleBadge(angleAnchor, RulerLineAngleDegrees(line));
+            }
+        }
+    };
+
+    for (const Ruler& ruler : canvas.rulers) {
+        if (ruler.kind != RulerKind::Line || ruler.id == drawingRulerId) {
+            continue;
+        }
+        const bool isSnapped = ruler.id == hoveredSnapRulerId;
+        if (!toolActive && !isSnapped) {
+            continue;
+        }
+        const bool draggingThis = drag.mode == RulerDragMode::Handle && drag.rulerId == ruler.id && drag.view == view->id;
+        const ImVec2 pA = CanvasToScreen(*view, dpi, ruler.line.ax, ruler.line.ay);
+        const ImVec2 pB = CanvasToScreen(*view, dpi, ruler.line.bx, ruler.line.by);
+        const ImVec2 anchor = draggingThis && drag.handleIndex == 0 ? pA : pB;
+        drawLine(ruler.line, ruler.enabled, ruler.selected, isSnapped, toolActive, ruler.selected || draggingThis,
+                 anchor);
+    }
+
+    if (creating) {
+        const LineRuler preview{.ax = drag.startX, .ay = drag.startY, .bx = drag.currentX, .by = drag.currentY};
+        const ImVec2 pB = CanvasToScreen(*view, dpi, preview.bx, preview.by);
+        drawLine(preview, true, true, false, true, true, pB);
     }
 }
 
@@ -2457,6 +2673,12 @@ constexpr std::array kHelpExportZone = {
     HelpEntry{.keys = Text::GestureDragHandle, .action = Text::GestureExportZoneResize},
     HelpEntry{.keys = Text::GestureShiftDragCorner, .action = Text::GestureTransformRatio},
 };
+constexpr std::array kHelpRuler = {
+    HelpEntry{.keys = Text::GestureLeftDrag, .action = Text::GestureRulerCreate},
+    HelpEntry{.keys = Text::GestureDragInside, .action = Text::GestureRulerMove},
+    HelpEntry{.keys = Text::GestureDragHandle, .action = Text::GestureRulerHandle},
+    HelpEntry{.keys = Text::GestureShiftDragCorner, .action = Text::GestureRulerAngleSnap},
+};
 constexpr std::array kHelpTransform = {
     HelpEntry{.keys = Text::GestureDragInside, .action = Text::GestureTransformMove},
     HelpEntry{.keys = Text::GestureDragHandle, .action = Text::GestureTransformScale},
@@ -2575,6 +2797,9 @@ void HelpWindow(Window window, const ToolsState& tools) noexcept {
         } else if (ToolCurrent(tools).target == ToolTarget::ExportZone) {
             title = Text::HelpExportZone;
             gestures = kHelpExportZone;
+        } else if (ToolCurrent(tools).target == ToolTarget::Ruler) {
+            title = Text::HelpRuler;
+            gestures = kHelpRuler;
         }
         ImGui::TextUnformatted(TextGet(title));
         HelpTable("tool", gestures, ActionContext::Canvas, HelpBindings::NotLayers);
@@ -3103,6 +3328,7 @@ void PanesDraw(Window window, const WindowState& windowState) noexcept {
         || gAppState.navigate.mode != NavigateMode::None || gAppState.brushAdjust.mode != BrushAdjustMode::None
         || gAppState.transform.drag != TransformDrag::None || gAppState.tagDrag.view != kCanvasViewInvalid
         || gAppState.exportZoneDrag.mode != ExportZoneDragMode::None
+        || gAppState.rulerDrag.mode != RulerDragMode::None
         || gAppState.eyedropper.view != kCanvasViewInvalid;
     const ImVec2 mouse = ImGui::GetMousePos();
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
@@ -3257,6 +3483,7 @@ void UiWindowFrame(Window window, Viewport* viewport, Color::Srgb* backgroundCol
                                         static_cast<float>(shown.rect.y + shown.rect.height)),
                                  true);
         TagsOverlay(&shown, *state, tools);
+        RulersOverlay(&shown, *state, tools);
         if (!gUiState.hidden[window]) {
             ExportZonesOverlay(&shown, *state, tools);
         }

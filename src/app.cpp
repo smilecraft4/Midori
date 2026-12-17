@@ -280,7 +280,11 @@ void CanvasViewDetach(CanvasView view) noexcept {
     if (gAppState.exportZoneDrag.view == view) {
         gAppState.exportZoneDrag = {};
     }
+    if (gAppState.rulerDrag.view == view) {
+        gAppState.rulerDrag = {};
+    }
     if (gAppState.stroke.view == view) {
+        gAppState.strokeRulerId = 0;
         StrokeRelease();
     }
     if (!CanvasShownElsewhere(canvas, kCanvasViewInvalid)) {
@@ -932,6 +936,7 @@ void ViewZoom(Window window, ActionId action) noexcept {
     const bool busy = (app.stroke.canvas != kCanvasInvalid && !app.stroke.ended && !AppTransforming())
                    || app.transform.drag != TransformDrag::None || app.eyedropper.view != kCanvasViewInvalid
                    || app.tagDrag.view != kCanvasViewInvalid || app.exportZoneDrag.mode != ExportZoneDragMode::None
+                   || app.rulerDrag.mode != RulerDragMode::None
                    || app.navigate.mode != NavigateMode::None;
     if (wheel.window >= kWindowMax || wheel.deltaY == 0.0f || (!turning && (uiWants || busy))) {
         return turning;
@@ -1007,7 +1012,8 @@ void ViewZoom(Window window, ActionId action) noexcept {
                 && (app.stroke.canvas == kCanvasInvalid || app.stroke.ended || AppTransforming())
                 && app.transform.drag == TransformDrag::None && app.eyedropper.view == kCanvasViewInvalid
                 && app.tagDrag.view == kCanvasViewInvalid
-                && app.exportZoneDrag.mode == ExportZoneDragMode::None) {
+                && app.exportZoneDrag.mode == ExportZoneDragMode::None
+                && app.rulerDrag.mode == RulerDragMode::None) {
                 NavigateBegin(view, NavigateMode::Pan, Button::Right);
                 return true;
             }
@@ -2037,6 +2043,31 @@ void TransformHoldEnd() noexcept {
     if (ToolCurrent(app.tools).target == ToolTarget::ExportZone) {
         return ExportZoneCursor(view);
     }
+    if (ToolCurrent(app.tools).target == ToolTarget::Ruler) {
+        const CanvasViewState& viewState = app.canvasViews[view];
+        const RulerDragState& drag = app.rulerDrag;
+        if (drag.mode == RulerDragMode::Handle && drag.view == view) {
+            return WindowCursor::Hand;
+        }
+        if (drag.mode == RulerDragMode::Move && drag.view == view) {
+            return WindowCursor::Move;
+        }
+        if (drag.mode == RulerDragMode::Create && drag.view == view) {
+            return WindowCursor::Crosshair;
+        }
+        if (const auto point = CanvasPointUnderPointer(view, 1.0f)) {
+            const double invZoom = 1.0 / std::max(static_cast<double>(std::abs(viewState.viewport.zoomX)), 1e-6);
+            const RulerHit hit = RulerHitTest(app.canvases[viewState.canvas].rulers, point->x, point->y,
+                                              kRulerHandleReachDips * invZoom, kRulerLineReachDips * invZoom);
+            if (hit.mode == RulerDragMode::Handle) {
+                return WindowCursor::Hand;
+            }
+            if (hit.mode == RulerDragMode::Move) {
+                return WindowCursor::Move;
+            }
+        }
+        return WindowCursor::Crosshair;
+    }
     return ToolCurrent(app.tools).target == ToolTarget::Layer ? WindowCursor::None : WindowCursor::Arrow;
 }
 
@@ -2084,9 +2115,31 @@ void TransformHoldEnd() noexcept {
                                })
                      .radius;
     }
+    float outlineX = app.pointerX;
+    float outlineY = app.pointerY;
+    const bool pathBrush = painting ? stroke.shape == StrokeShape::Brush : ToolCurrent(app.tools).shape == ToolShape::Path;
+    if (pathBrush) {
+        if (const auto point = CanvasPointUnderPointer(view, 1.0f)) {
+            const RulerSnap snap = AppRulerSnapForView(view, point->x, point->y, painting ? app.strokeRulerId : 0);
+            if (snap.snapped) {
+                const CanvasViewState& viewState = app.canvasViews[view];
+                const Viewport& viewport = viewState.viewport;
+                const float c = std::cos(viewport.rot);
+                const float s = std::sin(viewport.rot);
+                const float centerX =
+                    static_cast<float>(viewState.rect.x) + std::floor(static_cast<float>(viewState.rect.width) * 0.5f);
+                const float centerY =
+                    static_cast<float>(viewState.rect.y) + std::floor(static_cast<float>(viewState.rect.height) * 0.5f);
+                const auto dx = static_cast<float>(snap.x - viewport.posX);
+                const auto dy = static_cast<float>(snap.y - viewport.posY);
+                outlineX = centerX + (((dx * c) - (dy * s)) * viewport.zoomX * windowState->dpiScale);
+                outlineY = centerY + (((dx * s) + (dy * c)) * viewport.zoomY * windowState->dpiScale);
+            }
+        }
+    }
     return BrushOutlineState{
-        .x = app.pointerX,
-        .y = app.pointerY,
+        .x = outlineX,
+        .y = outlineY,
         .radius = radius * scale,
         .lineWidth = std::max(1.0f, std::round(windowState->dpiScale)),
         .shown = true,
@@ -3559,6 +3612,357 @@ void ExportZoneDragEnd() noexcept {
     drag = {};
 }
 
+// Applies the current pointer position to an active ruler drag.
+void RulerDragApply(CanvasPoint point) noexcept {
+    RulerDragState& drag = gAppState.rulerDrag;
+    if (drag.mode == RulerDragMode::None || drag.view == kCanvasViewInvalid) {
+        return;
+    }
+    const CanvasViewState& viewState = gAppState.canvasViews[drag.view];
+    CanvasState& canvas = gAppState.canvases[viewState.canvas];
+    const bool shift = HasAnyFlag(gAppState.keyMods, KeyMod::Shift);
+    drag.currentX = point.x;
+    drag.currentY = point.y;
+    if (drag.mode == RulerDragMode::Create) {
+        if (shift) {
+            RulerAngleSnap(drag.startX, drag.startY, drag.currentX, drag.currentY);
+        }
+        return;
+    }
+    if (drag.mode == RulerDragMode::Move) {
+        double dx = point.x - drag.startX;
+        double dy = point.y - drag.startY;
+        if (shift) {
+            if (std::abs(dx) >= std::abs(dy)) {
+                dy = 0.0;
+            } else {
+                dx = 0.0;
+            }
+        }
+        bool changed = false;
+        for (const RulerDragState::SavedLine& saved : drag.moved) {
+            if (Ruler* ruler = RulerFind(canvas.rulers, saved.id)) {
+                const LineRuler next{
+                    .ax = saved.line.ax + dx,
+                    .ay = saved.line.ay + dy,
+                    .bx = saved.line.bx + dx,
+                    .by = saved.line.by + dy,
+                };
+                if (ruler->line.ax != next.ax || ruler->line.ay != next.ay || ruler->line.bx != next.bx
+                    || ruler->line.by != next.by) {
+                    ruler->line = next;
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            drag.movedAny = true;
+            const bool wasModified = canvas.modified;
+            canvas.modified = true;
+            CanvasEdited(canvas.id, wasModified);
+        }
+        return;
+    }
+    if (drag.mode == RulerDragMode::Handle) {
+        Ruler* ruler = RulerFind(canvas.rulers, drag.rulerId);
+        if (!ruler) {
+            return;
+        }
+        if (ruler->kind == RulerKind::Line) {
+            const double anchorX = drag.handleIndex == 0 ? drag.handleStart.line.bx : drag.handleStart.line.ax;
+            const double anchorY = drag.handleIndex == 0 ? drag.handleStart.line.by : drag.handleStart.line.ay;
+            double targetX = point.x;
+            double targetY = point.y;
+            if (shift) {
+                RulerAngleSnap(anchorX, anchorY, targetX, targetY);
+            }
+            // Prevent collapsing both endpoints onto the same point.
+            if (std::hypot(targetX - anchorX, targetY - anchorY) <= 1e-3) {
+                return;
+            }
+            LineRuler next = drag.handleStart.line;
+            if (drag.handleIndex == 0) {
+                next.ax = targetX;
+                next.ay = targetY;
+            } else {
+                next.bx = targetX;
+                next.by = targetY;
+            }
+            if (ruler->line.ax != next.ax || ruler->line.ay != next.ay || ruler->line.bx != next.bx
+                || ruler->line.by != next.by) {
+                ruler->line = next;
+                drag.movedAny = true;
+                const bool wasModified = canvas.modified;
+                canvas.modified = true;
+                CanvasEdited(canvas.id, wasModified);
+            }
+        }
+    }
+}
+
+void RulerDragCancel() noexcept {
+    RulerDragState& drag = gAppState.rulerDrag;
+    if (drag.mode == RulerDragMode::None || drag.view == kCanvasViewInvalid) {
+        drag = {};
+        return;
+    }
+    CanvasState& canvas = gAppState.canvases[gAppState.canvasViews[drag.view].canvas];
+    if (drag.mode == RulerDragMode::Move) {
+        for (const RulerDragState::SavedLine& saved : drag.moved) {
+            if (Ruler* ruler = RulerFind(canvas.rulers, saved.id)) {
+                ruler->line = saved.line;
+            }
+        }
+        canvas.modified = drag.wasModified;
+        CanvasTitlesUpdate(canvas.id);
+    } else if (drag.mode == RulerDragMode::Handle) {
+        if (Ruler* ruler = RulerFind(canvas.rulers, drag.rulerId)) {
+            *ruler = drag.handleStart;
+        }
+        canvas.modified = drag.wasModified;
+        CanvasTitlesUpdate(canvas.id);
+    }
+    drag = {};
+}
+
+void RulerDragEnd() noexcept {
+    RulerDragState& drag = gAppState.rulerDrag;
+    if (drag.mode == RulerDragMode::Create && drag.view != kCanvasViewInvalid) {
+        const CanvasViewState& viewState = gAppState.canvasViews[drag.view];
+        CanvasState& canvas = gAppState.canvases[viewState.canvas];
+        const double screenDist =
+            std::hypot(drag.currentX - drag.startX, drag.currentY - drag.startY)
+            * std::max(static_cast<double>(std::abs(viewState.viewport.zoomX)), 1e-6);
+        // Require a real drag (>= 3 DIPs) so an accidental click only deselects.
+        if (screenDist >= 3.0) {
+            const bool ctrl = HasAnyFlag(gAppState.keyMods, KeyMod::Ctrl);
+            if (!ctrl) {
+                for (Ruler& existing : canvas.rulers) {
+                    existing.selected = false;
+                }
+            }
+            const bool wasModified = canvas.modified;
+            canvas.rulers.push_back(Ruler{
+                .line = LineRuler{.ax = drag.startX, .ay = drag.startY, .bx = drag.currentX, .by = drag.currentY},
+                .id = canvas.nextRulerId++,
+                .kind = ToolCurrent(gAppState.tools).rulerKind,
+                .enabled = true,
+                .selected = true,
+            });
+            canvas.modified = true;
+            CanvasEdited(canvas.id, wasModified);
+        }
+    }
+    drag = {};
+}
+
+void AppRulerSnapToggle(Window window) noexcept {
+    if (CanvasState* canvas = WindowCanvas(window)) {
+        canvas->rulerSnap = !canvas->rulerSnap;
+    }
+}
+
+void AppRulerDelete(Window window, std::uint32_t rulerId) noexcept {
+    CanvasState* canvas = WindowCanvas(window);
+    if (!canvas) {
+        return;
+    }
+    const std::size_t before = canvas->rulers.size();
+    if (rulerId != 0) {
+        std::erase_if(canvas->rulers, [rulerId](const Ruler& r) { return r.id == rulerId; });
+    } else {
+        std::erase_if(canvas->rulers, [](const Ruler& r) { return r.selected; });
+    }
+    if (canvas->rulers.size() != before) {
+        if (gAppState.strokeRulerId != 0 && !RulerFind(canvas->rulers, gAppState.strokeRulerId)) {
+            gAppState.strokeRulerId = 0;
+        }
+        const bool wasModified = canvas->modified;
+        canvas->modified = true;
+        CanvasEdited(canvas->id, wasModified);
+    }
+}
+
+void AppRulerClear(Window window) noexcept {
+    CanvasState* canvas = WindowCanvas(window);
+    if (!canvas || canvas->rulers.empty()) {
+        return;
+    }
+    canvas->rulers.clear();
+    gAppState.strokeRulerId = 0;
+    const bool wasModified = canvas->modified;
+    canvas->modified = true;
+    CanvasEdited(canvas->id, wasModified);
+}
+
+void AppRulerToggleEnabled(Window window, std::uint32_t rulerId) noexcept {
+    CanvasState* canvas = WindowCanvas(window);
+    if (!canvas) {
+        return;
+    }
+    if (Ruler* ruler = RulerFind(canvas->rulers, rulerId)) {
+        ruler->enabled = !ruler->enabled;
+        const bool wasModified = canvas->modified;
+        canvas->modified = true;
+        CanvasEdited(canvas->id, wasModified);
+    }
+}
+
+// Left drag with a Ruler tool creates, moves or edits rulers on the canvas. Escape cancels a drag; Delete removes
+// selected rulers.
+[[nodiscard]] bool RulerEvent(const Event& event, bool uiWants) noexcept {
+    ZoneScopedN("RulerEvent");
+    RulerDragState& drag = gAppState.rulerDrag;
+    const bool dragging = drag.mode != RulerDragMode::None;
+    switch (event.type) {
+        case EventType::Button: {
+            if (event.button.button != Button::Left) {
+                return false;
+            }
+            if (event.button.inputState == InputState::Release) {
+                if (dragging) {
+                    RulerDragEnd();
+                }
+                return dragging;
+            }
+            const ToolState& tool = ToolCurrent(gAppState.tools);
+            const CanvasView view = WindowCanvasView(event.button.window);
+            if (event.button.inputState != InputState::Press || uiWants || view == kCanvasViewInvalid || dragging
+                || tool.target != ToolTarget::Ruler || gAppState.stroke.canvas != kCanvasInvalid) {
+                return false;
+            }
+            const auto point = CanvasPointUnderPointer(view, 1.0f);
+            if (!point) {
+                return false;
+            }
+            const CanvasViewState& viewState = gAppState.canvasViews[view];
+            CanvasState& canvas = gAppState.canvases[viewState.canvas];
+            const double invZoom = 1.0 / std::max(static_cast<double>(std::abs(viewState.viewport.zoomX)), 1e-6);
+            const RulerHit hit = RulerHitTest(canvas.rulers, point->x, point->y, kRulerHandleReachDips * invZoom,
+                                              kRulerLineReachDips * invZoom);
+            const bool ctrl = HasAnyFlag(gAppState.keyMods, KeyMod::Ctrl);
+            if (hit.mode == RulerDragMode::Handle) {
+                Ruler* ruler = RulerFind(canvas.rulers, hit.id);
+                if (!ruler) {
+                    return false;
+                }
+                if (!ruler->selected) {
+                    for (Ruler& other : canvas.rulers) {
+                        other.selected = other.id == hit.id;
+                    }
+                }
+                drag = RulerDragState{
+                    .moved = {},
+                    .handleStart = *ruler,
+                    .startX = point->x,
+                    .startY = point->y,
+                    .currentX = point->x,
+                    .currentY = point->y,
+                    .rulerId = hit.id,
+                    .view = view,
+                    .mode = RulerDragMode::Handle,
+                    .handleIndex = hit.handleIndex,
+                    .wasModified = canvas.modified,
+                    .movedAny = false,
+                };
+                return true;
+            }
+            if (hit.mode == RulerDragMode::Move) {
+                Ruler* ruler = RulerFind(canvas.rulers, hit.id);
+                if (!ruler) {
+                    return false;
+                }
+                if (ctrl) {
+                    ruler->selected = !ruler->selected;
+                    if (!ruler->selected) {
+                        return true;
+                    }
+                } else if (!ruler->selected) {
+                    for (Ruler& other : canvas.rulers) {
+                        other.selected = other.id == hit.id;
+                    }
+                }
+                drag = RulerDragState{
+                    .moved = {},
+                    .handleStart = {},
+                    .startX = point->x,
+                    .startY = point->y,
+                    .currentX = point->x,
+                    .currentY = point->y,
+                    .rulerId = hit.id,
+                    .view = view,
+                    .mode = RulerDragMode::Move,
+                    .handleIndex = 0,
+                    .wasModified = canvas.modified,
+                    .movedAny = false,
+                };
+                for (const Ruler& selected : canvas.rulers) {
+                    if (selected.selected) {
+                        drag.moved.push_back(RulerDragState::SavedLine{.id = selected.id, .line = selected.line});
+                    }
+                }
+                return true;
+            }
+            if (!ctrl) {
+                for (Ruler& other : canvas.rulers) {
+                    other.selected = false;
+                }
+            }
+            drag = RulerDragState{
+                .moved = {},
+                .handleStart = {},
+                .startX = point->x,
+                .startY = point->y,
+                .currentX = point->x,
+                .currentY = point->y,
+                .rulerId = 0,
+                .view = view,
+                .mode = RulerDragMode::Create,
+                .handleIndex = 0,
+                .wasModified = canvas.modified,
+                .movedAny = false,
+            };
+            return true;
+        }
+        case EventType::Pointer:
+            if (!dragging || gAppState.canvasViews[drag.view].window != event.pointer.window) {
+                return false;
+            }
+            if (const auto point = CanvasPointUnderPointer(drag.view, 1.0f)) {
+                RulerDragApply(CanvasPoint{.x = point->x, .y = point->y});
+            }
+            return true;
+        case EventType::Key:
+            if (dragging) {
+                if (event.key.inputState == InputState::Press && event.key.key == Key::Escape) {
+                    RulerDragCancel();
+                    return true;
+                }
+                if (const auto point = CanvasPointUnderPointer(drag.view, 1.0f)) {
+                    RulerDragApply(CanvasPoint{.x = point->x, .y = point->y});
+                }
+                return false;
+            }
+            if (!uiWants && event.key.inputState == InputState::Press
+                && (event.key.key == Key::Delete || event.key.key == Key::Backspace)
+                && ToolCurrent(gAppState.tools).target == ToolTarget::Ruler) {
+                if (const CanvasState* canvas = WindowCanvas(event.key.window);
+                    canvas && std::ranges::any_of(canvas->rulers, &Ruler::selected)) {
+                    AppRulerDelete(event.key.window, 0);
+                    return true;
+                }
+            }
+            return false;
+        case EventType::WindowFocus:
+            if (dragging && !event.windowFocus.focused) {
+                RulerDragEnd();
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
 // Left drag with an ExportZone tool creates, moves or resizes export zones on the canvas. Escape cancels a drag.
 [[nodiscard]] bool ExportZoneEvent(const Event& event, bool uiWants) noexcept {
     ZoneScopedN("ExportZoneEvent");
@@ -3864,6 +4268,7 @@ void EyedropperSample() noexcept {
                 if (painting) {
                     const bool wasModified = gAppState.canvases[stroke.canvas].modified;
                     StrokeEnd();
+                    gAppState.strokeRulerId = 0;
                     CanvasEdited(stroke.canvas, wasModified);
                 }
                 return painting;
@@ -3876,7 +4281,8 @@ void EyedropperSample() noexcept {
                 return false;
             }
             const ToolState& tool = ToolCurrent(gAppState.tools);
-            if (tool.target == ToolTarget::Tags || tool.target == ToolTarget::ExportZone || AppEyedropperActive()) {
+            if (tool.target == ToolTarget::Tags || tool.target == ToolTarget::ExportZone
+                || tool.target == ToolTarget::Ruler || AppEyedropperActive()) {
                 return false;
             }
             const bool selecting = tool.target == ToolTarget::Selection;
@@ -3887,9 +4293,18 @@ void EyedropperSample() noexcept {
             }
             // The mouse has no pressure: 1 while a button is held.
             const float pressure = event.button.device == kDeviceSystem ? 1.0f : gAppState.pointerPressure;
-            const auto point = CanvasPointUnderPointer(view, pressure);
+            auto point = CanvasPointUnderPointer(view, pressure);
             if (!point) {
                 return false;
+            }
+            gAppState.strokeRulerId = 0;
+            if (!selecting && tool.shape == ToolShape::Path) {
+                const RulerSnap snap = AppRulerSnapForView(view, point->x, point->y, 0);
+                if (snap.snapped) {
+                    point->x = snap.x;
+                    point->y = snap.y;
+                    gAppState.strokeRulerId = snap.id;
+                }
             }
             const Canvas canvas = gAppState.canvasViews[view].canvas;
             const bool wasModified = gAppState.canvases[canvas].modified;
@@ -3898,6 +4313,7 @@ void EyedropperSample() noexcept {
                                                tool.shape == ToolShape::Lasso ? StrokeShape::Lasso : StrokeShape::Rect)
                           : StrokeBeginInfoFromTool(view, *point);
             if (!beginInfo) {
+                gAppState.strokeRulerId = 0;
                 return false;
             }
             StrokeBegin(*beginInfo);
@@ -3912,7 +4328,15 @@ void EyedropperSample() noexcept {
             if (!painting || gAppState.canvasViews[stroke.view].window != event.pointer.window) {
                 return false;
             }
-            if (const auto point = CanvasPointUnderPointer(stroke.view, event.pointer.pressure)) {
+            if (auto point = CanvasPointUnderPointer(stroke.view, event.pointer.pressure)) {
+                if (gAppState.strokeRulerId != 0) {
+                    const RulerSnap snap =
+                        AppRulerSnapForView(stroke.view, point->x, point->y, gAppState.strokeRulerId);
+                    if (snap.snapped) {
+                        point->x = snap.x;
+                        point->y = snap.y;
+                    }
+                }
                 const bool wasModified = gAppState.canvases[stroke.canvas].modified;
                 StrokeTo(*point);
                 SelectionBoundsFollow();
@@ -3924,6 +4348,7 @@ void EyedropperSample() noexcept {
             if (painting && !event.windowFocus.focused) {
                 const bool wasModified = gAppState.canvases[stroke.canvas].modified;
                 StrokeEnd();
+                gAppState.strokeRulerId = 0;
                 CanvasEdited(stroke.canvas, wasModified);
             }
             return false;
@@ -4040,6 +4465,18 @@ void ViewTabStep(Window window, int step) noexcept {
             return {};
         case ActionId::ExportZoneDuplicate:
             AppExportZoneDuplicate(window, arg);
+            return {};
+        case ActionId::RulerSnapToggle:
+            AppRulerSnapToggle(window);
+            return {};
+        case ActionId::RulerDelete:
+            AppRulerDelete(window, arg);
+            return {};
+        case ActionId::RulerClear:
+            AppRulerClear(window);
+            return {};
+        case ActionId::RulerToggleEnabled:
+            AppRulerToggleEnabled(window, arg);
             return {};
         case ActionId::DebugBenchmark:
             AppBenchmarkStart(window);
@@ -4431,7 +4868,7 @@ void Autosave() noexcept {
     if (!app.autosaveInput || now - app.autosaveTime < kAutosaveInterval || app.modal
         || (app.stroke.canvas != kCanvasInvalid && !app.stroke.ended) || app.paste.canvas != kCanvasInvalid
         || app.navigate.mode != NavigateMode::None || app.brushAdjust.mode != BrushAdjustMode::None
-        || app.exportZoneDrag.mode != ExportZoneDragMode::None) {
+        || app.exportZoneDrag.mode != ExportZoneDragMode::None || app.rulerDrag.mode != RulerDragMode::None) {
         return;
     }
     app.autosaveTime = now;
@@ -4707,7 +5144,8 @@ Result<void> AppEvent(Event event) noexcept {
         && gAppState.brushAdjust.mode == BrushAdjustMode::None
         && (gAppState.stroke.canvas == kCanvasInvalid || gAppState.stroke.ended) && !AppTransforming()
         && gAppState.eyedropper.view == kCanvasViewInvalid && gAppState.tagDrag.view == kCanvasViewInvalid
-        && gAppState.exportZoneDrag.mode == ExportZoneDragMode::None) {
+        && gAppState.exportZoneDrag.mode == ExportZoneDragMode::None
+        && gAppState.rulerDrag.mode == RulerDragMode::None) {
         WindowLayout& layout = gAppState.layouts[event.button.window];
         const std::uint8_t pane = LayoutPaneAt(event.button.window, gAppState.pointerX, gAppState.pointerY);
         if (pane != layout.focused && layout.nodes[pane].active != kCanvasViewInvalid) {
@@ -4715,7 +5153,8 @@ Result<void> AppEvent(Event event) noexcept {
         }
     }
     if (BrushAdjust(event) || Navigate(event, uiWants) || TransformEvent(event, uiWants) || TagDrag(event, uiWants)
-        || ExportZoneEvent(event, uiWants) || Eyedropper(event, uiWants) || Paint(event, uiWants)) {
+        || ExportZoneEvent(event, uiWants) || RulerEvent(event, uiWants) || Eyedropper(event, uiWants)
+        || Paint(event, uiWants)) {
         return {};
     }
     if (event.type == EventType::Key) {
@@ -4750,6 +5189,11 @@ Result<void> AppEvent(Event event) noexcept {
                 drag.view != kCanvasViewInvalid
                 && gAppState.canvasViews[drag.view].window == event.windowDestroy.window) {
                 gAppState.exportZoneDrag = {};
+            }
+            if (const RulerDragState& drag = gAppState.rulerDrag;
+                drag.view != kCanvasViewInvalid
+                && gAppState.canvasViews[drag.view].window == event.windowDestroy.window) {
+                gAppState.rulerDrag = {};
             }
             // The window owns its views.
             for (CanvasViewState& view : gAppState.canvasViews) {
@@ -5106,6 +5550,30 @@ void AppTagDelete(Window window, std::uint32_t tag) noexcept {
     CanvasEdited(canvas->id, wasModified);
 }
 
+RulerSnap AppRulerSnapForView(CanvasView view, double x, double y, std::uint32_t lockedId) noexcept {
+    if (view == kCanvasViewInvalid || view >= kCanvasViewMax) {
+        return {};
+    }
+    const CanvasViewState& viewState = gAppState.canvasViews[view];
+    if (viewState.id == kCanvasViewInvalid || viewState.canvas == kCanvasInvalid) {
+        return {};
+    }
+    const CanvasState& canvas = gAppState.canvases[viewState.canvas];
+    if (!canvas.rulerSnap || canvas.rulers.empty()) {
+        return {};
+    }
+    if (lockedId != 0) {
+        const Ruler* ruler = RulerFind(canvas.rulers, lockedId);
+        if (!ruler || !ruler->enabled) {
+            return {};
+        }
+        return RulerSnapOne(*ruler, x, y);
+    }
+    const double maxDist =
+        kRulerSnapReachDips / std::max(static_cast<double>(std::abs(viewState.viewport.zoomX)), 1e-6);
+    return RulerSnapBest(canvas.rulers, x, y, maxDist);
+}
+
 void AppExportZoneNew(Window window, bool fromSelection) noexcept {
     ZoneScopedN("AppExportZoneNew");
     const CanvasView view = WindowCanvasView(window);
@@ -5231,6 +5699,26 @@ Text ActionBlocked(Window window, ActionId action, std::uint32_t arg) noexcept {
                 return Text::ReasonNoCanvas;
             }
             return ExportZoneFind(canvas->exportZones, arg) ? Text::Count_ : Text::ReasonNoExportZone;
+        case ActionId::RulerSnapToggle:
+            return needsCanvas();
+        case ActionId::RulerDelete:
+            if (!canvas) {
+                return Text::ReasonNoCanvas;
+            }
+            if (arg != 0) {
+                return RulerFind(canvas->rulers, arg) ? Text::Count_ : Text::ReasonNoRuler;
+            }
+            return std::ranges::any_of(canvas->rulers, &Ruler::selected) ? Text::Count_ : Text::ReasonNoRulerSelected;
+        case ActionId::RulerClear:
+            if (!canvas) {
+                return Text::ReasonNoCanvas;
+            }
+            return canvas->rulers.empty() ? Text::ReasonNoRuler : Text::Count_;
+        case ActionId::RulerToggleEnabled:
+            if (!canvas) {
+                return Text::ReasonNoCanvas;
+            }
+            return RulerFind(canvas->rulers, arg) ? Text::Count_ : Text::ReasonNoRuler;
         case ActionId::DebugBenchmark:
             if (app.benchmark.phase != BenchmarkPhase::None) {
                 return Text::ReasonBenchmarking;

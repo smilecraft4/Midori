@@ -6,8 +6,8 @@ project(midori
     LANGUAGES C CXX
 )
 
-if(NOT WIN32 OR NOT MSVC)
-    message(FATAL_ERROR "Midori targets Windows x64 with cl or clang-cl. No host fallback.")
+if(NOT WIN32 OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    message(FATAL_ERROR "Midori targets Windows x64 with MSVC (cl.exe). No host fallback.")
 endif()
 
 list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
@@ -97,6 +97,7 @@ set(MIDORI_SOURCES
     src/mdsl.cpp
     src/preferences.cpp
     src/qoi_buffer.cpp
+    src/ruler.cpp
     src/stroke.cpp
     src/tag.cpp
     src/text.cpp
@@ -163,9 +164,7 @@ target_compile_definitions(${PROJECT_NAME}_core PUBLIC
     NOMINMAX
 )
 target_compile_options(${PROJECT_NAME}_core PUBLIC
-    "$<$<COMPILE_LANGUAGE:CXX>:/W4;/WX;/permissive-;/utf-8>"
-    "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/Zc:preprocessor>"
-    "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:Clang>>:-Wno-missing-field-initializers>"
+    "$<$<COMPILE_LANGUAGE:CXX>:/W4;/WX;/permissive-;/utf-8;/Zc:preprocessor>"
 )
 target_precompile_headers(${PROJECT_NAME}_core PRIVATE
     <spdlog/spdlog.h>
@@ -208,6 +207,7 @@ add_executable(${PROJECT_NAME}_tests
     tests/test_fuzzy.cpp
     tests/test_keymap.cpp
     tests/test_mdsl.cpp
+    tests/test_ruler.cpp
     tests/test_tile.cpp
     tests/test_viewport.cpp
 )

@@ -18,6 +18,7 @@ constexpr std::array kTests = {
     TestCase{.name = "fuzzy", .run = Midori::TestFuzzy},
     TestCase{.name = "keymap", .run = Midori::TestKeymap},
     TestCase{.name = "mdsl", .run = Midori::TestMdsl},
+    TestCase{.name = "ruler", .run = Midori::TestRuler},
     TestCase{.name = "tile keys", .run = Midori::TestTileKeys},
     TestCase{.name = "atlas cells", .run = Midori::TestAtlasCells},
     TestCase{.name = "viewport", .run = Midori::TestViewport},

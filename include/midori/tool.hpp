@@ -2,6 +2,7 @@
 
 #include "midori/color.hpp"
 #include "midori/mdsl.hpp"
+#include "midori/ruler.hpp"
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -91,6 +92,7 @@ enum struct ToolTarget : std::uint8_t {
     Tags,       // the canvas's checked tags
     Color,      // the current color slot, from the color shown under the pointer: no brush, no shape
     ExportZone, // rectangular regions on the canvas exported to PNG files
+    Ruler,      // purple guide lines on the canvas that snap painting strokes
 };
 
 // How a new selection, or tagged area, combines with the one before it.
@@ -151,6 +153,7 @@ struct ToolState {
     SelectionOp selectionOp{};
     ToolShape shape{};
     ToolTarget target{};
+    RulerKind rulerKind{RulerKind::Line};
 };
 
 // A button for one tool, a drawer for more: pressing its key again while it is the active slot picks its next tool.

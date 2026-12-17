@@ -4,6 +4,7 @@
 #include "midori/color.hpp"
 #include "midori/export_zone.hpp"
 #include "midori/platform.hpp"
+#include "midori/ruler.hpp"
 #include "midori/viewport.hpp"
 #include <array>
 #include <cstddef>
@@ -94,6 +95,7 @@ enum struct CanvasFileMeta : std::uint32_t {
     TagTiles,    // CanvasState::tagTiles, raw
     TagHues,     // CanvasState::tagHues, raw; a file without it has the default hues
     ExportZones, // serialized CanvasState::exportZones; a file without it has none
+    Rulers,      // serialized CanvasState::rulers; a file without it has none
 };
 
 // Written with a memcpy.
@@ -402,6 +404,9 @@ struct CanvasState {
     std::array<float, kTagMax> tagHues{}; // 0 to 1, shown at a fixed saturation and value
     std::vector<ExportZone> exportZones;
     std::uint32_t nextExportZoneId{1};
+    std::vector<Ruler> rulers;
+    std::uint32_t nextRulerId{1};
+    bool rulerSnap{true}; // when true, painting strokes snap to enabled rulers
     LayerMergeState merge;
     SelectionBounds selectionBounds;
     Color::Srgb backgroundColor{.r = 1.0f, .g = 1.0f, .b = 1.0f, .a = 1.0f}; // under every layer, not saved yet

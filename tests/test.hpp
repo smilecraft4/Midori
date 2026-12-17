@@ -37,6 +37,7 @@ void TestExportZone(TestContext& t) noexcept;
 void TestFuzzy(TestContext& t) noexcept;
 void TestKeymap(TestContext& t) noexcept;
 void TestMdsl(TestContext& t) noexcept;
+void TestRuler(TestContext& t) noexcept;
 void TestTileKeys(TestContext& t) noexcept;
 void TestAtlasCells(TestContext& t) noexcept;
 void TestViewport(TestContext& t) noexcept;
