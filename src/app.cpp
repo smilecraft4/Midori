@@ -2057,8 +2057,9 @@ void TransformHoldEnd() noexcept {
         }
         if (const auto point = CanvasPointUnderPointer(view, 1.0f)) {
             const double invZoom = 1.0 / std::max(static_cast<double>(std::abs(viewState.viewport.zoomX)), 1e-6);
-            const RulerHit hit = RulerHitTest(app.canvases[viewState.canvas].rulers, point->x, point->y,
-                                              kRulerHandleReachDips * invZoom, kRulerLineReachDips * invZoom);
+            const RulerHit hit =
+                RulerHitTest(app.canvases[viewState.canvas].rulers, point->x, point->y, kRulerHandleReachDips * invZoom,
+                             kRulerLineReachDips * invZoom, kRulerRadialHandleDips * invZoom);
             if (hit.mode == RulerDragMode::Handle) {
                 return WindowCursor::Hand;
             }
@@ -2230,7 +2231,7 @@ void SelectionBoundsFollow() noexcept {
         .maxX = std::max(stroke.first.x, stroke.last.x),
         .maxY = std::max(stroke.first.y, stroke.last.y),
     };
-    if (stroke.shape == StrokeShape::Lasso) {
+    if (stroke.shape == StrokeShape::Lasso || (stroke.shape == StrokeShape::Rect && !stroke.symmetries.empty())) {
         rect = {};
         if (stroke.dabs.size() >= 3) {
             const double originX = static_cast<double>(stroke.origin.x) * kTileSize;
@@ -3612,6 +3613,13 @@ void ExportZoneDragEnd() noexcept {
     drag = {};
 }
 
+void RulerSetSelected(Ruler& ruler, bool selected) noexcept {
+    ruler.selected = selected;
+    if (RulerIsSymmetry(ruler.kind)) {
+        ruler.enabled = selected;
+    }
+}
+
 // Applies the current pointer position to an active ruler drag.
 void RulerDragApply(CanvasPoint point) noexcept {
     RulerDragState& drag = gAppState.rulerDrag;
@@ -3640,18 +3648,28 @@ void RulerDragApply(CanvasPoint point) noexcept {
             }
         }
         bool changed = false;
-        for (const RulerDragState::SavedLine& saved : drag.moved) {
+        for (const RulerDragState::SavedRuler& saved : drag.moved) {
             if (Ruler* ruler = RulerFind(canvas.rulers, saved.id)) {
-                const LineRuler next{
-                    .ax = saved.line.ax + dx,
-                    .ay = saved.line.ay + dy,
-                    .bx = saved.line.bx + dx,
-                    .by = saved.line.by + dy,
-                };
-                if (ruler->line.ax != next.ax || ruler->line.ay != next.ay || ruler->line.bx != next.bx
-                    || ruler->line.by != next.by) {
-                    ruler->line = next;
-                    changed = true;
+                if (ruler->kind == RulerKind::SymmetryRadial) {
+                    const double nextX = saved.radial.cx + dx;
+                    const double nextY = saved.radial.cy + dy;
+                    if (ruler->radial.cx != nextX || ruler->radial.cy != nextY) {
+                        ruler->radial.cx = nextX;
+                        ruler->radial.cy = nextY;
+                        changed = true;
+                    }
+                } else {
+                    const LineRuler next{
+                        .ax = saved.line.ax + dx,
+                        .ay = saved.line.ay + dy,
+                        .bx = saved.line.bx + dx,
+                        .by = saved.line.by + dy,
+                    };
+                    if (ruler->line.ax != next.ax || ruler->line.ay != next.ay || ruler->line.bx != next.bx
+                        || ruler->line.by != next.by) {
+                        ruler->line = next;
+                        changed = true;
+                    }
                 }
             }
         }
@@ -3668,7 +3686,7 @@ void RulerDragApply(CanvasPoint point) noexcept {
         if (!ruler) {
             return;
         }
-        if (ruler->kind == RulerKind::Line) {
+        if (ruler->kind == RulerKind::Line || ruler->kind == RulerKind::SymmetryAxial) {
             const double anchorX = drag.handleIndex == 0 ? drag.handleStart.line.bx : drag.handleStart.line.ax;
             const double anchorY = drag.handleIndex == 0 ? drag.handleStart.line.by : drag.handleStart.line.ay;
             double targetX = point.x;
@@ -3696,6 +3714,23 @@ void RulerDragApply(CanvasPoint point) noexcept {
                 canvas.modified = true;
                 CanvasEdited(canvas.id, wasModified);
             }
+        } else if (ruler->kind == RulerKind::SymmetryRadial && drag.handleIndex == 1) {
+            const double dx = point.x - drag.handleStart.radial.cx;
+            const double dy = point.y - drag.handleStart.radial.cy;
+            if (std::hypot(dx, dy) <= 1e-3) {
+                return;
+            }
+            double angle = std::atan2(dy, dx);
+            if (shift) {
+                angle = std::round(angle / kRulerAngleSnapRadians) * kRulerAngleSnapRadians;
+            }
+            if (ruler->radial.angle != angle) {
+                ruler->radial.angle = angle;
+                drag.movedAny = true;
+                const bool wasModified = canvas.modified;
+                canvas.modified = true;
+                CanvasEdited(canvas.id, wasModified);
+            }
         }
     }
 }
@@ -3708,9 +3743,10 @@ void RulerDragCancel() noexcept {
     }
     CanvasState& canvas = gAppState.canvases[gAppState.canvasViews[drag.view].canvas];
     if (drag.mode == RulerDragMode::Move) {
-        for (const RulerDragState::SavedLine& saved : drag.moved) {
+        for (const RulerDragState::SavedRuler& saved : drag.moved) {
             if (Ruler* ruler = RulerFind(canvas.rulers, saved.id)) {
                 ruler->line = saved.line;
+                ruler->radial = saved.radial;
             }
         }
         canvas.modified = drag.wasModified;
@@ -3730,22 +3766,53 @@ void RulerDragEnd() noexcept {
     if (drag.mode == RulerDragMode::Create && drag.view != kCanvasViewInvalid) {
         const CanvasViewState& viewState = gAppState.canvasViews[drag.view];
         CanvasState& canvas = gAppState.canvases[viewState.canvas];
-        const double screenDist =
-            std::hypot(drag.currentX - drag.startX, drag.currentY - drag.startY)
-            * std::max(static_cast<double>(std::abs(viewState.viewport.zoomX)), 1e-6);
-        // Require a real drag (>= 3 DIPs) so an accidental click only deselects.
-        if (screenDist >= 3.0) {
-            const bool ctrl = HasAnyFlag(gAppState.keyMods, KeyMod::Ctrl);
+        const ToolState& tool = ToolCurrent(gAppState.tools);
+        const bool ctrl = HasAnyFlag(gAppState.keyMods, KeyMod::Ctrl);
+        const double zoom = std::max(static_cast<double>(std::abs(viewState.viewport.zoomX)), 1e-6);
+        const double screenDist = std::hypot(drag.currentX - drag.startX, drag.currentY - drag.startY) * zoom;
+        if (tool.rulerKind == RulerKind::SymmetryRadial) {
             if (!ctrl) {
                 for (Ruler& existing : canvas.rulers) {
-                    existing.selected = false;
+                    if (RulerIsSymmetry(existing.kind)) {
+                        RulerSetSelected(existing, false);
+                    }
+                }
+            }
+            const double angle =
+                screenDist >= 3.0 ? std::atan2(drag.currentY - drag.startY, drag.currentX - drag.startX) : 0.0;
+            const bool wasModified = canvas.modified;
+            canvas.rulers.push_back(Ruler{
+                .line = {},
+                .radial =
+                    RadialSymmetry{
+                        .cx = drag.startX,
+                        .cy = drag.startY,
+                        .angle = angle,
+                        .count = std::clamp(tool.radialCount, kRadialSymmetryMin, kRadialSymmetryMax),
+                    },
+                .id = canvas.nextRulerId++,
+                .kind = RulerKind::SymmetryRadial,
+                .enabled = true,
+                .selected = true,
+            });
+            canvas.modified = true;
+            CanvasEdited(canvas.id, wasModified);
+        } else if (screenDist >= 3.0) {
+            // Require a real drag (>= 3 DIPs) for line/axial rulers so a plain click only deselects.
+            const bool isSym = RulerIsSymmetry(tool.rulerKind);
+            if (!ctrl) {
+                for (Ruler& existing : canvas.rulers) {
+                    if (RulerIsSymmetry(existing.kind) == isSym) {
+                        RulerSetSelected(existing, false);
+                    }
                 }
             }
             const bool wasModified = canvas.modified;
             canvas.rulers.push_back(Ruler{
                 .line = LineRuler{.ax = drag.startX, .ay = drag.startY, .bx = drag.currentX, .by = drag.currentY},
+                .radial = {},
                 .id = canvas.nextRulerId++,
-                .kind = ToolCurrent(gAppState.tools).rulerKind,
+                .kind = tool.rulerKind,
                 .enabled = true,
                 .selected = true,
             });
@@ -3759,6 +3826,12 @@ void RulerDragEnd() noexcept {
 void AppRulerSnapToggle(Window window) noexcept {
     if (CanvasState* canvas = WindowCanvas(window)) {
         canvas->rulerSnap = !canvas->rulerSnap;
+    }
+}
+
+void AppRulerSymmetryToggle(Window window) noexcept {
+    if (CanvasState* canvas = WindowCanvas(window)) {
+        canvas->symmetryEnabled = !canvas->symmetryEnabled;
     }
 }
 
@@ -3802,6 +3875,9 @@ void AppRulerToggleEnabled(Window window, std::uint32_t rulerId) noexcept {
     }
     if (Ruler* ruler = RulerFind(canvas->rulers, rulerId)) {
         ruler->enabled = !ruler->enabled;
+        if (RulerIsSymmetry(ruler->kind)) {
+            ruler->selected = ruler->enabled;
+        }
         const bool wasModified = canvas->modified;
         canvas->modified = true;
         CanvasEdited(canvas->id, wasModified);
@@ -3838,17 +3914,30 @@ void AppRulerToggleEnabled(Window window, std::uint32_t rulerId) noexcept {
             const CanvasViewState& viewState = gAppState.canvasViews[view];
             CanvasState& canvas = gAppState.canvases[viewState.canvas];
             const double invZoom = 1.0 / std::max(static_cast<double>(std::abs(viewState.viewport.zoomX)), 1e-6);
-            const RulerHit hit = RulerHitTest(canvas.rulers, point->x, point->y, kRulerHandleReachDips * invZoom,
-                                              kRulerLineReachDips * invZoom);
+            const RulerHit hit =
+                RulerHitTest(canvas.rulers, point->x, point->y, kRulerHandleReachDips * invZoom,
+                             kRulerLineReachDips * invZoom, kRulerRadialHandleDips * invZoom);
             const bool ctrl = HasAnyFlag(gAppState.keyMods, KeyMod::Ctrl);
             if (hit.mode == RulerDragMode::Handle) {
                 Ruler* ruler = RulerFind(canvas.rulers, hit.id);
                 if (!ruler) {
                     return false;
                 }
+                const bool isSym = RulerIsSymmetry(ruler->kind);
                 if (!ruler->selected) {
-                    for (Ruler& other : canvas.rulers) {
-                        other.selected = other.id == hit.id;
+                    if (!ctrl) {
+                        for (Ruler& other : canvas.rulers) {
+                            if (RulerIsSymmetry(other.kind) == isSym) {
+                                RulerSetSelected(other, other.id == hit.id);
+                            }
+                        }
+                    } else {
+                        RulerSetSelected(*ruler, true);
+                    }
+                    if (isSym) {
+                        const bool wasModified = canvas.modified;
+                        canvas.modified = true;
+                        CanvasEdited(canvas.id, wasModified);
                     }
                 }
                 drag = RulerDragState{
@@ -3872,14 +3961,27 @@ void AppRulerToggleEnabled(Window window, std::uint32_t rulerId) noexcept {
                 if (!ruler) {
                     return false;
                 }
+                const bool isSym = RulerIsSymmetry(ruler->kind);
                 if (ctrl) {
-                    ruler->selected = !ruler->selected;
+                    RulerSetSelected(*ruler, !ruler->selected);
+                    if (isSym) {
+                        const bool wasModified = canvas.modified;
+                        canvas.modified = true;
+                        CanvasEdited(canvas.id, wasModified);
+                    }
                     if (!ruler->selected) {
                         return true;
                     }
                 } else if (!ruler->selected) {
                     for (Ruler& other : canvas.rulers) {
-                        other.selected = other.id == hit.id;
+                        if (RulerIsSymmetry(other.kind) == isSym) {
+                            RulerSetSelected(other, other.id == hit.id);
+                        }
+                    }
+                    if (isSym) {
+                        const bool wasModified = canvas.modified;
+                        canvas.modified = true;
+                        CanvasEdited(canvas.id, wasModified);
                     }
                 }
                 drag = RulerDragState{
@@ -3897,15 +3999,28 @@ void AppRulerToggleEnabled(Window window, std::uint32_t rulerId) noexcept {
                     .movedAny = false,
                 };
                 for (const Ruler& selected : canvas.rulers) {
-                    if (selected.selected) {
-                        drag.moved.push_back(RulerDragState::SavedLine{.id = selected.id, .line = selected.line});
+                    if (selected.selected && RulerIsSymmetry(selected.kind) == isSym) {
+                        drag.moved.push_back(RulerDragState::SavedRuler{
+                            .id = selected.id, .line = selected.line, .radial = selected.radial});
                     }
                 }
                 return true;
             }
             if (!ctrl) {
+                const bool toolIsSym = RulerIsSymmetry(tool.rulerKind);
+                bool anySymChanged = false;
                 for (Ruler& other : canvas.rulers) {
-                    other.selected = false;
+                    if (RulerIsSymmetry(other.kind) == toolIsSym) {
+                        if (toolIsSym && other.enabled) {
+                            anySymChanged = true;
+                        }
+                        RulerSetSelected(other, false);
+                    }
+                }
+                if (anySymChanged) {
+                    const bool wasModified = canvas.modified;
+                    canvas.modified = true;
+                    CanvasEdited(canvas.id, wasModified);
                 }
             }
             drag = RulerDragState{
@@ -4468,6 +4583,9 @@ void ViewTabStep(Window window, int step) noexcept {
             return {};
         case ActionId::RulerSnapToggle:
             AppRulerSnapToggle(window);
+            return {};
+        case ActionId::RulerSymmetryToggle:
+            AppRulerSymmetryToggle(window);
             return {};
         case ActionId::RulerDelete:
             AppRulerDelete(window, arg);
@@ -5700,6 +5818,7 @@ Text ActionBlocked(Window window, ActionId action, std::uint32_t arg) noexcept {
             }
             return ExportZoneFind(canvas->exportZones, arg) ? Text::Count_ : Text::ReasonNoExportZone;
         case ActionId::RulerSnapToggle:
+        case ActionId::RulerSymmetryToggle:
             return needsCanvas();
         case ActionId::RulerDelete:
             if (!canvas) {

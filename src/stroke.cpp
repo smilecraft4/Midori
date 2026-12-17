@@ -229,7 +229,7 @@ MdslDab InputsAt(const StrokeState& stroke, const StrokePoint& point) noexcept {
 }
 
 // Its distance to the next stamp, which takes `inputs` and the stroke's next random value. The stamp is dropped once
-// the stroke holds kStrokeDabMax.
+// the stroke holds kStrokeDabMax. When active symmetry transforms exist, emits one mirrored/rotated copy per transform.
 float DabAdd(StrokeState& stroke, double x, double y, MdslDab inputs) noexcept {
     ZoneScopedN("DabAdd");
     inputs.random = StampRandom(stroke.seed, stroke.stamps++);
@@ -238,27 +238,118 @@ float DabAdd(StrokeState& stroke, double x, double y, MdslDab inputs) noexcept {
     if (stroke.dabs.size() >= kStrokeDabMax) {
         return stamp.spacing;
     }
-    const StrokeDab dab{
-        .x = static_cast<float>(x + stamp.offsetX - (static_cast<double>(stroke.origin.x) * kTileSize)),
-        .y = static_cast<float>(y + stamp.offsetY - (static_cast<double>(stroke.origin.y) * kTileSize)),
-        .radius = stamp.radius,
-        .width = 0.0f,
-        .height = 0.0f,
-        .inputs = inputs,
-        .params = stamp.params,
+    const double originX = static_cast<double>(stroke.origin.x) * kTileSize;
+    const double originY = static_cast<double>(stroke.origin.y) * kTileSize;
+    const double stampX = x + stamp.offsetX;
+    const double stampY = y + stamp.offsetY;
+    const auto pushDab = [&](double px, double py, const MdslDab& dabInputs) {
+        if (stroke.dabs.size() >= kStrokeDabMax) {
+            return;
+        }
+        const StrokeDab dab{
+            .x = static_cast<float>(px - originX),
+            .y = static_cast<float>(py - originY),
+            .radius = stamp.radius,
+            .width = 0.0f,
+            .height = 0.0f,
+            .inputs = dabInputs,
+            .params = stamp.params,
+        };
+        const auto index = static_cast<std::uint32_t>(stroke.dabs.size());
+        stroke.dabs.push_back(dab);
+        const float reach = dab.radius + 1.0f;
+        BoxTouch(stroke, stroke.layer, dab.x - reach, dab.y - reach, dab.x + reach, dab.y + reach, index,
+                 StrokeCreates(stroke.mode));
     };
-    const auto index = static_cast<std::uint32_t>(stroke.dabs.size());
-    stroke.dabs.push_back(dab);
-    const float reach = dab.radius + 1.0f;
-    BoxTouch(stroke, stroke.layer, dab.x - reach, dab.y - reach, dab.x + reach, dab.y + reach, index,
-             StrokeCreates(stroke.mode));
+    pushDab(stampX, stampY, inputs);
+    for (const RulerSymmetryTransform& sym : stroke.symmetries) {
+        double sx = 0.0;
+        double sy = 0.0;
+        RulerSymmetryPoint(sym, stampX, stampY, sx, sy);
+        MdslDab symInputs = inputs;
+        RulerSymmetryVector(sym, inputs.directionX, inputs.directionY, symInputs.directionX, symInputs.directionY);
+        RulerSymmetryVector(sym, inputs.velocityX, inputs.velocityY, symInputs.velocityX, symInputs.velocityY);
+        RulerSymmetryVector(sym, inputs.tiltX, inputs.tiltY, symInputs.tiltX, symInputs.tiltY);
+        pushDab(sx, sy, symInputs);
+    }
     return stamp.spacing;
 }
 
-// The rectangle from the first point to `point` replaces the stroke's one dab. Where the last one was is recomputed
+// Touches the bounding box of every contour stored in `dabs[firstVertex, ...)`, one texel around.
+void ContoursTouch(StrokeState& stroke, std::size_t firstVertex) noexcept {
+    if (stroke.dabs.size() < firstVertex + 3) {
+        return;
+    }
+    std::size_t start = firstVertex;
+    while (start < stroke.dabs.size()) {
+        std::size_t end = start + 1;
+        while (end < stroke.dabs.size() && stroke.dabs[end].radius <= 0.5f) {
+            ++end;
+        }
+        if (end - start >= 3) {
+            const auto contour = std::span(stroke.dabs).subspan(start, end - start);
+            BoxTouch(stroke, stroke.layer, std::ranges::min(contour, {}, &StrokeDab::x).x - 1.0f,
+                     std::ranges::min(contour, {}, &StrokeDab::y).y - 1.0f,
+                     std::ranges::max(contour, {}, &StrokeDab::x).x + 1.0f,
+                     std::ranges::max(contour, {}, &StrokeDab::y).y + 1.0f, 0, StrokeCreates(stroke.mode));
+        }
+        start = end;
+    }
+}
+
+// Appends `verts` as a closed contour, plus one transformed contour per active symmetry, marking the first vertex of
+// each contour with `radius = 1.0f` when symmetries are active.
+void ContoursEmit(StrokeState& stroke, std::span<const std::pair<double, double>> verts) noexcept {
+    if (verts.empty()) {
+        return;
+    }
+    const double originX = static_cast<double>(stroke.origin.x) * kTileSize;
+    const double originY = static_cast<double>(stroke.origin.y) * kTileSize;
+    const bool multi = !stroke.symmetries.empty();
+    const auto emitPoint = [&](double px, double py, bool contourStart) {
+        if (stroke.dabs.size() >= kStrokeDabMax) {
+            return;
+        }
+        stroke.dabs.push_back(StrokeDab{
+            .x = static_cast<float>(px - originX),
+            .y = static_cast<float>(py - originY),
+            .radius = contourStart ? 1.0f : 0.0f,
+            .width = 0.0f,
+            .height = 0.0f,
+            .inputs = {},
+            .params = {},
+        });
+    };
+    for (std::size_t i = 0; i < verts.size(); ++i) {
+        emitPoint(verts[i].first, verts[i].second, multi && i == 0);
+    }
+    for (const RulerSymmetryTransform& sym : stroke.symmetries) {
+        for (std::size_t i = 0; i < verts.size(); ++i) {
+            double sx = 0.0;
+            double sy = 0.0;
+            RulerSymmetryPoint(sym, verts[i].first, verts[i].second, sx, sy);
+            emitPoint(sx, sy, i == 0);
+        }
+    }
+}
+
+// The rectangle from the first point to `point` replaces the stroke's dab(s). Where the last one was is recomputed
 // too, so shrinking it puts back what it had covered.
 void RectSet(StrokeState& stroke, StrokePoint point) noexcept {
     ZoneScopedN("RectSet");
+    if (!stroke.symmetries.empty()) {
+        ContoursTouch(stroke, 0);
+        stroke.dabs.clear();
+        const std::array<std::pair<double, double>, 4> quad = {{
+            {stroke.first.x, stroke.first.y},
+            {point.x, stroke.first.y},
+            {point.x, point.y},
+            {stroke.first.x, point.y},
+        }};
+        ContoursEmit(stroke, quad);
+        ContoursTouch(stroke, 0);
+        return;
+    }
     const auto local = [](double pos, TileAxis origin) {
         return static_cast<float>(pos - (static_cast<double>(origin) * kTileSize));
     };
@@ -304,14 +395,7 @@ StrokeDab FillStamp(StrokeState& stroke) noexcept {
 
 // The fill's corners' box and a texel around: the brush stops at the shape's edge. Fewer than 3 corners cover nothing.
 void FillTouch(StrokeState& stroke) noexcept {
-    if (stroke.dabs.size() < 4) {
-        return;
-    }
-    const auto corners = std::span(stroke.dabs).subspan(1);
-    BoxTouch(stroke, stroke.layer, std::ranges::min(corners, {}, &StrokeDab::x).x - 1.0f,
-             std::ranges::min(corners, {}, &StrokeDab::y).y - 1.0f,
-             std::ranges::max(corners, {}, &StrokeDab::x).x + 1.0f,
-             std::ranges::max(corners, {}, &StrokeDab::y).y + 1.0f, 0, StrokeCreates(stroke.mode));
+    ContoursTouch(stroke, 1);
 }
 
 // A corner in canvas units from the stroke's origin tile.
@@ -339,17 +423,31 @@ void FillTo(StrokeState& stroke, StrokePoint point) noexcept {
     if (stroke.shape == StrokeShape::FillRect) {
         const StrokePoint& first = stroke.first;
         stroke.dabs.resize(1);
-        stroke.dabs.push_back(FillCorner(stroke, first.x, first.y));
-        stroke.dabs.push_back(FillCorner(stroke, point.x, first.y));
-        stroke.dabs.push_back(FillCorner(stroke, point.x, point.y));
-        stroke.dabs.push_back(FillCorner(stroke, first.x, point.y));
+        const std::array<std::pair<double, double>, 4> quad = {{
+            {first.x, first.y},
+            {point.x, first.y},
+            {point.x, point.y},
+            {first.x, point.y},
+        }};
+        ContoursEmit(stroke, quad);
     } else {
-        const StrokeDab corner = FillCorner(stroke, point.x, point.y);
-        const StrokeDab& last = stroke.dabs.back();
         const double zoom = std::abs(gAppState.canvasViews[stroke.view].viewport.zoomX);
-        if (stroke.dabs.size() <= kStrokeLassoPointsMax
-            && std::hypot(corner.x - last.x, corner.y - last.y) * zoom >= kStrokeLassoSpacing) {
-            stroke.dabs.push_back(corner);
+        if (!stroke.symmetries.empty()) {
+            if (stroke.polygon.empty()
+                || (stroke.polygon.size() < kStrokeLassoPointsMax
+                    && std::hypot(point.x - stroke.polygon.back().first, point.y - stroke.polygon.back().second) * zoom
+                           >= kStrokeLassoSpacing)) {
+                stroke.polygon.emplace_back(point.x, point.y);
+                stroke.dabs.resize(1);
+                ContoursEmit(stroke, stroke.polygon);
+            }
+        } else {
+            const StrokeDab corner = FillCorner(stroke, point.x, point.y);
+            const StrokeDab& last = stroke.dabs.back();
+            if (stroke.dabs.size() <= kStrokeLassoPointsMax
+                && std::hypot(corner.x - last.x, corner.y - last.y) * zoom >= kStrokeLassoSpacing) {
+                stroke.dabs.push_back(corner);
+            }
         }
     }
     stroke.dabs.front() = FillStamp(stroke);
@@ -378,6 +476,15 @@ void TransformTouch(StrokeState& stroke, const StrokeTransform& transform) noexc
 // A lasso point is a dab, the polygon's next corner. Only the triangle between the last point, it and the first, where
 // the polygon closed before, changes: that box a texel wider is recomputed.
 void LassoAdd(StrokeState& stroke, StrokePoint point) noexcept {
+    if (!stroke.symmetries.empty()) {
+        ContoursTouch(stroke, 0);
+        stroke.polygon.emplace_back(point.x, point.y);
+        stroke.dabs.clear();
+        ContoursEmit(stroke, stroke.polygon);
+        stroke.last = point;
+        ContoursTouch(stroke, 0);
+        return;
+    }
     stroke.dabs.push_back(StrokeDab{
         .x = static_cast<float>(point.x - (static_cast<double>(stroke.origin.x) * kTileSize)),
         .y = static_cast<float>(point.y - (static_cast<double>(stroke.origin.y) * kTileSize)),
@@ -523,6 +630,11 @@ void StrokeBegin(const StrokeBeginInfo& beginInfo) noexcept {
     stroke.discard = false;
     const CanvasState& canvas = gAppState.canvases[stroke.canvas];
     stroke.selectionBefore = canvas.selectionBounds;
+    stroke.symmetries.clear();
+    stroke.polygon.clear();
+    if (stroke.shape != StrokeShape::Transform && canvas.symmetryEnabled) {
+        RulerSymmetryCollect(canvas.rulers, stroke.symmetries);
+    }
     if (stroke.shape == StrokeShape::Transform) {
         const SelectionBounds& source = stroke.selectionBefore;
         const auto tileOf = [](double pos) {
@@ -563,7 +675,12 @@ void StrokeBegin(const StrokeBeginInfo& beginInfo) noexcept {
     } else if (stroke.shape == StrokeShape::FillRect || stroke.shape == StrokeShape::FillLasso) {
         stroke.dabs.push_back(FillStamp(stroke));
         if (stroke.shape == StrokeShape::FillLasso) {
-            stroke.dabs.push_back(FillCorner(stroke, beginInfo.point.x, beginInfo.point.y));
+            if (!stroke.symmetries.empty()) {
+                stroke.polygon.emplace_back(beginInfo.point.x, beginInfo.point.y);
+                ContoursEmit(stroke, stroke.polygon);
+            } else {
+                stroke.dabs.push_back(FillCorner(stroke, beginInfo.point.x, beginInfo.point.y));
+            }
         }
     }
 }
@@ -583,7 +700,8 @@ void StrokeTo(StrokePoint point) noexcept {
     }
     if (stroke.shape == StrokeShape::Lasso) {
         const double zoom = std::abs(gAppState.canvasViews[stroke.view].viewport.zoomX);
-        if (stroke.dabs.size() < kStrokeLassoPointsMax
+        const std::size_t count = stroke.symmetries.empty() ? stroke.dabs.size() : stroke.polygon.size();
+        if (count < kStrokeLassoPointsMax
             && std::hypot(point.x - stroke.last.x, point.y - stroke.last.y) * zoom >= kStrokeLassoSpacing) {
             LassoAdd(stroke, point);
         }
@@ -752,6 +870,8 @@ void StrokeRelease() noexcept {
     }
     stroke.dabs.clear();
     stroke.tiles.clear();
+    stroke.symmetries.clear();
+    stroke.polygon.clear();
     stroke.canvas = kCanvasInvalid;
     stroke.view = kCanvasViewInvalid;
     stroke.ended = false;

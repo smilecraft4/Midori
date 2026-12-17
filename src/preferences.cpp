@@ -40,6 +40,8 @@ constexpr std::array<std::string_view, 6> kToolTargetNames = {"layer", "selectio
                                                               "color", "exportZone", "ruler"};
 constexpr std::array<std::string_view, std::to_underlying(RulerKind::Count_)> kRulerKindNames = {
     "line",
+    "symmetryAxial",
+    "symmetryRadial",
 };
 constexpr std::array<std::string_view, std::to_underlying(EyedropperSource::Count_)> kEyedropperSourceNames = {
     "canvas",
@@ -49,7 +51,7 @@ constexpr std::array<std::string_view, std::to_underlying(SelectionOp::Count_)> 
     "replace", "add", "subtract", "intersect", "exclude",
 };
 // Bumped like kPreferencesVersion, for tools.json and workspace.json.
-constexpr int kToolsVersion = 4;
+constexpr int kToolsVersion = 5;
 constexpr std::array<std::string_view, kBrushInputCount> kBrushInputNames = {
     "pressure", "tiltX", "tiltY", "speed", "random",
 };
@@ -463,6 +465,8 @@ ToolState ReadTool(const Json& json, ToolsState& tools) noexcept {
     if (const int rulerKind = ReadName(json, "rulerKind", kRulerKindNames); rulerKind >= 0) {
         tool.rulerKind = static_cast<RulerKind>(rulerKind);
     }
+    Read(json, "radialCount", tool.radialCount);
+    tool.radialCount = std::clamp(tool.radialCount, kRadialSymmetryMin, kRadialSymmetryMax);
     if (const int shape = ReadName(json, "shape", kToolShapeNames); shape >= 0) {
         tool.shape = static_cast<ToolShape>(shape);
     }
@@ -481,6 +485,7 @@ Json ToolJson(const ToolState& tool, const ToolsState& tools) noexcept {
         {"name", tool.name.data()},
         {"target", kToolTargetNames[std::to_underlying(tool.target)]},
         {"rulerKind", kRulerKindNames[std::to_underlying(tool.rulerKind)]},
+        {"radialCount", tool.radialCount},
         {"shape", kToolShapeNames[std::to_underlying(tool.shape)]},
         {"blendMode", kBlendModeNames[std::to_underlying(tool.blendMode)]},
         {"selectionOp", kSelectionOpNames[std::to_underlying(tool.selectionOp)]},
@@ -529,6 +534,13 @@ void ToolsDefault(ToolsState& tools, const Json& preferences) noexcept {
     tools.library.push_back(ToolMake(9, "Eyedropper", ToolTarget::Color, ToolShape::Path, BlendMode::Normal, tools));
     tools.library.push_back(ToolMake(10, "Export", ToolTarget::ExportZone, ToolShape::Box, BlendMode::Normal, tools));
     tools.library.push_back(ToolMake(11, "Line Ruler", ToolTarget::Ruler, ToolShape::Path, BlendMode::Normal, tools));
+    ToolState axialSym = ToolMake(12, "Axial Symmetry", ToolTarget::Ruler, ToolShape::Path, BlendMode::Normal, tools);
+    axialSym.rulerKind = RulerKind::SymmetryAxial;
+    tools.library.push_back(axialSym);
+    ToolState radialSym =
+        ToolMake(13, "Radial Symmetry", ToolTarget::Ruler, ToolShape::Path, BlendMode::Normal, tools);
+    radialSym.rulerKind = RulerKind::SymmetryRadial;
+    tools.library.push_back(radialSym);
     tools.slots = {
         ToolbarSlot{.tools = {1, 2}, .id = 1, .last = 1},
         ToolbarSlot{.tools = {3, 4}, .id = 2, .last = 3},
@@ -536,7 +548,7 @@ void ToolsDefault(ToolsState& tools, const Json& preferences) noexcept {
         ToolbarSlot{.tools = {7, 8}, .id = 4, .last = 7},
         ToolbarSlot{.tools = {9}, .id = 5, .last = 9},
         ToolbarSlot{.tools = {10}, .id = 6, .last = 10},
-        ToolbarSlot{.tools = {11}, .id = 7, .last = 11},
+        ToolbarSlot{.tools = {11, 12, 13}, .id = 7, .last = 11},
     };
     tools.current = 1;
     tools.slot = 1;

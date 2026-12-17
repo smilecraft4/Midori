@@ -406,7 +406,8 @@ struct CanvasState {
     std::uint32_t nextExportZoneId{1};
     std::vector<Ruler> rulers;
     std::uint32_t nextRulerId{1};
-    bool rulerSnap{true}; // when true, painting strokes snap to enabled rulers
+    bool rulerSnap{true};       // when true, painting strokes snap to enabled guide rulers
+    bool symmetryEnabled{true}; // when true, active symmetry axes mirror/rotate strokes
     LayerMergeState merge;
     SelectionBounds selectionBounds;
     Color::Srgb backgroundColor{.r = 1.0f, .g = 1.0f, .b = 1.0f, .a = 1.0f}; // under every layer, not saved yet

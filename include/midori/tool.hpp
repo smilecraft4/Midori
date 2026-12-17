@@ -154,6 +154,7 @@ struct ToolState {
     ToolShape shape{};
     ToolTarget target{};
     RulerKind rulerKind{RulerKind::Line};
+    std::uint32_t radialCount{kRadialSymmetryDefault};
 };
 
 // A button for one tool, a drawer for more: pressing its key again while it is the active slot picks its next tool.

@@ -111,6 +111,84 @@ void TestRuler(TestContext& t) noexcept {
     }
     const std::span<const std::byte> truncated(bytes.data(), bytes.size() - 3);
     MIDORI_CHECK(t, !RulersDeserialize(truncated, loaded));
+
+    // Axial symmetry reflection across vertical line x = 10.
+    const Ruler axialVert{.line = LineRuler{.ax = 10.0, .ay = 0.0, .bx = 10.0, .by = 100.0},
+                          .radial = {},
+                          .id = 10,
+                          .kind = RulerKind::SymmetryAxial,
+                          .enabled = true,
+                          .selected = true};
+    // Radial symmetry: 4-way around (0, 0).
+    const Ruler radial4{.line = {},
+                        .radial = RadialSymmetry{.cx = 0.0, .cy = 0.0, .angle = 0.0, .count = 4},
+                        .id = 11,
+                        .kind = RulerKind::SymmetryRadial,
+                        .enabled = true,
+                        .selected = true};
+    // Inactive symmetry is skipped.
+    Ruler axialOff = axialVert;
+    axialOff.id = 12;
+    axialOff.enabled = false;
+    axialOff.selected = false;
+
+    // Guide snapping ignores symmetry axes.
+    const std::vector<Ruler> syms = {axialVert, radial4, axialOff};
+    MIDORI_CHECK(t, !RulerSnapBest(syms, 10.0, 50.0, 100.0).snapped);
+
+    // Multiple active symmetries apply independently (1 axial + 3 radial = 4 transforms, not composed).
+    std::vector<RulerSymmetryTransform> transforms;
+    RulerSymmetryCollect(syms, transforms);
+    MIDORI_CHECK(t, transforms.size() == 4);
+    if (transforms.size() == 4) {
+        double sx = 0.0;
+        double sy = 0.0;
+        // Axial reflection of (15, 20) across x = 10 -> (5, 20).
+        RulerSymmetryPoint(transforms[0], 15.0, 20.0, sx, sy);
+        MIDORI_CHECK_NEAR(t, sx, 5.0, 1e-9);
+        MIDORI_CHECK_NEAR(t, sy, 20.0, 1e-9);
+        // Radial 4-way rotation of (10, 0) around (0, 0) -> (0, 10), (-10, 0), (0, -10).
+        RulerSymmetryPoint(transforms[1], 10.0, 0.0, sx, sy);
+        MIDORI_CHECK_NEAR(t, sx, 0.0, 1e-9);
+        MIDORI_CHECK_NEAR(t, sy, 10.0, 1e-9);
+        RulerSymmetryPoint(transforms[2], 10.0, 0.0, sx, sy);
+        MIDORI_CHECK_NEAR(t, sx, -10.0, 1e-9);
+        MIDORI_CHECK_NEAR(t, sy, 0.0, 1e-9);
+        RulerSymmetryPoint(transforms[3], 10.0, 0.0, sx, sy);
+        MIDORI_CHECK_NEAR(t, sx, 0.0, 1e-9);
+        MIDORI_CHECK_NEAR(t, sy, -10.0, 1e-9);
+    }
+
+    // Radial hit test: center moves, rotation handle rotates, ray moves.
+    const RulerHit hitRadCenter = RulerHitTest(syms, 0.5, 0.5, 5.0, 5.0, 36.0);
+    MIDORI_CHECK(t, hitRadCenter.id == 11 && hitRadCenter.mode == RulerDragMode::Move);
+    const RulerHit hitRadRot = RulerHitTest(syms, 36.0, 0.0, 5.0, 5.0, 36.0);
+    MIDORI_CHECK(t, hitRadRot.id == 11 && hitRadRot.mode == RulerDragMode::Handle && hitRadRot.handleIndex == 1);
+    const RulerHit hitRadRay = RulerHitTest(syms, 0.0, -80.0, 5.0, 5.0, 36.0);
+    MIDORI_CHECK(t, hitRadRay.id == 11 && hitRadRay.mode == RulerDragMode::Move);
+
+    // Ray clipping.
+    MIDORI_CHECK(t, RulerRayClipToRect(50.0, 50.0, 1.0, 0.0, 0.0, 0.0, 100.0, 100.0, x0, y0, x1, y1));
+    MIDORI_CHECK_NEAR(t, x0, 50.0, 1e-9);
+    MIDORI_CHECK_NEAR(t, y0, 50.0, 1e-9);
+    MIDORI_CHECK_NEAR(t, x1, 100.0, 1e-9);
+    MIDORI_CHECK_NEAR(t, y1, 50.0, 1e-9);
+
+    // Serialization round-trip for Line + Axial + Radial.
+    const std::vector<Ruler> mixed = {horiz, axialVert, radial4, axialOff};
+    const std::vector<std::byte> mixedBytes = RulersSerialize(mixed);
+    std::vector<Ruler> mixedLoaded;
+    MIDORI_CHECK(t, RulersDeserialize(mixedBytes, mixedLoaded));
+    MIDORI_CHECK(t, mixedLoaded.size() == 4);
+    if (mixedLoaded.size() == 4) {
+        MIDORI_CHECK(t, mixedLoaded[0].kind == RulerKind::Line && !mixedLoaded[0].selected);
+        MIDORI_CHECK(t, mixedLoaded[1].kind == RulerKind::SymmetryAxial && mixedLoaded[1].enabled
+                            && mixedLoaded[1].selected);
+        MIDORI_CHECK(t, mixedLoaded[2].kind == RulerKind::SymmetryRadial && mixedLoaded[2].radial.count == 4
+                            && mixedLoaded[2].selected);
+        MIDORI_CHECK(t, mixedLoaded[3].kind == RulerKind::SymmetryAxial && !mixedLoaded[3].enabled
+                            && !mixedLoaded[3].selected);
+    }
 }
 
 } // namespace Midori

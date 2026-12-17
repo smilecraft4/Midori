@@ -259,22 +259,23 @@ struct ExportZoneDragState {
 
 // An interactive create, move or handle drag of rulers on `view`.
 struct RulerDragState {
-    struct SavedLine {
+    struct SavedRuler {
         std::uint32_t id;
         LineRuler line;
+        RadialSymmetry radial;
     };
-    std::vector<SavedLine> moved; // original endpoints of every selected ruler being moved
-    Ruler handleStart;            // original ruler whose handle is being dragged
-    double startX{};              // canvas units at press
+    std::vector<SavedRuler> moved; // original positions of every selected ruler being moved
+    Ruler handleStart;             // original ruler whose handle is being dragged
+    double startX{};               // canvas units at press
     double startY{};
-    double currentX{};            // canvas units at last pointer move
+    double currentX{};             // canvas units at last pointer move
     double currentY{};
-    std::uint32_t rulerId{};      // Handle: ruler being edited; Move: ruler pressed
+    std::uint32_t rulerId{};       // Handle: ruler being edited; Move: ruler pressed
     CanvasView view{kCanvasViewInvalid};
-    RulerDragMode mode{};         // None while not dragging
-    std::uint8_t handleIndex{};   // Line: 0 = point A, 1 = point B
-    bool wasModified{};           // canvas.modified before drag started, restored on Escape
-    bool movedAny{};              // true once the drag actually changed a ruler
+    RulerDragMode mode{};          // None while not dragging
+    std::uint8_t handleIndex{};    // Line/Axial: 0 = A, 1 = B; Radial: 0 = center, 1 = rotation handle
+    bool wasModified{};            // canvas.modified before drag started, restored on Escape
+    bool movedAny{};               // true once the drag actually changed a ruler
 };
 
 enum struct BenchmarkPhase : std::uint8_t {

@@ -149,6 +149,8 @@ struct StrokeTile {
 struct StrokeState {
     std::vector<StrokeDab> dabs;
     std::vector<StrokeTile> tiles;
+    std::vector<RulerSymmetryTransform> symmetries; // active symmetry transforms captured at StrokeBegin
+    std::vector<std::pair<double, double>> polygon; // primary contour vertices in canvas units when symmetries active
     BrushState brush;                             // as the stroke began
     std::array<float, kMdslCurveFloats> curves{}; // brush's, baked
     Color::Srgb color;

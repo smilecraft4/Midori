@@ -23,6 +23,7 @@ static const uint kStrokeMaskNone = 0xFFFFFFFF;
 static const uint kStrokeMaskEmpty = 0xFFFFFFFE;
 // StrokeShape in stroke.hpp.
 static const uint kStrokeBrush = 0;
+static const uint kStrokeRect = 1;
 static const uint kStrokeLasso = 2;
 static const uint kStrokeFillRect = 4;
 static const uint kStrokeFillLasso = 5;
@@ -105,60 +106,89 @@ float RectMask(StrokeDab dab, float2 pos) {
     return cover.x * cover.y;
 }
 
-// The polygon through every dab's position, closed: inside by the nonzero winding rule, its edge antialiased by the
-// distance to it.
+// One or more closed polygons in dabs[0, dabEnd), where a vertex with radius > 0.5 starts a new contour: inside by the
+// nonzero winding rule, its edge antialiased by the distance to it.
 float LassoMask(float2 pos) {
     if (dabEnd < 3) {
         return 0.0;
     }
-    int winding = 0;
-    float dist = 1e30;
-    float2 a = dabs[dabEnd - 1].pos;
-    for (uint i = 0; i < dabEnd; ++i) {
-        const float2 b = dabs[i].pos;
-        const float2 ab = b - a;
-        const float side = ab.x * (pos.y - a.y) - (pos.x - a.x) * ab.y;
-        if (a.y <= pos.y) {
-            if (b.y > pos.y && side > 0.0) {
-                ++winding;
-            }
-        } else if (b.y <= pos.y && side < 0.0) {
-            --winding;
+    float bestCoverage = 0.0;
+    uint start = 0;
+    while (start < dabEnd) {
+        uint end = start + 1;
+        while (end < dabEnd && dabs[end].radius <= 0.5) {
+            ++end;
         }
-        const float t = saturate(dot(pos - a, ab) / max(dot(ab, ab), 1e-12));
-        dist = min(dist, distance(pos, a + t * ab));
-        a = b;
+        if (end - start >= 3) {
+            int winding = 0;
+            float dist = 1e30;
+            float2 a = dabs[end - 1].pos;
+            for (uint i = start; i < end; ++i) {
+                const float2 b = dabs[i].pos;
+                const float2 ab = b - a;
+                const float side = ab.x * (pos.y - a.y) - (pos.x - a.x) * ab.y;
+                if (a.y <= pos.y) {
+                    if (b.y > pos.y && side > 0.0) {
+                        ++winding;
+                    }
+                } else if (b.y <= pos.y && side < 0.0) {
+                    --winding;
+                }
+                const float t = saturate(dot(pos - a, ab) / max(dot(ab, ab), 1e-12));
+                dist = min(dist, distance(pos, a + t * ab));
+                a = b;
+            }
+            bestCoverage = max(bestCoverage, saturate(0.5 + (winding != 0 ? dist : -dist)));
+        }
+        start = end;
     }
-    return saturate(0.5 + (winding != 0 ? dist : -dist));
+    return bestCoverage;
 }
 
-// The distance from `pos` to the polygon through dabs[1, dabEnd), closed, positive inside by the nonzero winding rule;
-// `nearest` is the closest point of its outline.
+// The union signed distance from `pos` to one or more closed polygons in dabs[1, dabEnd) (radius > 0.5 starts a new
+// contour), positive inside by the nonzero winding rule; `nearest` is the closest point on the winning contour.
 float FillDistance(float2 pos, out float2 nearest) {
-    int winding = 0;
-    float best = 1e30;
+    float bestSigned = -1e30;
     nearest = pos;
-    float2 a = dabs[dabEnd - 1].pos;
-    for (uint i = 1; i < dabEnd; ++i) {
-        const float2 b = dabs[i].pos;
-        const float2 ab = b - a;
-        const float side = ab.x * (pos.y - a.y) - (pos.x - a.x) * ab.y;
-        if (a.y <= pos.y) {
-            if (b.y > pos.y && side > 0.0) {
-                ++winding;
+    uint start = 1;
+    while (start < dabEnd) {
+        uint end = start + 1;
+        while (end < dabEnd && dabs[end].radius <= 0.5) {
+            ++end;
+        }
+        if (end - start >= 3) {
+            int winding = 0;
+            float best = 1e30;
+            float2 contourNearest = pos;
+            float2 a = dabs[end - 1].pos;
+            for (uint i = start; i < end; ++i) {
+                const float2 b = dabs[i].pos;
+                const float2 ab = b - a;
+                const float side = ab.x * (pos.y - a.y) - (pos.x - a.x) * ab.y;
+                if (a.y <= pos.y) {
+                    if (b.y > pos.y && side > 0.0) {
+                        ++winding;
+                    }
+                } else if (b.y <= pos.y && side < 0.0) {
+                    --winding;
+                }
+                const float2 q = a + saturate(dot(pos - a, ab) / max(dot(ab, ab), 1e-12)) * ab;
+                const float2 to = pos - q;
+                if (dot(to, to) < best) {
+                    best = dot(to, to);
+                    contourNearest = q;
+                }
+                a = b;
             }
-        } else if (b.y <= pos.y && side < 0.0) {
-            --winding;
+            const float signedDist = winding != 0 ? sqrt(best) : -sqrt(best);
+            if (signedDist > bestSigned) {
+                bestSigned = signedDist;
+                nearest = contourNearest;
+            }
         }
-        const float2 q = a + saturate(dot(pos - a, ab) / max(dot(ab, ab), 1e-12)) * ab;
-        const float2 to = pos - q;
-        if (dot(to, to) < best) {
-            best = dot(to, to);
-            nearest = q;
-        }
-        a = b;
+        start = end;
     }
-    return winding != 0 ? sqrt(best) : -sqrt(best);
+    return bestSigned;
 }
 
 // The brush once per texel over the polygon, like a stamp stretched to the shape: `local` points out to the nearest
@@ -200,7 +230,7 @@ void CSMain(uint2 id : SV_DispatchThreadID) {
     // constant opacity caps the stroke like Photoshop's and a varying one only ever darkens. A brush only reaches a
     // texel past its stamp's radius, where the CPU marked the tiles dirty, and saturating its result keeps a NaN out.
     float4 paint = 0.0; // premultiplied by its coverage, not yet by the stroke color's alpha
-    if (shape == kStrokeLasso) {
+    if (shape == kStrokeLasso || (shape == kStrokeRect && dabEnd >= 3 && dabs[0].width <= 0.0)) {
         const float coverage = LassoMask(pos);
         paint = float4(color.rgb * coverage, coverage);
     } else if (shape == kStrokeFillRect || shape == kStrokeFillLasso) {
