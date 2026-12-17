@@ -98,6 +98,7 @@ struct WindowState {
 enum struct FontScript : std::uint8_t {
     Latin,
     Japanese,
+    Icons,
 };
 
 // The folder holding the executable, and its data next to it.

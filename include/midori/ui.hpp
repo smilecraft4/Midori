@@ -95,6 +95,7 @@ struct UiState {
     // Read once, used by every context's atlas without a copy; empty when not installed.
     std::vector<std::byte> fontLatin;
     std::vector<std::byte> fontJapanese; // merged into the Latin one
+    std::vector<std::byte> fontIcons;    // Windows UI icon font (Segoe Fluent / MDL2), merged into the Latin one
 };
 
 extern UiState gUiState;

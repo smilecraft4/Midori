@@ -1253,8 +1253,13 @@ Result<std::filesystem::path> PlatformFontPath(FontScript script) noexcept {
     CoTaskMemFree(raw);
     constexpr std::array<const wchar_t*, 1> kLatin = {L"segoeui.ttf"};
     constexpr std::array<const wchar_t*, 3> kJapanese = {L"YuGothM.ttc", L"meiryo.ttc", L"msgothic.ttc"};
-    const std::span<const wchar_t* const> names =
-        script == FontScript::Japanese ? std::span<const wchar_t* const>(kJapanese) : kLatin;
+    constexpr std::array<const wchar_t*, 2> kIcons = {L"SegoeIcons.ttf", L"segmdl2.ttf"};
+    std::span<const wchar_t* const> names = kLatin;
+    if (script == FontScript::Japanese) {
+        names = kJapanese;
+    } else if (script == FontScript::Icons) {
+        names = kIcons;
+    }
     for (const wchar_t* name : names) {
         std::error_code error;
         if (std::filesystem::path path = folder / name; std::filesystem::is_regular_file(path, error)) {

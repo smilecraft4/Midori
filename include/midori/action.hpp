@@ -336,6 +336,7 @@ constexpr std::array kDefaultBindings = {
     KeyBindingText{.keys = "B", .action = ActionId::ToolbarSlot, .arg = 1, .context = ActionContext::Canvas},
     KeyBindingText{.keys = "E", .action = ActionId::ToolbarSlot, .arg = 2, .context = ActionContext::Canvas},
     KeyBindingText{.keys = "M", .action = ActionId::ToolbarSlot, .arg = 3, .context = ActionContext::Canvas},
+    KeyBindingText{.keys = "T", .action = ActionId::ToolbarSlot, .arg = 4, .context = ActionContext::Canvas},
     KeyBindingText{.keys = "I", .action = ActionId::ToolbarSlot, .arg = 5, .context = ActionContext::Canvas},
     KeyBindingText{.keys = "Alt", .action = ActionId::ToolEyedropper, .context = ActionContext::Canvas},
     KeyBindingText{.keys = "Shift(Hold)", .action = ActionId::SelectionOp, .arg = 1, .context = ActionContext::Canvas},

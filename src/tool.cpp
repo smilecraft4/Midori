@@ -96,9 +96,15 @@ std::uint32_t ToolDuplicate(ToolsState& tools, std::uint32_t id) noexcept {
     ToolState copy = *source;
     copy.id = ToolIdNext(tools);
     tools.library.insert(source + 1, copy);
-    if (ToolbarSlot* slot = ToolbarSlotFind(tools, tools.slot)) {
-        if (const auto at = std::ranges::find(slot->tools, id); at != slot->tools.end()) {
-            slot->tools.insert(at + 1, copy.id);
+    ToolbarSlot* targetSlot = ToolbarSlotFind(tools, tools.slot);
+    if (!targetSlot || !std::ranges::contains(targetSlot->tools, id)) {
+        const auto found =
+            std::ranges::find_if(tools.slots, [&](const ToolbarSlot& s) { return std::ranges::contains(s.tools, id); });
+        targetSlot = found == tools.slots.end() ? nullptr : &*found;
+    }
+    if (targetSlot) {
+        if (const auto at = std::ranges::find(targetSlot->tools, id); at != targetSlot->tools.end()) {
+            targetSlot->tools.insert(at + 1, copy.id);
         }
     }
     return copy.id;
@@ -107,6 +113,11 @@ std::uint32_t ToolDuplicate(ToolsState& tools, std::uint32_t id) noexcept {
 void ToolDelete(ToolsState& tools, std::uint32_t id) noexcept {
     if (tools.library.size() <= 1) {
         return;
+    }
+    for (const ToolbarSlot& slot : tools.slots) {
+        if (std::ranges::contains(slot.tools, id) && slot.tools.size() <= 1) {
+            return;
+        }
     }
     std::erase_if(tools.library, [&](const ToolState& tool) { return tool.id == id; });
     for (ToolbarSlot& slot : tools.slots) {

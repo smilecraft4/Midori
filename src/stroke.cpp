@@ -284,9 +284,10 @@ void RectSet(StrokeState& stroke, StrokePoint point) noexcept {
              StrokeCreates(stroke.mode));
 }
 
-// One stamp for the whole fill, at the stroke's inputs now: its radius is how far in from the edge the brush reaches.
+// One stamp for the whole fill, at the stroke's latest local-peak inputs: its radius is how far in from the edge the
+// brush reaches.
 StrokeDab FillStamp(StrokeState& stroke) noexcept {
-    MdslDab inputs = stroke.inputs;
+    MdslDab inputs = stroke.fillInputs;
     inputs.random = StampRandom(stroke.seed, 0);
     const StrokeStamp stamp =
         StrokeStampAt(gAppState.tools.shaders[stroke.shader].brush, stroke.brush, stroke.curves, inputs);
@@ -331,7 +332,9 @@ StrokeDab FillCorner(const StrokeState& stroke, double x, double y) noexcept {
 void FillTo(StrokeState& stroke, StrokePoint point) noexcept {
     ZoneScopedN("FillTo");
     FillTouch(stroke);
+    const MdslDab prev = stroke.inputs;
     stroke.inputs = InputsAt(stroke, point);
+    StrokeFillInputsUpdate(stroke.fillInputs, prev, stroke.inputs);
     stroke.last = point;
     if (stroke.shape == StrokeShape::FillRect) {
         const StrokePoint& first = stroke.first;
@@ -503,6 +506,7 @@ void StrokeBegin(const StrokeBeginInfo& beginInfo) noexcept {
         .along = 0.0f,
         .time = 0.0f,
     };
+    stroke.fillInputs = stroke.inputs;
     stroke.toNextDab = 0.0f;
     stroke.seed = static_cast<std::uint32_t>(std::chrono::steady_clock::now().time_since_epoch().count());
     stroke.stamps = 0;

@@ -158,6 +158,7 @@ struct StrokeState {
     StrokePoint tail;                             // the last raw input point
     std::array<StrokePoint, 3> knots{};           // the last Catmull-Rom knots, up to knotCount
     MdslDab inputs;                               // at `last`
+    MdslDab fillInputs;                           // latest local peaks of packet axes for FillRect / FillLasso
     SelectionBounds selectionBefore;              // a stroke of the selection's mask: its canvas's bounds before it
     StrokeTransform transform;                    // Transform: where the pixels lifted from under selectionBefore go
     float toNextDab{};                            // canvas units along the path
@@ -197,6 +198,29 @@ struct StrokeStamp {
 constexpr float kStrokeSpeedFull = 4000.0f;
 // Seconds over which MdslDab::velocity follows the pen, so it does not jump with every input point.
 constexpr double kStrokeVelocitySmoothing = 0.03;
+
+// Updates `peak` with the latest local extremum of each dynamic packet axis (pressure, tiltX, tiltY, velocity) for
+// shapes that cannot stream per-dab pen updates (FillRect, FillLasso). Pressure uses value > prev; signed tilt uses
+// |value| > |prev| (neutral at 0); velocity uses speed > prev speed.
+inline void StrokeFillInputsUpdate(MdslDab& peak, const MdslDab& prev, const MdslDab& curr) noexcept {
+    if (curr.pressure > prev.pressure) {
+        peak.pressure = curr.pressure;
+    }
+    if (std::abs(curr.tiltX) > std::abs(prev.tiltX)) {
+        peak.tiltX = curr.tiltX;
+    }
+    if (std::abs(curr.tiltY) > std::abs(prev.tiltY)) {
+        peak.tiltY = curr.tiltY;
+    }
+    if (std::hypot(curr.velocityX, curr.velocityY) > std::hypot(prev.velocityX, prev.velocityY)) {
+        peak.velocityX = curr.velocityX;
+        peak.velocityY = curr.velocityY;
+    }
+    peak.directionX = curr.directionX;
+    peak.directionY = curr.directionY;
+    peak.along = curr.along;
+    peak.time = curr.time;
+}
 
 // The stamp `brush` places with `inputs`: its params with their inputs applied, then `source`'s stamp() on them,
 // reading `curves`, its curves baked. `brush` follows `source`'s params.

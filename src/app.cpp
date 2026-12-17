@@ -5257,11 +5257,20 @@ Text ActionBlocked(Window window, ActionId action, std::uint32_t arg) noexcept {
         case ActionId::ToolSelect:
         case ActionId::ToolDuplicate:
             return ToolFind(app.tools, arg) ? Text::Count_ : Text::ReasonNoTool;
-        case ActionId::ToolDelete:
+        case ActionId::ToolDelete: {
             if (!ToolFind(app.tools, arg)) {
                 return Text::ReasonNoTool;
             }
-            return app.tools.library.size() > 1 ? Text::Count_ : Text::ReasonLastTool;
+            if (app.tools.library.size() <= 1) {
+                return Text::ReasonLastTool;
+            }
+            for (const ToolbarSlot& slot : app.tools.slots) {
+                if (std::ranges::contains(slot.tools, arg) && slot.tools.size() <= 1) {
+                    return Text::ReasonLastTool;
+                }
+            }
+            return Text::Count_;
+        }
         case ActionId::ToolbarSlot:
             return std::ranges::contains(app.tools.slots, arg, &ToolbarSlot::id) ? Text::Count_ : Text::ReasonNoSlot;
         case ActionId::BrushRadius:

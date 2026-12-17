@@ -45,7 +45,7 @@ constexpr std::array<std::string_view, std::to_underlying(SelectionOp::Count_)> 
     "replace", "add", "subtract", "intersect", "exclude",
 };
 // Bumped like kPreferencesVersion, for tools.json and workspace.json.
-constexpr int kToolsVersion = 1;
+constexpr int kToolsVersion = 3;
 constexpr std::array<std::string_view, kBrushInputCount> kBrushInputNames = {
     "pressure", "tiltX", "tiltY", "speed", "random",
 };
@@ -483,32 +483,49 @@ Json ToolJson(const ToolState& tool, const ToolsState& tools) noexcept {
     };
 }
 
-// With ShaderDefault.
+// With ShaderDefault, optionally enabling pressure sensitivity on size and opacity.
 ToolState ToolMake(std::uint32_t id, std::string_view name, ToolTarget target, ToolShape shape, BlendMode blendMode,
-                   ToolsState& tools) noexcept {
+                   ToolsState& tools, bool pressureSensitive = false) noexcept {
     ToolState tool{.id = id, .blendMode = blendMode, .shape = shape, .target = target};
     tool.shader = ToolShaderAdd(tools, ShaderDefault());
     tool.shader = tool.shader < kToolShadersMax ? tool.shader : 0;
-    BrushParamsDefault(tool.brush, ToolSource(tools, tool));
+    const MdslBrush& source = ToolSource(tools, tool);
+    BrushParamsDefault(tool.brush, source);
+    if (pressureSensitive) {
+        for (const char* paramName : {"size", "opacity"}) {
+            if (const int index = BrushParamFind(source.params, paramName); index >= 0) {
+                tool.brush.params[static_cast<std::size_t>(index)].inputs |=
+                    (1u << std::to_underlying(BrushInput::Pressure));
+            }
+        }
+    }
     std::copy_n(name.begin(), std::min(name.size(), tool.name.size() - 1), tool.name.begin());
     return tool;
 }
 
-// A Pen, an Eraser, a drawer of Rectangle and Lasso, a Tag and an Eyedropper, which kDefaultBindings key B, E, M and
-// I. An older preferences.json's paint brush goes to the Pen, its brush presets into the Pen's drawer.
+// Six distinct categories: Paint (Paint, Paint Lasso), Erase (Erase, Erase Lasso), Select (Select Box, Select
+// Lasso), Tag (Tag Box, Tag Lasso), Eyedropper, and Export. Paint and Erase start with pressure-sensitive brushes.
 void ToolsDefault(ToolsState& tools, const Json& preferences) noexcept {
-    tools.library.push_back(ToolMake(1, "Pen", ToolTarget::Layer, ToolShape::Path, BlendMode::Normal, tools));
-    tools.library.push_back(ToolMake(2, "Eraser", ToolTarget::Layer, ToolShape::Path, BlendMode::Erase, tools));
-    tools.library.push_back(ToolMake(3, "Rectangle", ToolTarget::Selection, ToolShape::Box, BlendMode::Normal, tools));
-    tools.library.push_back(ToolMake(4, "Lasso", ToolTarget::Selection, ToolShape::Lasso, BlendMode::Normal, tools));
-    tools.library.push_back(ToolMake(5, "Tag", ToolTarget::Tags, ToolShape::Box, BlendMode::Normal, tools));
-    tools.library.push_back(ToolMake(6, "Eyedropper", ToolTarget::Color, ToolShape::Path, BlendMode::Normal, tools));
+    tools.library.push_back(ToolMake(1, "Paint", ToolTarget::Layer, ToolShape::Path, BlendMode::Normal, tools, true));
     tools.library.push_back(
-        ToolMake(7, "Export zone", ToolTarget::ExportZone, ToolShape::Box, BlendMode::Normal, tools));
+        ToolMake(2, "Paint Lasso", ToolTarget::Layer, ToolShape::Lasso, BlendMode::Normal, tools, true));
+    tools.library.push_back(ToolMake(3, "Erase", ToolTarget::Layer, ToolShape::Path, BlendMode::Erase, tools, true));
+    tools.library.push_back(
+        ToolMake(4, "Erase Lasso", ToolTarget::Layer, ToolShape::Lasso, BlendMode::Erase, tools, true));
+    tools.library.push_back(ToolMake(5, "Select Box", ToolTarget::Selection, ToolShape::Box, BlendMode::Normal, tools));
+    tools.library.push_back(
+        ToolMake(6, "Select Lasso", ToolTarget::Selection, ToolShape::Lasso, BlendMode::Normal, tools));
+    tools.library.push_back(ToolMake(7, "Tag Box", ToolTarget::Tags, ToolShape::Box, BlendMode::Normal, tools));
+    tools.library.push_back(ToolMake(8, "Tag Lasso", ToolTarget::Tags, ToolShape::Lasso, BlendMode::Normal, tools));
+    tools.library.push_back(ToolMake(9, "Eyedropper", ToolTarget::Color, ToolShape::Path, BlendMode::Normal, tools));
+    tools.library.push_back(ToolMake(10, "Export", ToolTarget::ExportZone, ToolShape::Box, BlendMode::Normal, tools));
     tools.slots = {
-        ToolbarSlot{.tools = {1}, .id = 1, .last = 1},    ToolbarSlot{.tools = {2}, .id = 2, .last = 2},
-        ToolbarSlot{.tools = {3, 4}, .id = 3, .last = 3}, ToolbarSlot{.tools = {5}, .id = 4, .last = 5},
-        ToolbarSlot{.tools = {6}, .id = 5, .last = 6},    ToolbarSlot{.tools = {7}, .id = 6, .last = 7},
+        ToolbarSlot{.tools = {1, 2}, .id = 1, .last = 1},
+        ToolbarSlot{.tools = {3, 4}, .id = 2, .last = 3},
+        ToolbarSlot{.tools = {5, 6}, .id = 3, .last = 5},
+        ToolbarSlot{.tools = {7, 8}, .id = 4, .last = 7},
+        ToolbarSlot{.tools = {9}, .id = 5, .last = 9},
+        ToolbarSlot{.tools = {10}, .id = 6, .last = 10},
     };
     tools.current = 1;
     tools.slot = 1;
@@ -719,7 +736,11 @@ ToolsState ToolsLoad(const MdslBrush& builtIn) noexcept {
     tools.shaders.push_back(ToolShader{.brush = builtIn});
     const auto libraryPath = SettingsPath("tools.json");
     const Json library = libraryPath ? JsonFileRead(*libraryPath) : Json();
+    std::uint32_t libraryVersion = 0;
     if (library.is_object()) {
+        Read(library, "version", libraryVersion);
+    }
+    if (library.is_object() && libraryVersion >= static_cast<std::uint32_t>(kToolsVersion)) {
         if (const auto list = library.find("tools"); list != library.end() && list->is_array()) {
             for (const Json& entry : *list) {
                 const ToolState tool = entry.is_object() ? ReadTool(entry, tools) : ToolState{};

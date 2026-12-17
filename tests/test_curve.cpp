@@ -100,6 +100,56 @@ void TestCurve(TestContext& t) noexcept {
     const StrokePoint tailFull = StrokeCatmullRomTailAt(p0, p1, p2, 1.0, 1.0f, 1.0f);
     MIDORI_CHECK_NEAR(t, tailFull.x, p2.x, 1e-6);
     MIDORI_CHECK_NEAR(t, tailFull.y, p2.y, 1e-6);
+
+    // Fill-shape local peak tracking across pressure, signed tilt, and velocity.
+    {
+        constexpr std::array kPressures = {0.0f, 0.1f, 0.2f, 0.05f, 0.2f, 0.3f, 0.2f, 0.1f, 0.2f, 0.1f, 0.0f};
+        MdslDab prev{.pressure = kPressures[0]};
+        MdslDab peak = prev;
+        for (std::size_t i = 1; i < kPressures.size(); ++i) {
+            const MdslDab curr{.pressure = kPressures[i]};
+            StrokeFillInputsUpdate(peak, prev, curr);
+            prev = curr;
+        }
+        MIDORI_CHECK_NEAR(t, peak.pressure, 0.2f, 1e-6f);
+    }
+    {
+        MdslDab prev{.pressure = 1.0f};
+        MdslDab peak = prev;
+        for (int i = 0; i < 3; ++i) {
+            const MdslDab curr{.pressure = 1.0f};
+            StrokeFillInputsUpdate(peak, prev, curr);
+            prev = curr;
+        }
+        MIDORI_CHECK_NEAR(t, peak.pressure, 1.0f, 1e-6f);
+    }
+    {
+        constexpr std::array kTiltX = {0.0f, -0.1f, -0.4f, -0.2f, 0.1f, 0.3f, 0.1f, 0.0f};
+        constexpr std::array kTiltY = {0.0f, 0.6f, 0.2f, -0.1f, -0.25f, -0.05f, 0.0f, 0.0f};
+        MdslDab prev{.tiltX = kTiltX[0], .tiltY = kTiltY[0]};
+        MdslDab peak = prev;
+        for (std::size_t i = 1; i < kTiltX.size(); ++i) {
+            const MdslDab curr{.tiltX = kTiltX[i], .tiltY = kTiltY[i]};
+            StrokeFillInputsUpdate(peak, prev, curr);
+            prev = curr;
+        }
+        MIDORI_CHECK_NEAR(t, peak.tiltX, 0.3f, 1e-6f);
+        MIDORI_CHECK_NEAR(t, peak.tiltY, -0.25f, 1e-6f);
+    }
+    {
+        constexpr std::array<std::pair<float, float>, 6> kVel = {
+            {{0.0f, 0.0f}, {300.0f, 400.0f}, {100.0f, 0.0f}, {0.0f, 200.0f}, {0.0f, 50.0f}, {0.0f, 0.0f}},
+        };
+        MdslDab prev{.velocityX = kVel[0].first, .velocityY = kVel[0].second};
+        MdslDab peak = prev;
+        for (std::size_t i = 1; i < kVel.size(); ++i) {
+            const MdslDab curr{.velocityX = kVel[i].first, .velocityY = kVel[i].second};
+            StrokeFillInputsUpdate(peak, prev, curr);
+            prev = curr;
+        }
+        MIDORI_CHECK_NEAR(t, peak.velocityX, 0.0f, 1e-6f);
+        MIDORI_CHECK_NEAR(t, peak.velocityY, 200.0f, 1e-6f);
+    }
 }
 
 } // namespace Midori

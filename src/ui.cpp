@@ -1146,22 +1146,74 @@ void SlotKeysEdit(Window window, std::uint32_t slot) noexcept {
     ImGui::TextDisabled("%s", TextGet(Text::KeysHelp));
 }
 
-// A button per slot, showing the tool it picks, its corner marked when it is a drawer. Right-click one to set its keys
-// or remove it, or elsewhere to make the current tool a new slot.
+// Segoe MDL2 Assets / Segoe Fluent Icons UTF-8 codepoints (present in both segmdl2.ttf and SegoeIcons.ttf).
+[[nodiscard]] const char* ToolIcon(const ToolState& tool) noexcept {
+    if (gUiState.fontIcons.empty()) {
+        return "";
+    }
+    switch (tool.target) {
+        case ToolTarget::Layer:
+            return tool.blendMode == BlendMode::Erase ? "\xEE\x9D\x9C" : "\xEE\x9E\x90"; // EraseTool / Color Palette
+        case ToolTarget::Selection:
+            return tool.shape == ToolShape::Lasso ? "\xEF\x90\x88" : "\xEE\xBC\xA0"; // LassoSelect / SelectAll
+        case ToolTarget::Tags:
+            return "\xEE\xA3\xAC"; // Tag
+        case ToolTarget::Color:
+            return "\xEE\xBC\xBC"; // Eyedropper
+        case ToolTarget::ExportZone:
+            return "\xEE\xA2\x98"; // Upload / Export
+    }
+    return "";
+}
+
+[[nodiscard]] const char* CategoryName(const ToolsState& tools, const ToolbarSlot& slot) noexcept {
+    const ToolState* first = slot.tools.empty() ? nullptr : ToolFind(tools, slot.tools.front());
+    if (!first) {
+        return "";
+    }
+    switch (first->target) {
+        case ToolTarget::Layer:
+            return first->blendMode == BlendMode::Erase ? "Erase" : "Paint";
+        case ToolTarget::Selection:
+            return "Select";
+        case ToolTarget::Tags:
+            return "Tag";
+        case ToolTarget::ExportZone:
+            return "Export";
+        case ToolTarget::Color:
+            return "Eyedropper";
+    }
+    return "";
+}
+
+[[nodiscard]] std::array<char, 96> ToolButtonLabel(const ToolState& tool) noexcept {
+    std::array<char, 96> label{};
+    const char* icon = ToolIcon(tool);
+    if (*icon != '\0') {
+        std::format_to_n(label.data(), label.size() - 1, "{} {}", icon, tool.name.data());
+    } else {
+        std::format_to_n(label.data(), label.size() - 1, "{}", tool.name.data());
+    }
+    return label;
+}
+
+// Icon-only button per tool category in the toolbar. Clicking picks the category (or cycles its tools when active),
+// hovering shows the category/active tool name and shortcut, and right-clicking edits its shortcut key.
 void ToolbarWindow(Window window, ToolsState& tools) noexcept {
     ZoneScopedN("ToolbarWindow");
     if (ImGui::Begin(TextLabel(Text::Toolbar), &gUiState.toolbarShown[window])) {
         const ImGuiStyle& style = ImGui::GetStyle();
         const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
         float lastRight = 0.0f;
-        std::uint32_t removed = 0;
         for (std::size_t i = 0; i < tools.slots.size(); ++i) {
             const ToolbarSlot& slot = tools.slots[i];
             const bool active = tools.slot == slot.id;
             const ToolState* tool =
                 ToolFind(tools, active && std::ranges::contains(slot.tools, tools.current) ? tools.current : slot.last);
-            const char* name = tool ? tool->name.data() : "";
-            const float width = ImGui::CalcTextSize(name, nullptr, true).x + (style.FramePadding.x * 2.0f);
+            const char* icon = tool ? ToolIcon(*tool) : "";
+            const char* catName = CategoryName(tools, slot);
+            const char* buttonText = *icon != '\0' ? icon : catName;
+            const float width = ImGui::CalcTextSize(buttonText, nullptr, true).x + (style.FramePadding.x * 2.0f);
             if (i > 0 && lastRight + style.ItemSpacing.x + width <= right) {
                 ImGui::SameLine();
             }
@@ -1169,7 +1221,7 @@ void ToolbarWindow(Window window, ToolsState& tools) noexcept {
             if (active) {
                 ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetColorU32(ImGuiCol_ButtonActive));
             }
-            if (ImGui::Button(name)) {
+            if (ImGui::Button(buttonText)) {
                 ActionRequestPush(window, ActionId::ToolbarSlot, slot.id);
             }
             if (active) {
@@ -1182,39 +1234,27 @@ void ToolbarWindow(Window window, ToolsState& tools) noexcept {
                 ImGui::GetWindowDrawList()->AddTriangleFilled(
                     ImVec2(max.x - size, max.y), max, ImVec2(max.x, max.y - size), ImGui::GetColorU32(ImGuiCol_Text));
             }
-            if (const char* keys = BindingKeys(ActionId::ToolbarSlot, slot.id);
-                *keys != '\0' && ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
-                ImGui::SetTooltip("%s", keys);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
+                const char* keys = BindingKeys(ActionId::ToolbarSlot, slot.id);
+                const char* activeName = tool ? tool->name.data() : "";
+                if (*keys != '\0') {
+                    ImGui::SetTooltip("%s (%s)", activeName, keys);
+                } else {
+                    ImGui::SetTooltip("%s", activeName);
+                }
             }
             if (ImGui::BeginPopupContextItem("slot")) {
                 SlotKeysEdit(window, slot.id);
-                ImGui::Separator();
-                if (ImGui::MenuItem(TextLabel(Text::SlotRemove))) {
-                    removed = slot.id;
-                }
                 ImGui::EndPopup();
             }
             ImGui::PopID();
-        }
-        if (removed != 0) {
-            std::erase_if(tools.slots, [&](const ToolbarSlot& slot) { return slot.id == removed; });
-            if (tools.slot == removed) {
-                tools.slot = 0;
-            }
-        }
-        if (ImGui::BeginPopupContextWindow("toolbar",
-                                           ImGuiPopupFlags_MouseButtonRight | ImGuiPopupFlags_NoOpenOverItems)) {
-            if (ImGui::MenuItem(TextLabel(Text::SlotNew))) {
-                ToolbarSlotAdd(tools, tools.current);
-            }
-            ImGui::EndPopup();
         }
     }
     ImGui::End();
 }
 
-// The active slot's tools: a click picks one, a double-click renames it. Right-click one to rename, duplicate, remove
-// or delete it, or elsewhere to add one of the library's.
+// The active category's tools: a click picks one, a double-click renames it. Right-click one to rename, duplicate, or
+// delete it.
 void ToolsWindow(Window window, ToolsState& tools) noexcept {
     ZoneScopedN("ToolsWindow");
     if (ImGui::Begin(TextLabel(Text::Tools), &gUiState.toolsShown[window])) {
@@ -1223,7 +1263,6 @@ void ToolsWindow(Window window, ToolsState& tools) noexcept {
             ImGui::TextDisabled("%s", TextGet(Text::NoSlot));
         } else {
             std::uint32_t& renaming = gUiState.toolRenaming[window];
-            std::uint32_t removed = 0;
             for (const std::uint32_t id : slot->tools) {
                 ToolState* tool = ToolFind(tools, id);
                 if (!tool) {
@@ -1242,8 +1281,8 @@ void ToolsWindow(Window window, ToolsState& tools) noexcept {
                         renaming = 0;
                     }
                 } else {
-                    if (ImGui::Selectable(tool->name.data(), id == tools.current,
-                                          ImGuiSelectableFlags_AllowDoubleClick)) {
+                    const auto label = ToolButtonLabel(*tool);
+                    if (ImGui::Selectable(label.data(), id == tools.current, ImGuiSelectableFlags_AllowDoubleClick)) {
                         ActionRequestPush(window, ActionId::ToolSelect, id);
                         if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                             renaming = id;
@@ -1254,37 +1293,11 @@ void ToolsWindow(Window window, ToolsState& tools) noexcept {
                             renaming = id;
                         }
                         MenuAction(window, Text::ToolDuplicate, ActionId::ToolDuplicate, false, id);
-                        if (ImGui::MenuItem(TextLabel(Text::ToolRemove), nullptr, false, slot->tools.size() > 1)) {
-                            removed = id;
-                        }
                         MenuAction(window, Text::ToolDelete, ActionId::ToolDelete, false, id);
                         ImGui::EndPopup();
                     }
                 }
                 ImGui::PopID();
-            }
-            if (removed != 0) {
-                std::erase(slot->tools, removed);
-                if (slot->last == removed) {
-                    slot->last = slot->tools.front();
-                }
-            }
-            if (ImGui::BeginPopupContextWindow("tools",
-                                               ImGuiPopupFlags_MouseButtonRight | ImGuiPopupFlags_NoOpenOverItems)) {
-                if (ImGui::BeginMenu(TextLabel(Text::ToolAdd))) {
-                    for (const ToolState& tool : tools.library) {
-                        if (std::ranges::contains(slot->tools, tool.id)) {
-                            continue;
-                        }
-                        ImGui::PushID(static_cast<int>(tool.id));
-                        if (ImGui::MenuItem(tool.name.data())) {
-                            slot->tools.push_back(tool.id);
-                        }
-                        ImGui::PopID();
-                    }
-                    ImGui::EndMenu();
-                }
-                ImGui::EndPopup();
             }
         }
     }
@@ -2851,6 +2864,11 @@ void FontsAdd(ImFontAtlas& atlas) noexcept {
         atlas.AddFontFromMemoryTTF(gUiState.fontJapanese.data(), static_cast<int>(gUiState.fontJapanese.size()), 0.0f,
                                    &config);
     }
+    if (!gUiState.fontIcons.empty()) {
+        config.MergeMode = true;
+        atlas.AddFontFromMemoryTTF(gUiState.fontIcons.data(), static_cast<int>(gUiState.fontIcons.size()), 0.0f,
+                                   &config);
+    }
 }
 
 } // namespace
@@ -2859,11 +2877,15 @@ void UiFontsLoad() noexcept {
     ZoneScopedN("UiFontsLoad");
     gUiState.fontLatin = FontRead(FontScript::Latin);
     gUiState.fontJapanese = FontRead(FontScript::Japanese);
+    gUiState.fontIcons = FontRead(FontScript::Icons);
     if (gUiState.fontLatin.empty()) {
         MIDORI_LOG_WARN("no UI font installed, Dear ImGui's used");
     }
     if (gUiState.fontJapanese.empty()) {
         MIDORI_LOG_WARN("no Japanese font installed, kana and kanji not shown");
+    }
+    if (gUiState.fontIcons.empty()) {
+        MIDORI_LOG_WARN("no Windows UI icon font installed, toolbar icons not shown");
     }
 }
 
