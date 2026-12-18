@@ -184,7 +184,8 @@ void HistoryPushStroke(StrokeState& stroke) noexcept {
 
     std::uint32_t needed = 0;
     for (const StrokeTile& tile : stroke.tiles) {
-        if (tile.backupCell != kTileAtlasCellInvalid && tile.backupCell != kTileAtlasCellClear) {
+        if (tile.backupCell != kTileAtlasCellInvalid && !TileAtlasCellIsConstant(tile.backupCell)
+            && !TileAtlasCellIsConstant(tile.cell)) {
             needed += static_cast<std::uint32_t>(std::popcount(tile.touched));
         }
     }
@@ -217,12 +218,57 @@ void HistoryPushStroke(StrokeState& stroke) noexcept {
         record.selectionBefore = stroke.selectionBefore;
         record.selectionAfter = canvas.selectionBounds;
     }
-    for (const StrokeTile& tile : stroke.tiles) {
-        if (tile.backupCell == kTileAtlasCellClear) {
+    for (StrokeTile& tile : stroke.tiles) {
+        if (tile.backupCell == kTileAtlasCellInvalid) {
+            continue;
+        }
+        if (tile.backupCell == tile.cell) {
+            if (tile.cell == kSelectionCellClear) {
+                const Tile empty{
+                    .canvas = stroke.canvas,
+                    .mip = 0,
+                    .layer = TileKeyLayer(tile.key),
+                    .gridPos = TileKeyGridPos(tile.key),
+                };
+                if (!TileDelete(empty)) {
+                    MIDORI_LOG_WARN("history: empty selection tile {:#018x} not deleted", tile.key);
+                }
+            }
+            continue;
+        }
+        if (tile.backupCell == kTileAtlasCellClear || tile.backupCell == kSelectionCellClear) {
+            if (tile.cell == kSelectionCellClear) {
+                const Tile empty{
+                    .canvas = stroke.canvas,
+                    .mip = 0,
+                    .layer = TileKeyLayer(tile.key),
+                    .gridPos = TileKeyGridPos(tile.key),
+                };
+                if (!TileDelete(empty)) {
+                    MIDORI_LOG_WARN("history: empty selection tile {:#018x} not deleted", tile.key);
+                }
+                continue;
+            }
             history.tiles.push_back(HistoryTile{.key = tile.key, .cell = kTileAtlasCellInvalid});
             continue;
         }
-        if (tile.backupCell == kTileAtlasCellInvalid) {
+        if (tile.cell == kSelectionCellClear) {
+            history.tiles.push_back(
+                HistoryTile{.key = tile.key, .cell = std::exchange(tile.backupCell, kTileAtlasCellInvalid)});
+            const Tile empty{
+                .canvas = stroke.canvas,
+                .mip = 0,
+                .layer = TileKeyLayer(tile.key),
+                .gridPos = TileKeyGridPos(tile.key),
+            };
+            if (!TileDelete(empty)) {
+                MIDORI_LOG_WARN("history: cleared selection tile {:#018x} not deleted", tile.key);
+            }
+            continue;
+        }
+        if (tile.cell == kSelectionCellSolid || tile.backupCell == kSelectionCellSolid) {
+            history.tiles.push_back(
+                HistoryTile{.key = tile.key, .cell = std::exchange(tile.backupCell, kTileAtlasCellInvalid)});
             continue;
         }
         for (std::uint64_t touched = tile.touched; touched != 0; touched &= touched - 1) {
@@ -367,6 +413,17 @@ void HistoryUpdate(Canvas canvas) noexcept {
             if (!TileDelete(tile)) {
                 MIDORI_LOG_WARN("history: tile {:#018x} not deleted", entry.key);
             }
+        } else {
+            // Both exist: swap cells (e.g. kSelectionCellSolid <-> real R8 slice).
+            TileState& tile = state.tiles[found->second];
+            std::swap(entry.cell, tile.cell);
+            TileAtlasCellOwn(entry.cell, kCanvasInvalid, entry.key);
+            TileAtlasCellOwn(tile.cell, canvas, entry.key);
+            tile.flags = (tile.flags | TileFlags::Loaded | TileFlags::Editable | TileFlags::Modified)
+                       & ~(TileFlags::CachedRam | TileFlags::CachedDisk);
+            TileAtlasCellSyncPinned(tile);
+            ++tile.edits;
+            LayerCompositesTouch(state, entry.key);
         }
     }
     // A tile's blocks are contiguous.

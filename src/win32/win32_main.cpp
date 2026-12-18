@@ -90,6 +90,15 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE /*hPrevInstance
             GraphicsWindowFrameAcquired(windows[wait - WAIT_OBJECT_0]);
         }
 
+        // Tracy matches FrameMarkStart/End by string pointer identity, so each pair shares one static literal.
+        [[maybe_unused]] static constexpr const char* kUpdateFrame = "Update";
+        [[maybe_unused]] static constexpr const char* kRenderFrame = "Render";
+        const bool renderStarted = GraphicsAnyWindowReady();
+        if (renderStarted) {
+            FrameMarkStart(kRenderFrame);
+        } else {
+            FrameMarkStart(kUpdateFrame);
+        }
         bool quit = false;
         {
             ZoneScopedN("MainMessages");
@@ -108,17 +117,26 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE /*hPrevInstance
             ZoneValue(handled);
         }
         if (quit) {
+            FrameMarkEnd(renderStarted ? kRenderFrame : kUpdateFrame);
             break;
         }
 
         if (const auto res = AppUpdate(); !res) {
             MIDORI_LOG_ERROR("AppUpdate failed: {}", ErrorMessage(res.error()));
         }
+        if (!renderStarted) {
+            FrameMarkEnd(kUpdateFrame);
+        }
 
-        if (GraphicsAnyWindowReady()) {
+        if (renderStarted || GraphicsAnyWindowReady()) {
+            if (!renderStarted) {
+                FrameMarkStart(kRenderFrame);
+            }
             AppRender();
 
-            if (const auto res = GraphicsUpdate(); !res) {
+            const auto res = GraphicsUpdate();
+            FrameMarkEnd(kRenderFrame);
+            if (!res) {
                 MIDORI_LOG_ERROR("GraphicsUpdate failed: {}", ErrorMessage(res.error()));
                 exitCode = 1;
                 break;

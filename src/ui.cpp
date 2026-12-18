@@ -1792,6 +1792,57 @@ void LassoOverlay(const CanvasViewState* view, const WindowState& windowState) n
     }
 }
 
+// Shows the pixel dimensions (AABB width x height) in a compact badge below the active selection. Behind the UI.
+void SelectionSizeOverlay(const CanvasViewState* view, const WindowState& windowState) noexcept {
+    const CanvasState& canvas = gAppState.canvases[view->canvas];
+    const SelectionBounds& bounds = canvas.selectionBounds;
+    if (canvas.selection == kLayerInvalid || SelectionEmpty(bounds)) {
+        return;
+    }
+    ZoneScopedN("SelectionSizeOverlay");
+    const float dpi = windowState.dpiScale;
+    const ImVec2 c0 = CanvasToScreen(*view, dpi, bounds.minX, bounds.minY);
+    const ImVec2 c1 = CanvasToScreen(*view, dpi, bounds.maxX, bounds.minY);
+    const ImVec2 c2 = CanvasToScreen(*view, dpi, bounds.maxX, bounds.maxY);
+    const ImVec2 c3 = CanvasToScreen(*view, dpi, bounds.minX, bounds.maxY);
+    const float screenMinX = std::min({c0.x, c1.x, c2.x, c3.x});
+    const float screenMaxX = std::max({c0.x, c1.x, c2.x, c3.x});
+    const float screenMinY = std::min({c0.y, c1.y, c2.y, c3.y});
+    const float screenMaxY = std::max({c0.y, c1.y, c2.y, c3.y});
+    const auto viewLeft = static_cast<float>(view->rect.x);
+    const auto viewTop = static_cast<float>(view->rect.y);
+    const auto viewRight = static_cast<float>(view->rect.x + view->rect.width);
+    const auto viewBottom = static_cast<float>(view->rect.y + view->rect.height);
+    if (screenMaxX < viewLeft || screenMinX > viewRight || screenMaxY < viewTop || screenMinY > viewBottom) {
+        return;
+    }
+
+    const auto widthPx = std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(bounds.maxX - bounds.minX)));
+    const auto heightPx =
+        std::max<std::int64_t>(1, static_cast<std::int64_t>(std::llround(bounds.maxY - bounds.minY)));
+    std::array<char, 64> text{};
+    std::format_to_n(text.data(), text.size() - 1, "{} × {} px", widthPx, heightPx);
+
+    ImDrawList* drawList = ImGui::GetBackgroundDrawList();
+    ImFont* font = ImGui::GetFont();
+    const float fontSize = ImGui::GetFontSize() * 0.85f;
+    const float padX = std::round(5.0f * dpi);
+    const float padY = std::round(2.0f * dpi);
+    const float margin = std::round(4.0f * dpi);
+    const ImVec2 extent = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text.data());
+    const float badgeW = extent.x + (padX * 2.0f);
+    const float badgeH = extent.y + (padY * 2.0f);
+    const float x = std::clamp(((screenMinX + screenMaxX) * 0.5f) - (badgeW * 0.5f), viewLeft + margin,
+                               std::max(viewLeft + margin, viewRight - badgeW - margin));
+    const float y = std::clamp(screenMaxY + margin, viewTop + margin,
+                               std::max(viewTop + margin, viewBottom - badgeH - margin));
+    const ImVec2 bgMin(std::floor(x), std::floor(y));
+    const ImVec2 bgMax(std::ceil(bgMin.x + badgeW), std::ceil(bgMin.y + badgeH));
+    drawList->AddRectFilled(bgMin, bgMax, IM_COL32(22, 24, 28, 200), std::round(2.0f * dpi));
+    drawList->AddText(font, fontSize, ImVec2(bgMin.x + padX, bgMin.y + padY), IM_COL32(225, 230, 235, 240),
+                      text.data());
+}
+
 // Document-like frames and labels for every export zone of `view`'s canvas, plus resize handles on selected zones
 // while an ExportZone tool is active and the preview box while creating one. Behind the UI windows.
 void ExportZonesOverlay(const CanvasViewState* view, const WindowState& windowState,
@@ -2522,6 +2573,18 @@ void TileAtlasWindow(Window window) noexcept {
     ImGui::RadioButton("Color (RGBA8)", &mode, 0);
     ImGui::SameLine();
     ImGui::RadioButton("Selection (R8)", &mode, 1);
+    if (ImGui::Button("Clear Tile Pool")) {
+        gAppState.debugClearTilePool = true;
+        GraphicsWindowRequestFrame(window);
+    }
+    ImGui::SetItemTooltip("Evict all persisted and composite tiles from VRAM (including visible ones) to force a cold "
+                          "reload.");
+    ImGui::SameLine();
+    if (ImGui::Button("Clear Disk Cache")) {
+        gAppState.debugClearDiskCache = true;
+        GraphicsWindowRequestFrame(window);
+    }
+    ImGui::SetItemTooltip("Reset the temporary on-disk tile cache while preserving any unsaved evicted tiles.");
 
     if (mode == 0) {
         const TileAtlasState& atlasState = gAppState.atlas;
@@ -4048,6 +4111,7 @@ void UiWindowFrame(Window window, Viewport* viewport, Color::Srgb* backgroundCol
         TagsOverlay(&shown, *state, tools);
         RulersOverlay(&shown, *state, tools);
         LassoOverlay(&shown, *state);
+        SelectionSizeOverlay(&shown, *state);
         if (!gUiState.hidden[window]) {
             ExportZonesOverlay(&shown, *state, tools);
         }

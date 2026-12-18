@@ -697,6 +697,10 @@ void RecordTileCreates() noexcept {
             const auto it = canvas.tileIndices.find(key);
             MIDORI_ASSERT(it != canvas.tileIndices.end(), "created tile {:#018x} is gone", key);
             TileState& tile = canvas.tiles[it->second];
+            if (TileAtlasCellIsConstant(tile.cell)) {
+                tile.flags |= TileFlags::Loaded | TileFlags::Editable;
+                continue;
+            }
             const CD3DX12_TEXTURE_COPY_LOCATION dst = TilePoolLocation(tile.cell);
             if (TileAtlasCellIsSelection(tile.cell)) {
                 const D3D12_BOX box{.left = 0, .top = 0, .front = 0, .right = kTileTexels, .bottom = kTileTexels, .back = 1};
@@ -734,6 +738,7 @@ void StrokeDispatch(const StrokeConstants& constants, UINT width, UINT height) n
 [[nodiscard]] bool RecordColorAdjust(std::vector<bool>& held, std::size_t brushOffset) noexcept {
     ZoneScopedN("RecordColorAdjust");
     GraphicsState& state = gGraphicsState;
+    TracyD3D12NamedZone(state.gpuProfiler, gpuColorAdjustZone, state.list, "GpuStrokeColorAdjust", true);
     const StrokeState& stroke = gAppState.stroke;
     const CanvasState& canvas = gAppState.canvases[stroke.canvas];
     const ColorAdjustParams& params = stroke.colorAdjust;
@@ -790,6 +795,7 @@ void StrokeDispatch(const StrokeConstants& constants, UINT width, UINT height) n
 [[nodiscard]] bool RecordTransform(std::vector<bool>& held, std::size_t frameDabs) noexcept {
     ZoneScopedN("RecordTransform");
     GraphicsState& state = gGraphicsState;
+    TracyD3D12NamedZone(state.gpuProfiler, gpuTransformZone, state.list, "GpuStrokeTransform", true);
     const StrokeState& stroke = gAppState.stroke;
     const CanvasState& canvas = gAppState.canvases[stroke.canvas];
     const SelectionBounds& source = stroke.selectionBefore;
@@ -953,24 +959,27 @@ void RecordStroke() noexcept {
     };
     // Without dabs a normal paint copies the source.
     bool backedUp = false;
-    for (StrokeTile& tile : stroke.tiles) {
-        if (tile.backupCell == kTileAtlasCellInvalid || tile.backedUp) {
-            continue;
+    {
+        TracyD3D12NamedZone(state.gpuProfiler, gpuBackupsZone, state.list, "GpuStrokeBackups", true);
+        for (StrokeTile& tile : stroke.tiles) {
+            if (tile.backupCell == kTileAtlasCellInvalid || tile.backedUp) {
+                continue;
+            }
+            const bool isSel = TileAtlasCellIsSelection(tile.cell);
+            constants.isSelection = isSel ? 1u : 0u;
+            constants.dstPage = isSel ? std::uint32_t{SelectionCellPage(tile.backupCell)}
+                                      : std::uint32_t{TileAtlasCellPage(tile.backupCell)};
+            constants.srcPage = isSel ? std::uint32_t{SelectionCellPage(tile.cell)}
+                                      : std::uint32_t{TileAtlasCellPage(tile.cell)};
+            StrokeDispatch(constants, kTileTexels, kTileTexels);
+            tile.backedUp = true;
+            backedUp = true;
         }
-        const bool isSel = TileAtlasCellIsSelection(tile.cell);
-        constants.isSelection = isSel ? 1u : 0u;
-        constants.dstPage = isSel ? std::uint32_t{SelectionCellPage(tile.backupCell)}
-                                  : std::uint32_t{TileAtlasCellPage(tile.backupCell)};
-        constants.srcPage = isSel ? std::uint32_t{SelectionCellPage(tile.cell)}
-                                  : std::uint32_t{TileAtlasCellPage(tile.cell)};
-        StrokeDispatch(constants, kTileTexels, kTileTexels);
-        tile.backedUp = true;
-        backedUp = true;
-    }
-    if (backedUp) {
-        // Every atlas: a backup and its tile may be in different ones.
-        const CD3DX12_RESOURCE_BARRIER backups = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
-        state.list->ResourceBarrier(1, &backups);
+        if (backedUp) {
+            // Every atlas: a backup and its tile may be in different ones.
+            const CD3DX12_RESOURCE_BARRIER backups = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
+            state.list->ResourceBarrier(1, &backups);
+        }
     }
 
     constants.dabEnd = static_cast<std::uint32_t>(stroke.dabs.size());
@@ -989,43 +998,43 @@ void RecordStroke() noexcept {
         painted = RecordTransform(held, frameDabs);
     } else if (stroke.shape == StrokeShape::ColorAdjust) {
         painted = RecordColorAdjust(held, brushOffset);
-    }
-    for (std::size_t i = 0;
-         i < stroke.tiles.size() && stroke.shape != StrokeShape::Transform && stroke.shape != StrokeShape::ColorAdjust;
-         ++i) {
-        const StrokeTile& tile = stroke.tiles[i];
-        if (tile.backupCell == kTileAtlasCellInvalid || tile.dirtyMinX >= tile.dirtyMaxX) {
-            continue;
-        }
-        constants.maskPage = kStrokeMaskNone;
-        if (clipped) {
-            const auto mask =
-                strokeCanvas.tileIndices.find(TileKeyMake(strokeCanvas.selection, 0, TileKeyGridPos(tile.key)));
-            if (mask == strokeCanvas.tileIndices.end()) {
-                constants.maskPage = kStrokeMaskEmpty;
-            } else if (const TileState& maskTile = strokeCanvas.tiles[mask->second];
-                       HasAnyFlag(maskTile.flags, TileFlags::Loaded)) {
-                constants.maskPage = SelectionCellPage(maskTile.cell);
-            } else {
-                held[i] = true;
+    } else {
+        TracyD3D12NamedZone(state.gpuProfiler, gpuPaintZone, state.list, "GpuStrokePaint", true);
+        for (std::size_t i = 0; i < stroke.tiles.size(); ++i) {
+            const StrokeTile& tile = stroke.tiles[i];
+            if (tile.backupCell == kTileAtlasCellInvalid || tile.dirtyMinX >= tile.dirtyMaxX) {
                 continue;
             }
+            constants.maskPage = kStrokeMaskNone;
+            if (clipped) {
+                const auto mask =
+                    strokeCanvas.tileIndices.find(TileKeyMake(strokeCanvas.selection, 0, TileKeyGridPos(tile.key)));
+                if (mask == strokeCanvas.tileIndices.end()) {
+                    constants.maskPage = kStrokeMaskEmpty;
+                } else if (const TileState& maskTile = strokeCanvas.tiles[mask->second];
+                           HasAnyFlag(maskTile.flags, TileFlags::Loaded)) {
+                    constants.maskPage = SelectionCellPage(maskTile.cell);
+                } else {
+                    held[i] = true;
+                    continue;
+                }
+            }
+            painted = true;
+            ++dispatchedTiles;
+            // Relative like the dabs.
+            const TileGridPos gridPos = TileKeyGridPos(tile.key);
+            const bool isSel = TileAtlasCellIsSelection(tile.cell);
+            constants.isSelection = isSel ? 1u : 0u;
+            constants.gridPos = {.x = gridPos.x - stroke.origin.x, .y = gridPos.y - stroke.origin.y};
+            constants.rectOriginX = tile.dirtyMinX;
+            constants.rectOriginY = tile.dirtyMinY;
+            constants.dstPage = isSel ? std::uint32_t{SelectionCellPage(tile.cell)}
+                                      : std::uint32_t{TileAtlasCellPage(tile.cell)};
+            constants.srcPage = isSel ? std::uint32_t{SelectionCellPage(tile.backupCell)}
+                                      : std::uint32_t{TileAtlasCellPage(tile.backupCell)};
+            constants.dabFirst = tile.firstDab;
+            StrokeDispatch(constants, tile.dirtyMaxX - tile.dirtyMinX, tile.dirtyMaxY - tile.dirtyMinY);
         }
-        painted = true;
-        ++dispatchedTiles;
-        // Relative like the dabs.
-        const TileGridPos gridPos = TileKeyGridPos(tile.key);
-        const bool isSel = TileAtlasCellIsSelection(tile.cell);
-        constants.isSelection = isSel ? 1u : 0u;
-        constants.gridPos = {.x = gridPos.x - stroke.origin.x, .y = gridPos.y - stroke.origin.y};
-        constants.rectOriginX = tile.dirtyMinX;
-        constants.rectOriginY = tile.dirtyMinY;
-        constants.dstPage = isSel ? std::uint32_t{SelectionCellPage(tile.cell)}
-                                  : std::uint32_t{TileAtlasCellPage(tile.cell)};
-        constants.srcPage = isSel ? std::uint32_t{SelectionCellPage(tile.backupCell)}
-                                  : std::uint32_t{TileAtlasCellPage(tile.backupCell)};
-        constants.dabFirst = tile.firstDab;
-        StrokeDispatch(constants, tile.dirtyMaxX - tile.dirtyMinX, tile.dirtyMaxY - tile.dirtyMinY);
     }
     if (stroke.shape == StrokeShape::Transform || stroke.shape == StrokeShape::ColorAdjust) {
         for (std::size_t i = 0; i < stroke.tiles.size(); ++i) {
@@ -1101,6 +1110,7 @@ void RecordTileAtlasDebug() noexcept {
     TracyD3D12NamedZone(state.gpuProfiler, gpuAtlasDebugZone, state.list, "GpuTileAtlasDebug", true);
 
     if (doColor) {
+        TracyD3D12NamedZone(state.gpuProfiler, gpuAtlasDebugColorZone, state.list, "GpuTileAtlasDebugColor", true);
         ID3D12Resource* pool = state.tilePools[state.tileAtlasDebugAtlas];
         const std::array toCopy = {
             CD3DX12_RESOURCE_BARRIER::Transition(pool, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
@@ -1124,6 +1134,7 @@ void RecordTileAtlasDebug() noexcept {
         state.list->ResourceBarrier(static_cast<UINT>(toShader.size()), toShader.data());
     }
     if (doSelection) {
+        TracyD3D12NamedZone(state.gpuProfiler, gpuAtlasDebugSelZone, state.list, "GpuTileAtlasDebugSelection", true);
         ID3D12Resource* pool = state.selectionPools[state.selectionAtlasDebugAtlas];
         const std::array toCopy = {
             CD3DX12_RESOURCE_BARRIER::Transition(pool, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
@@ -1443,6 +1454,7 @@ void RecordComposites() noexcept {
     }
 
     if (!roots.empty()) {
+        TracyD3D12NamedZone(state.gpuProfiler, gpuCompMipsZone, state.list, "GpuCompositesMips", true);
         const CD3DX12_RESOURCE_BARRIER composited = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
         state.list->ResourceBarrier(1, &composited);
         state.list->SetComputeRootSignature(state.mipRootSignature);
@@ -1679,7 +1691,6 @@ void RecordTileDownloads() noexcept {
         ZoneScopedN("GpuProfilerCollect");
         TracyD3D12Collect(state.gpuProfiler);
     }
-    FrameMark;
     return result;
 }
 
@@ -1923,17 +1934,23 @@ Result<void> GraphicsInit(GraphicsInitInfo initInfo) noexcept {
             return std::unexpected(Error::GraphicsInitFailed);
         }
 
-        // The clear cells: transparent black (color) and 0.0 (selection).
+        // The clear cells (0.0) and the solid selection cell (1.0).
         const D3D12_RESOURCE_DESC poolDesc = state.tilePools[0]->GetDesc();
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
         UINT64 uploadSize = 0;
         state.device->GetCopyableFootprints(&poolDesc, 0, 1, 0, &footprint, nullptr, nullptr, &uploadSize);
         const D3D12_RESOURCE_DESC selDesc = state.selectionPools[0]->GetDesc();
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT selFootprint{};
-        state.device->GetCopyableFootprints(&selDesc, 0, 1, 0, &selFootprint, nullptr, nullptr, nullptr);
+        UINT64 selSize = 0;
+        state.device->GetCopyableFootprints(&selDesc, 0, 1, 0, &selFootprint, nullptr, nullptr, &selSize);
+        const UINT64 solidOffset = (uploadSize + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1)
+                                 & ~UINT64{D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1};
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT selSolidFootprint = selFootprint;
+        selSolidFootprint.Offset = solidOffset;
+        const UINT64 totalUploadSize = solidOffset + selSize;
         ID3D12Resource* upload = nullptr;
         const CD3DX12_HEAP_PROPERTIES uploadHeap(D3D12_HEAP_TYPE_UPLOAD);
-        const CD3DX12_RESOURCE_DESC uploadDesc = CD3DX12_RESOURCE_DESC::Buffer(uploadSize);
+        const CD3DX12_RESOURCE_DESC uploadDesc = CD3DX12_RESOURCE_DESC::Buffer(totalUploadSize);
         if (const HRESULT hr = state.device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &uploadDesc,
                                                                      D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                                                                      IID_PPV_ARGS(&upload));
@@ -1946,7 +1963,8 @@ Result<void> GraphicsInit(GraphicsInitInfo initInfo) noexcept {
             upload->Release();
             return fail("ID3D12Resource::Map", hr);
         }
-        std::memset(mapped, 0, static_cast<std::size_t>(uploadSize));
+        std::memset(mapped, 0, static_cast<std::size_t>(solidOffset));
+        std::memset(static_cast<std::byte*>(mapped) + solidOffset, 0xFF, static_cast<std::size_t>(selSize));
         upload->Unmap(0, nullptr);
 
         state.list->Reset(state.allocators[0], nullptr);
@@ -1957,6 +1975,9 @@ Result<void> GraphicsInit(GraphicsInitInfo initInfo) noexcept {
         const CD3DX12_TEXTURE_COPY_LOCATION selDst = TilePoolLocation(kSelectionCellClear);
         const CD3DX12_TEXTURE_COPY_LOCATION selSrc(upload, selFootprint);
         state.list->CopyTextureRegion(&selDst, 0, 0, 0, &selSrc, nullptr);
+        const CD3DX12_TEXTURE_COPY_LOCATION selSolidDst = TilePoolLocation(kSelectionCellSolid);
+        const CD3DX12_TEXTURE_COPY_LOCATION selSolidSrc(upload, selSolidFootprint);
+        state.list->CopyTextureRegion(&selSolidDst, 0, 0, 0, &selSolidSrc, nullptr);
         TilePoolsTransition(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         state.list->Close();
         ID3D12CommandList* lists[] = {state.list};

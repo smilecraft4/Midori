@@ -110,6 +110,32 @@ void StrokeTileAttach(CanvasState& canvas, StrokeTile& tile, TileState& tileStat
         ++tileState.edits;
         return;
     }
+    if (TileAtlasCellIsConstant(tileState.cell)) {
+        // Copy-on-write: promote immutable constant selection cell (solid/clear) to a mutable R8 slice.
+        const TileAtlasCell mutableCell = SelectionAtlasCellTake(canvas.id, tile.key);
+        if (mutableCell == kTileAtlasCellInvalid) {
+            if (GraphicsSelectionAtlasPending()) {
+                return;
+            }
+            tile.cell = tileState.cell;
+            MIDORI_LOG_WARN("stroke: no selection cell to promote tile {:#018x}, it stays unpainted", tile.key);
+            return;
+        }
+        tile.backupCell = tileState.cell;
+        tile.backedUp = true;
+        tileState.cell = mutableCell;
+        tile.cell = mutableCell;
+        // Fresh mutableCell is uninitialized VRAM: dirty the entire tile so GpuStroke overwrites every texel.
+        tile.dirtyMinX = 0;
+        tile.dirtyMinY = 0;
+        tile.dirtyMaxX = kTileSize;
+        tile.dirtyMaxY = kTileSize;
+        tileState.flags = (tileState.flags | TileFlags::Loaded | TileFlags::Editable | TileFlags::Modified)
+                        & ~TileFlags::CachedDisk;
+        TileAtlasCellSyncPinned(tileState);
+        ++tileState.edits;
+        return;
+    }
     const TileAtlasCell backupCell = isSelection ? SelectionAtlasCellTake(kCanvasInvalid, tile.key)
                                                  : TileAtlasCellTake(TileKeyMip(tile.key), kCanvasInvalid, tile.key);
     if (backupCell == kTileAtlasCellInvalid) {
@@ -164,8 +190,8 @@ void TileTouch(StrokeState& stroke, Layer layer, TileGridPos gridPos, std::uint1
     std::uint32_t strokeIndex = StrokeTileFindIndex(stroke, key);
     if (strokeIndex != kStrokeTileInvalid) {
         StrokeTile& existing = stroke.tiles[strokeIndex];
-        if (existing.dirtyMinX <= minX && existing.dirtyMinY <= minY && existing.dirtyMaxX >= maxX
-            && existing.dirtyMaxY >= maxY) {
+        if (!TileAtlasCellIsConstant(existing.cell) && existing.dirtyMinX <= minX && existing.dirtyMinY <= minY
+            && existing.dirtyMaxX >= maxX && existing.dirtyMaxY >= maxY) {
             TileAtlasCellMarkVisible(existing.cell);
             return;
         }
@@ -211,6 +237,22 @@ void TileTouch(StrokeState& stroke, Layer layer, TileGridPos gridPos, std::uint1
     }
     StrokeTile& tile = stroke.tiles[strokeIndex];
     TileState& tileState = canvas.tiles[found->second];
+    if (TileAtlasCellIsConstant(tile.cell)) {
+        // Previously classified as constant solid/clear during this stroke; now an edge crossed it -> promote to R8.
+        const TileAtlasCell mutableCell = SelectionAtlasCellTake(stroke.canvas, key);
+        if (mutableCell == kTileAtlasCellInvalid) {
+            return;
+        }
+        tileState.cell = mutableCell;
+        tile.cell = mutableCell;
+        tileState.flags = (tileState.flags | TileFlags::Loaded | TileFlags::Editable | TileFlags::Modified)
+                        & ~TileFlags::CachedDisk;
+        TileAtlasCellSyncPinned(tileState);
+        minX = 0;
+        minY = 0;
+        maxX = kTileSize;
+        maxY = kTileSize;
+    }
     tileState.visibleFrame = gAppState.frame;
     TileAtlasCellMarkVisible(tileState.cell);
     if (tile.cell != kTileAtlasCellInvalid && tile.backupCell == kTileAtlasCellInvalid) {
@@ -394,6 +436,99 @@ void ContoursEmit(StrokeState& stroke, std::span<const std::pair<double, double>
     }
 }
 
+[[nodiscard]] bool SelectionTileSetConstant(StrokeState& stroke, TileGridPos gridPos,
+                                            TileAtlasCell constantCell) noexcept;
+
+// Touches [minX, maxX] x [minY, maxY] for a selection Rect stroke against `dab`, classifying strictly interior and
+// strictly exterior tiles on CPU as constant solid/clear so only the 1-tile perimeter runs GpuStroke.
+void SelectionRectBoxTouch(StrokeState& stroke, const StrokeDab& dab, float minX, float minY, float maxX, float maxY,
+                           bool create) noexcept {
+    ZoneScopedN("SelectionRectBoxTouch");
+    const auto tileOf = [](float pos) {
+        return static_cast<TileAxis>(std::floor(pos / static_cast<float>(kTileSize)));
+    };
+    const float rx0 = dab.x;
+    const float ry0 = dab.y;
+    const float rx1 = dab.x + dab.width;
+    const float ry1 = dab.y + dab.height;
+    const CanvasState& canvas = gAppState.canvases[stroke.canvas];
+    const Layer layer = stroke.layer;
+    for (TileAxis y = tileOf(minY); y <= tileOf(maxY); ++y) {
+        for (TileAxis x = tileOf(minX); x <= tileOf(maxX); ++x) {
+            const TileAxis originX = x * kTileSize;
+            const TileAxis originY = y * kTileSize;
+            const float tx0 = static_cast<float>(originX);
+            const float ty0 = static_cast<float>(originY);
+            const float tx1 = static_cast<float>(originX + kTileSize);
+            const float ty1 = static_cast<float>(originY + kTileSize);
+            const TileGridPos gridPos{.x = stroke.origin.x + x, .y = stroke.origin.y + y};
+            const bool inside = tx0 >= rx0 + 1.0f && tx1 <= rx1 - 1.0f && ty0 >= ry0 + 1.0f && ty1 <= ry1 - 1.0f;
+            const bool outside = tx1 <= rx0 - 1.0f || tx0 >= rx1 + 1.0f || ty1 <= ry0 - 1.0f || ty0 >= ry1 + 1.0f;
+            if (inside || outside) {
+                const TileKey key = TileKeyMake(layer, 0, gridPos);
+                const std::uint32_t existingIdx = StrokeTileFindIndex(stroke, key);
+                if (existingIdx == kStrokeTileInvalid) {
+                    const auto found = canvas.tileIndices.find(key);
+                    if (stroke.mode == StrokeMode::Paint && found != canvas.tileIndices.end()
+                        && canvas.tiles[found->second].cell == kSelectionCellSolid) {
+                        continue;
+                    }
+                    if ((stroke.mode == StrokeMode::Erase || stroke.mode == StrokeMode::Intersect)
+                        && found == canvas.tileIndices.end()) {
+                        continue;
+                    }
+                }
+                if (stroke.mode == StrokeMode::Paint) {
+                    if (inside && SelectionTileSetConstant(stroke, gridPos, kSelectionCellSolid)) {
+                        continue;
+                    }
+                    if (outside) {
+                        if (existingIdx == kStrokeTileInvalid) {
+                            continue;
+                        }
+                        if (TileAtlasCellIsConstant(stroke.tiles[existingIdx].backupCell)
+                            && SelectionTileSetConstant(stroke, gridPos, stroke.tiles[existingIdx].backupCell)) {
+                            continue;
+                        }
+                    }
+                } else if (stroke.mode == StrokeMode::Replace) {
+                    if (SelectionTileSetConstant(stroke, gridPos, inside ? kSelectionCellSolid : kSelectionCellClear)) {
+                        continue;
+                    }
+                } else if (stroke.mode == StrokeMode::Erase) {
+                    if (inside && SelectionTileSetConstant(stroke, gridPos, kSelectionCellClear)) {
+                        continue;
+                    }
+                    if (outside) {
+                        if (existingIdx == kStrokeTileInvalid) {
+                            continue;
+                        }
+                        if (TileAtlasCellIsConstant(stroke.tiles[existingIdx].backupCell)
+                            && SelectionTileSetConstant(stroke, gridPos, stroke.tiles[existingIdx].backupCell)) {
+                            continue;
+                        }
+                    }
+                } else if (stroke.mode == StrokeMode::Intersect) {
+                    if (outside && SelectionTileSetConstant(stroke, gridPos, kSelectionCellClear)) {
+                        continue;
+                    }
+                    if (inside) {
+                        if (existingIdx == kStrokeTileInvalid) {
+                            continue;
+                        }
+                        if (TileAtlasCellIsConstant(stroke.tiles[existingIdx].backupCell)
+                            && SelectionTileSetConstant(stroke, gridPos, stroke.tiles[existingIdx].backupCell)) {
+                            continue;
+                        }
+                    }
+                }
+            }
+            TileTouch(stroke, layer, gridPos, TileTexel(std::floor(minX), originX), TileTexel(std::floor(minY), originY),
+                      TileTexel(std::ceil(maxX), originX), TileTexel(std::ceil(maxY), originY), 0, create);
+        }
+    }
+}
+
 // The rectangle from the first point to `point` replaces the stroke's dab(s). Where the last one was is recomputed
 // too, so shrinking it puts back what it had covered.
 void RectSet(StrokeState& stroke, StrokePoint point) noexcept {
@@ -423,17 +558,24 @@ void RectSet(StrokeState& stroke, StrokePoint point) noexcept {
         .inputs = {},
         .params = {},
     };
+    const bool classifySel =
+        stroke.layer == gAppState.canvases[stroke.canvas].selection && stroke.mode != StrokeMode::Exclude;
+    const auto touchBox = [&](float minX, float minY, float maxX, float maxY) {
+        if (classifySel) {
+            SelectionRectBoxTouch(stroke, dab, minX, minY, maxX, maxY, StrokeCreates(stroke.mode));
+        } else {
+            BoxTouch(stroke, stroke.layer, minX, minY, maxX, maxY, 0, StrokeCreates(stroke.mode));
+        }
+    };
     // The edge is antialiased over a texel each side.
     if (!stroke.dabs.empty()) {
         const StrokeDab last = stroke.dabs.front();
         stroke.dabs.front() = dab;
-        BoxTouch(stroke, stroke.layer, last.x - 1.0f, last.y - 1.0f, last.x + last.width + 1.0f,
-                 last.y + last.height + 1.0f, 0, StrokeCreates(stroke.mode));
+        touchBox(last.x - 1.0f, last.y - 1.0f, last.x + last.width + 1.0f, last.y + last.height + 1.0f);
     } else {
         stroke.dabs.push_back(dab);
     }
-    BoxTouch(stroke, stroke.layer, dab.x - 1.0f, dab.y - 1.0f, dab.x + dab.width + 1.0f, dab.y + dab.height + 1.0f, 0,
-             StrokeCreates(stroke.mode));
+    touchBox(dab.x - 1.0f, dab.y - 1.0f, dab.x + dab.width + 1.0f, dab.y + dab.height + 1.0f);
 }
 
 // One stamp for the whole fill, at the stroke's latest local-peak inputs: its radius is how far in from the edge the
@@ -534,10 +676,156 @@ void TransformTouch(StrokeState& stroke, const StrokeTransform& transform) noexc
     }
 }
 
+// Sets a selection tile directly to an immutable constant cell (kSelectionCellSolid or kSelectionCellClear) with zero
+// VRAM allocation and zero GPU dispatch. Returns false only if an existing tile is still unloaded on disk (caller
+// falls back to TileTouch).
+[[nodiscard]] bool SelectionTileSetConstant(StrokeState& stroke, TileGridPos gridPos,
+                                            TileAtlasCell constantCell) noexcept {
+    ZoneScopedN("SelectionTileSetConstant");
+    CanvasState& canvas = gAppState.canvases[stroke.canvas];
+    const Layer layer = canvas.selection;
+    const TileKey key = TileKeyMake(layer, 0, gridPos);
+    std::uint32_t strokeIndex = StrokeTileFindIndex(stroke, key);
+    auto found = canvas.tileIndices.find(key);
+    if (strokeIndex == kStrokeTileInvalid) {
+        if (found == canvas.tileIndices.end()) {
+            if (constantCell == kSelectionCellClear) {
+                return true;
+            }
+            TileState& tileState = TileInsert(canvas, key, constantCell);
+            tileState.flags = TileFlags::Loaded | TileFlags::Editable | TileFlags::Modified;
+            tileState.visibleFrame = gAppState.frame;
+            strokeIndex = static_cast<std::uint32_t>(stroke.tiles.size());
+            stroke.tiles.push_back(StrokeTile{
+                .key = key,
+                .touched = ~std::uint64_t{0},
+                .firstDab = 0,
+                .cell = constantCell,
+                .backupCell = kSelectionCellClear,
+                .dirtyMinX = kTileSize,
+                .dirtyMinY = kTileSize,
+                .dirtyMaxX = 0,
+                .dirtyMaxY = 0,
+                .backedUp = true,
+            });
+            StrokeTileChunkInsert(stroke, key, strokeIndex);
+            canvas.modified = true;
+            return true;
+        }
+        TileState& tileState = canvas.tiles[found->second];
+        if (tileState.cell == constantCell) {
+            return true;
+        }
+        if (tileState.cell == kTileAtlasCellInvalid) {
+            return false;
+        }
+        // Zero-copy backup: hand the existing cell directly to backupCell and point the tile at the constant slice.
+        std::erase(canvas.creates, key);
+        const TileAtlasCell oldCell = tileState.cell;
+        TileAtlasCellOwn(oldCell, kCanvasInvalid, key);
+        tileState.cell = constantCell;
+        tileState.flags = (tileState.flags | TileFlags::Loaded | TileFlags::Editable | TileFlags::Modified)
+                        & ~TileFlags::CachedDisk;
+        tileState.visibleFrame = gAppState.frame;
+        ++tileState.edits;
+        strokeIndex = static_cast<std::uint32_t>(stroke.tiles.size());
+        stroke.tiles.push_back(StrokeTile{
+            .key = key,
+            .touched = ~std::uint64_t{0},
+            .firstDab = 0,
+            .cell = constantCell,
+            .backupCell = oldCell,
+            .dirtyMinX = kTileSize,
+            .dirtyMinY = kTileSize,
+            .dirtyMaxX = 0,
+            .dirtyMaxY = 0,
+            .backedUp = true,
+        });
+        StrokeTileChunkInsert(stroke, key, strokeIndex);
+        canvas.modified = true;
+        return true;
+    }
+    StrokeTile& tile = stroke.tiles[strokeIndex];
+    if (tile.cell == kTileAtlasCellInvalid || found == canvas.tileIndices.end()) {
+        return false;
+    }
+    TileState& tileState = canvas.tiles[found->second];
+    if (tile.cell == constantCell) {
+        tile.dirtyMinX = kTileSize;
+        tile.dirtyMinY = kTileSize;
+        tile.dirtyMaxX = 0;
+        tile.dirtyMaxY = 0;
+        return true;
+    }
+    if (!TileAtlasCellIsConstant(tile.cell)) {
+        if (!tile.backedUp) {
+            // Original pixels are still in tile.cell; swap it into backupCell and free the unused backup allocation.
+            if (tile.backupCell != kTileAtlasCellInvalid) {
+                TileAtlasCellFree(tile.backupCell);
+            }
+            tile.backupCell = tile.cell;
+            TileAtlasCellOwn(tile.backupCell, kCanvasInvalid, key);
+            tile.backedUp = true;
+        } else {
+            TileAtlasCellFree(tile.cell);
+        }
+    }
+    std::erase(canvas.creates, key);
+    tileState.cell = constantCell;
+    tile.cell = constantCell;
+    tile.touched = ~std::uint64_t{0};
+    tile.dirtyMinX = kTileSize;
+    tile.dirtyMinY = kTileSize;
+    tile.dirtyMaxX = 0;
+    tile.dirtyMaxY = 0;
+    tileState.flags = (tileState.flags | TileFlags::Loaded | TileFlags::Editable | TileFlags::Modified)
+                    & ~TileFlags::CachedDisk;
+    ++tileState.edits;
+    canvas.modified = true;
+    return true;
+}
+
+// Nonzero winding number of `pos` against the closed lasso polygon in `dabs` (in stroke-local canvas coordinates).
+[[nodiscard]] int LassoWindingAt(std::span<const StrokeDab> dabs, float px, float py) noexcept {
+    int winding = 0;
+    float ax = dabs.back().x;
+    float ay = dabs.back().y;
+    for (const StrokeDab& b : dabs) {
+        if (ay <= py) {
+            if (b.y > py && (((b.x - ax) * (py - ay)) - ((px - ax) * (b.y - ay))) > 0.0f) {
+                ++winding;
+            }
+        } else if (b.y <= py && (((b.x - ax) * (py - ay)) - ((px - ax) * (b.y - ay))) < 0.0f) {
+            --winding;
+        }
+        ax = b.x;
+        ay = b.y;
+    }
+    return winding;
+}
+
+// True when any edge of `dabs` has its AABB overlapping [rx0, rx1] x [ry0, ry1].
+[[nodiscard]] bool LassoEdgesOverlapRect(std::span<const StrokeDab> dabs, float rx0, float ry0, float rx1,
+                                         float ry1) noexcept {
+    float ax = dabs.back().x;
+    float ay = dabs.back().y;
+    for (const StrokeDab& b : dabs) {
+        if (std::max(ax, b.x) >= rx0 && std::min(ax, b.x) <= rx1 && std::max(ay, b.y) >= ry0
+            && std::min(ay, b.y) <= ry1) {
+            return true;
+        }
+        ax = b.x;
+        ay = b.y;
+    }
+    return false;
+}
+
 // Every tile of `layer` that intersects the triangle (ax, ay)-(bx, by)-(cx, cy) padded by 1.5 texels (in canvas units
-// from the stroke's origin tile) takes in its texels inside the triangle's padded AABB.
+// from the stroke's origin tile) takes in its texels inside the triangle's padded AABB. Iterates in 8x8 tile chunks
+// and classifies edge-free selection tiles on CPU as constant solid/clear to skip GPU dispatches and VRAM allocations.
 void TriangleTouch(StrokeState& stroke, Layer layer, float ax, float ay, float bx, float by, float cx, float cy,
                    std::uint32_t firstDab, bool create) noexcept {
+    ZoneScopedN("TriangleTouch");
     constexpr float kPad = 1.5f;
     const float minX = std::min({ax, bx, cx}) - kPad;
     const float minY = std::min({ay, by, cy}) - kPad;
@@ -563,24 +851,126 @@ void TriangleTouch(StrokeState& stroke, Layer layer, float ax, float ay, float b
         const float py = ny >= 0.0f ? ry1 : ry0;
         return ((nx * (px - ux)) + (ny * (py - uy))) < 0.0f;
     };
-    for (TileAxis y = tileOf(minY); y <= tileOf(maxY); ++y) {
-        for (TileAxis x = tileOf(minX); x <= tileOf(maxX); ++x) {
-            const TileAxis originX = x * kTileSize;
-            const TileAxis originY = y * kTileSize;
-            if (useSat) {
-                const float rx0 = static_cast<float>(originX) - kPad;
-                const float ry0 = static_cast<float>(originY) - kPad;
-                const float rx1 = static_cast<float>(originX + kTileSize) + kPad;
-                const float ry1 = static_cast<float>(originY + kTileSize) + kPad;
-                if (rectOutsideEdge(ax, ay, n0x, n0y, rx0, ry0, rx1, ry1)
-                    || rectOutsideEdge(bx, by, n1x, n1y, rx0, ry0, rx1, ry1)
-                    || rectOutsideEdge(cx, cy, n2x, n2y, rx0, ry0, rx1, ry1)) {
-                    continue;
+    const auto rectOutsideTri = [&](float rx0, float ry0, float rx1, float ry1) noexcept {
+        return useSat
+            && (rectOutsideEdge(ax, ay, n0x, n0y, rx0, ry0, rx1, ry1)
+                || rectOutsideEdge(bx, by, n1x, n1y, rx0, ry0, rx1, ry1)
+                || rectOutsideEdge(cx, cy, n2x, n2y, rx0, ry0, rx1, ry1));
+    };
+
+    const CanvasState& canvas = gAppState.canvases[stroke.canvas];
+    const bool classifySelection = layer == canvas.selection && stroke.shape == StrokeShape::Lasso
+                                && stroke.symmetries.empty() && stroke.dabs.size() >= 3
+                                && stroke.mode != StrokeMode::Exclude;
+
+    const TileAxis tileMinX = tileOf(minX);
+    const TileAxis tileMaxX = tileOf(maxX);
+    const TileAxis tileMinY = tileOf(minY);
+    const TileAxis tileMaxY = tileOf(maxY);
+    const TileAxis chunkMinX = tileMinX >> 3;
+    const TileAxis chunkMaxX = tileMaxX >> 3;
+    const TileAxis chunkMinY = tileMinY >> 3;
+    const TileAxis chunkMaxY = tileMaxY >> 3;
+
+    for (TileAxis chunkY = chunkMinY; chunkY <= chunkMaxY; ++chunkY) {
+        const TileAxis cy0 = std::max(chunkY * 8, tileMinY);
+        const TileAxis cy1 = std::min((chunkY * 8) + 7, tileMaxY);
+        for (TileAxis chunkX = chunkMinX; chunkX <= chunkMaxX; ++chunkX) {
+            const TileAxis cx0 = std::max(chunkX * 8, tileMinX);
+            const TileAxis cx1 = std::min((chunkX * 8) + 7, tileMaxX);
+            if (rectOutsideTri(static_cast<float>(cx0 * kTileSize) - kPad,
+                               static_cast<float>(cy0 * kTileSize) - kPad,
+                               static_cast<float>((cx1 + 1) * kTileSize) + kPad,
+                               static_cast<float>((cy1 + 1) * kTileSize) + kPad)) {
+                continue;
+            }
+            for (TileAxis y = cy0; y <= cy1; ++y) {
+                for (TileAxis x = cx0; x <= cx1; ++x) {
+                    const TileAxis originX = x * kTileSize;
+                    const TileAxis originY = y * kTileSize;
+                    const float rx0 = static_cast<float>(originX) - kPad;
+                    const float ry0 = static_cast<float>(originY) - kPad;
+                    const float rx1 = static_cast<float>(originX + kTileSize) + kPad;
+                    const float ry1 = static_cast<float>(originY + kTileSize) + kPad;
+                    if (rectOutsideTri(rx0, ry0, rx1, ry1)) {
+                        continue;
+                    }
+                    const TileGridPos gridPos{.x = stroke.origin.x + x, .y = stroke.origin.y + y};
+                    if (classifySelection) {
+                        const TileKey key = TileKeyMake(layer, 0, gridPos);
+                        const std::uint32_t existingIdx = StrokeTileFindIndex(stroke, key);
+                        // Fast discard: Paint on already-solid tile or Erase/Intersect on empty tile is a no-op.
+                        if (existingIdx == kStrokeTileInvalid) {
+                            const auto found = canvas.tileIndices.find(key);
+                            if (stroke.mode == StrokeMode::Paint && found != canvas.tileIndices.end()
+                                && canvas.tiles[found->second].cell == kSelectionCellSolid) {
+                                continue;
+                            }
+                            if ((stroke.mode == StrokeMode::Erase || stroke.mode == StrokeMode::Intersect)
+                                && found == canvas.tileIndices.end()) {
+                                continue;
+                            }
+                        }
+                        if (!LassoEdgesOverlapRect(stroke.dabs, rx0, ry0, rx1, ry1)) {
+                            const bool inside =
+                                LassoWindingAt(stroke.dabs, static_cast<float>(originX) + (kTileSize * 0.5f),
+                                               static_cast<float>(originY) + (kTileSize * 0.5f))
+                                != 0;
+                            if (stroke.mode == StrokeMode::Paint) {
+                                if (inside && SelectionTileSetConstant(stroke, gridPos, kSelectionCellSolid)) {
+                                    continue;
+                                }
+                                if (!inside) {
+                                    if (existingIdx == kStrokeTileInvalid) {
+                                        continue;
+                                    }
+                                    if (TileAtlasCellIsConstant(stroke.tiles[existingIdx].backupCell)
+                                        && SelectionTileSetConstant(stroke, gridPos,
+                                                                    stroke.tiles[existingIdx].backupCell)) {
+                                        continue;
+                                    }
+                                }
+                            } else if (stroke.mode == StrokeMode::Replace) {
+                                if (SelectionTileSetConstant(stroke, gridPos,
+                                                             inside ? kSelectionCellSolid : kSelectionCellClear)) {
+                                    continue;
+                                }
+                            } else if (stroke.mode == StrokeMode::Erase) {
+                                if (inside && SelectionTileSetConstant(stroke, gridPos, kSelectionCellClear)) {
+                                    continue;
+                                }
+                                if (!inside) {
+                                    if (existingIdx == kStrokeTileInvalid) {
+                                        continue;
+                                    }
+                                    if (TileAtlasCellIsConstant(stroke.tiles[existingIdx].backupCell)
+                                        && SelectionTileSetConstant(stroke, gridPos,
+                                                                    stroke.tiles[existingIdx].backupCell)) {
+                                        continue;
+                                    }
+                                }
+                            } else if (stroke.mode == StrokeMode::Intersect) {
+                                if (!inside && SelectionTileSetConstant(stroke, gridPos, kSelectionCellClear)) {
+                                    continue;
+                                }
+                                if (inside) {
+                                    if (existingIdx == kStrokeTileInvalid) {
+                                        continue;
+                                    }
+                                    if (TileAtlasCellIsConstant(stroke.tiles[existingIdx].backupCell)
+                                        && SelectionTileSetConstant(stroke, gridPos,
+                                                                    stroke.tiles[existingIdx].backupCell)) {
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    TileTouch(stroke, layer, gridPos, TileTexel(std::floor(minX), originX),
+                              TileTexel(std::floor(minY), originY), TileTexel(std::ceil(maxX), originX),
+                              TileTexel(std::ceil(maxY), originY), firstDab, create);
                 }
             }
-            TileTouch(stroke, layer, TileGridPos{.x = stroke.origin.x + x, .y = stroke.origin.y + y},
-                      TileTexel(std::floor(minX), originX), TileTexel(std::floor(minY), originY),
-                      TileTexel(std::ceil(maxX), originX), TileTexel(std::ceil(maxY), originY), firstDab, create);
         }
     }
 }
@@ -780,6 +1170,9 @@ void StrokeBegin(const StrokeBeginInfo& beginInfo) noexcept {
         }
         // Touching may create tiles, which moves `canvas.tiles`.
         for (const TileGridPos gridPos : existing) {
+            if (stroke.layer == canvas.selection && SelectionTileSetConstant(stroke, gridPos, kSelectionCellClear)) {
+                continue;
+            }
             TileTouch(stroke, stroke.layer, gridPos, 0, 0, kTileSize, kTileSize, 0, false);
         }
     }

@@ -778,6 +778,7 @@ void TileCachesSchedule(CanvasState& canvas) noexcept {
     auto& slots = gAppState.transfers.downloads;
     for (TileState& tile : canvas.tiles) {
         if (!HasAnyFlag(tile.flags, TileFlags::Loaded) || tile.visibleFrame == gAppState.frame
+            || TileAtlasCellIsConstant(tile.cell)
             || TilePersisted(tile.flags) || HasAnyFlag(tile.flags, TileFlags::Composite)
             || tile.transfer != TileTransfer::None || StrokeHasTile(gAppState.stroke, canvas.id, tile.key)) {
             continue;
@@ -1630,6 +1631,78 @@ bool CanvasTilesStream() noexcept {
     }
     TileAtlasRelieve();
     return mipBudget == 0 || compositeBudget == 0 || mergeBudget == 0;
+}
+
+void CanvasTilePoolClear() noexcept {
+    ZoneScopedN("CanvasTilePoolClear");
+    std::uint32_t evicted = 0;
+    for (CanvasState& canvas : gAppState.canvases) {
+        if (canvas.id == kCanvasInvalid) {
+            continue;
+        }
+        const std::vector<TileKey>& mipBuilds = canvas.mipBuilds;
+        const std::vector<HistoryOp>& ops = gAppState.historyPool.ops;
+        for (TileState& tile : canvas.tiles) {
+            if (!HasAnyFlag(tile.flags, TileFlags::Loaded) || tile.cell == kTileAtlasCellInvalid
+                || TileAtlasCellIsConstant(tile.cell)
+                || !(TilePersisted(tile.flags) || HasAnyFlag(tile.flags, TileFlags::Composite))
+                || tile.transfer != TileTransfer::None) {
+                continue;
+            }
+            if (gAppState.stroke.canvas == canvas.id && StrokeHasTile(gAppState.stroke, canvas.id, tile.key)) {
+                continue;
+            }
+            if (!mipBuilds.empty() && std::ranges::find(mipBuilds, tile.key) != mipBuilds.end()) {
+                continue;
+            }
+            if (!ops.empty() && std::ranges::binary_search(ops, tile.cell, {}, &HistoryOp::cell)) {
+                continue;
+            }
+            TileEvict(tile);
+            ++evicted;
+        }
+    }
+    MIDORI_LOG_INFO("CanvasTilePoolClear: evicted {} tiles from VRAM", evicted);
+}
+
+void CanvasCacheClear() noexcept {
+    ZoneScopedN("CanvasCacheClear");
+    JobsWaitIdle();
+    TileJobsFinish();
+    for (CanvasState& canvas : gAppState.canvases) {
+        if (canvas.id == kCanvasInvalid || !canvas.cache.env) {
+            continue;
+        }
+        bool hasEvictedOnly = false;
+        for (const TileState& tile : canvas.tiles) {
+            if (tile.cell == kTileAtlasCellInvalid && HasAnyFlag(tile.flags, TileFlags::CachedDisk)
+                && !(HasAnyFlag(tile.flags, TileFlags::Saved) && !HasAnyFlag(tile.flags, TileFlags::Modified))) {
+                hasEvictedOnly = true;
+                break;
+            }
+        }
+        if (hasEvictedOnly) {
+            // Keep the cache file intact for evicted-only modified tiles; only drop CachedDisk on resident tiles.
+            for (TileState& tile : canvas.tiles) {
+                if (tile.cell != kTileAtlasCellInvalid && HasAnyFlag(tile.flags, TileFlags::CachedDisk)) {
+                    tile.flags &= ~TileFlags::CachedDisk;
+                    TileAtlasCellSyncPinned(tile);
+                }
+            }
+            MIDORI_LOG_WARN("CanvasCacheClear: canvas {} has evicted modified tiles in cache; cleared resident flags only",
+                            canvas.id);
+            continue;
+        }
+        CacheClose(canvas.cache);
+        canvas.cache = CacheOpen(canvas.id);
+        for (TileState& tile : canvas.tiles) {
+            if (HasAnyFlag(tile.flags, TileFlags::CachedDisk)) {
+                tile.flags &= ~TileFlags::CachedDisk;
+                TileAtlasCellSyncPinned(tile);
+            }
+        }
+        MIDORI_LOG_INFO("CanvasCacheClear: cleared disk cache for canvas {}", canvas.id);
+    }
 }
 
 Result<void> CanvasTilesGet(const CanvasState& canvas, std::span<const TileKey> keys,

@@ -192,6 +192,7 @@ using SelectionPage = std::uint16_t;
 constexpr SelectionPage kSelectionAtlasPages = 256;
 constexpr SelectionPage kSelectionAtlasPageMax = static_cast<SelectionPage>(kSelectionAtlasMax * kSelectionAtlasPages);
 constexpr SelectionPage kSelectionPageClear = 0; // atlas 0 slice 0: always 0.0, never handed out
+constexpr SelectionPage kSelectionPageSolid = 1; // atlas 0 slice 1: always 1.0, shared by all solid selection tiles
 constexpr std::uint32_t kSelectionChunkBits = 64;
 constexpr std::uint32_t kSelectionAtlasChunks = kSelectionAtlasPages / kSelectionChunkBits; // 4 chunks/atlas
 constexpr std::uint32_t kSelectionChunkMax = std::uint32_t{kSelectionAtlasMax} * kSelectionAtlasChunks; // 128 chunks
@@ -224,6 +225,7 @@ constexpr TileAtlasCell kSelectionCellFlag = TileAtlasCell{1} << 30;
 }
 
 constexpr TileAtlasCell kSelectionCellClear = SelectionCellMake(kSelectionPageClear);
+constexpr TileAtlasCell kSelectionCellSolid = SelectionCellMake(kSelectionPageSolid);
 
 [[nodiscard]] constexpr TileAtlasCell TileAtlasCellMake(TileAtlasPage page, std::uint8_t block,
                                                         std::uint8_t level) noexcept {
@@ -272,6 +274,12 @@ constexpr std::uint32_t kTileAtlasBlockSize = 32; // texels
 }
 
 constexpr TileAtlasCell kTileAtlasCellClear = TileAtlasCellMake(kTileAtlasPageClear, 0, 0);
+
+// True for immutable shared constant cells (clear color, clear selection, solid selection) that are never freed,
+// evicted, or written to.
+[[nodiscard]] constexpr bool TileAtlasCellIsConstant(TileAtlasCell cell) noexcept {
+    return cell == kTileAtlasCellClear || cell == kSelectionCellClear || cell == kSelectionCellSolid;
+}
 
 // Who holds a block. A tile is found through its canvas's tileIndices; kCanvasInvalid marks a block held by
 // no tile (the clear cell, a stroke backup), which is never evicted.
@@ -576,6 +584,10 @@ void CacheLeftoversRemove() noexcept;
 // file. Above the occupancy watermark it evicts the tiles shown the longest ago. Transfers are bounded by the free
 // slots; visible tiles past what the atlas holds stay unloaded. True when an update's budget ran out, leaving work.
 [[nodiscard]] bool CanvasTilesStream() noexcept;
+// Debug/perf helpers (call outside Submit): evicts all safe-to-evict tiles from VRAM (including visible ones), or
+// resets the on-disk tile cache for canvases with no evicted-only modified tiles.
+void CanvasTilePoolClear() noexcept;
+void CanvasCacheClear() noexcept;
 // The JobExecuteFn of tile reads and writes, on a job thread. A transparent level-0 tile is not written but flagged
 // `empty`, and the main thread deletes it.
 [[nodiscard]] Result<void> CanvasJobExecute(Job& job) noexcept;

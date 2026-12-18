@@ -383,8 +383,10 @@ struct AppState {
     std::uint8_t selectionDash; // the selection outline's 8-pixel dash phase, [0, 7]
     bool spaceDown;
     bool busy;              // AppBusy as of the last update: every window with a canvas presents each vsync
-    bool modal;             // a dialog is up: its message loop still delivers events, which are dropped
-    bool reopenFiles{true}; // the setting: a launch without files opens `openFiles`
+    bool modal;                // a dialog is up: its message loop still delivers events, which are dropped
+    bool reopenFiles{true};    // the setting: a launch without files opens `openFiles`
+    bool debugClearTilePool{}; // requested by debug UI; executed outside Submit in AppUpdate
+    bool debugClearDiskCache{};
 };
 
 extern AppState gAppState;

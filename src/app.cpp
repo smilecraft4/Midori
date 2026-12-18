@@ -5174,8 +5174,10 @@ Result<void> AppInit(AppInitInfo initInfo) noexcept {
     gAppState.atlas.used[kTileAtlasPageClear] = ~std::uint64_t{0};
     gAppState.atlas.pinned[kTileAtlasPageClear] = ~std::uint64_t{0};
     gAppState.selectionAtlas.count = 1;
-    gAppState.selectionAtlas.used[0] = std::uint64_t{1} << kSelectionPageClear;
-    gAppState.selectionAtlas.pinned[0] = std::uint64_t{1} << kSelectionPageClear;
+    gAppState.selectionAtlas.used[0] =
+        (std::uint64_t{1} << kSelectionPageClear) | (std::uint64_t{1} << kSelectionPageSolid);
+    gAppState.selectionAtlas.pinned[0] =
+        (std::uint64_t{1} << kSelectionPageClear) | (std::uint64_t{1} << kSelectionPageSolid);
     if (const std::uint64_t localBudget = GraphicsMemoryGet().localBudget; localBudget > 0) {
         gAppState.gpuVramMb = static_cast<std::uint32_t>(localBudget / (1024ull * 1024ull));
     }
@@ -5470,6 +5472,12 @@ Result<void> AppUpdate() noexcept {
         if (const auto res = ActionRun(request.window, request.action, request.arg); !res) {
             return res;
         }
+    }
+    if (std::exchange(gAppState.debugClearDiskCache, false)) {
+        CanvasCacheClear();
+    }
+    if (std::exchange(gAppState.debugClearTilePool, false)) {
+        CanvasTilePoolClear();
     }
     AppRequestFrames(false);
     return {};

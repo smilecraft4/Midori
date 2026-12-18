@@ -263,6 +263,7 @@ namespace {
 // it. A composite tile is composited again when needed.
 bool TileEvictable(Canvas canvas, const TileState& tile) noexcept {
     if (!HasAnyFlag(tile.flags, TileFlags::Loaded) || tile.visibleFrame == gAppState.frame
+        || TileAtlasCellIsConstant(tile.cell)
         || !(TilePersisted(tile.flags) || HasAnyFlag(tile.flags, TileFlags::Composite))
         || tile.transfer != TileTransfer::None) {
         return false;
@@ -349,6 +350,9 @@ TileAtlasCell SelectionAtlasCellTake(Canvas canvas, TileKey key) noexcept {
 
 void TileAtlasCellFree(TileAtlasCell cell) noexcept {
     ZoneScopedN("TileAtlasCellFree");
+    if (TileAtlasCellIsConstant(cell)) {
+        return;
+    }
     if (TileAtlasCellIsSelection(cell)) {
         SelectionAtlasState& sel = gAppState.selectionAtlas;
         const SelectionPage page = SelectionCellPage(cell);
@@ -377,6 +381,9 @@ void TileAtlasCellFree(TileAtlasCell cell) noexcept {
 
 void TileAtlasCellOwn(TileAtlasCell cell, Canvas canvas, TileKey key) noexcept {
     ZoneScopedN("TileAtlasCellOwn");
+    if (TileAtlasCellIsConstant(cell)) {
+        return;
+    }
     if (TileAtlasCellIsSelection(cell)) {
         SelectionAtlasState& sel = gAppState.selectionAtlas;
         const SelectionPage page = SelectionCellPage(cell);
@@ -405,7 +412,7 @@ void TileAtlasVisibleClear() noexcept {
 }
 
 void TileAtlasCellMarkVisible(TileAtlasCell cell) noexcept {
-    if (cell == kTileAtlasCellInvalid) {
+    if (cell == kTileAtlasCellInvalid || TileAtlasCellIsConstant(cell)) {
         return;
     }
     if (TileAtlasCellIsSelection(cell)) {
@@ -419,7 +426,7 @@ void TileAtlasCellMarkVisible(TileAtlasCell cell) noexcept {
 }
 
 void TileAtlasCellSyncPinned(const TileState& tile) noexcept {
-    if (tile.cell == kTileAtlasCellInvalid) {
+    if (tile.cell == kTileAtlasCellInvalid || TileAtlasCellIsConstant(tile.cell)) {
         return;
     }
     const bool pin = !HasAnyFlag(tile.flags, TileFlags::Loaded)
