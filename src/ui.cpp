@@ -2550,7 +2550,9 @@ void StatisticsWindow(Window window) noexcept {
     const BenchmarkState& bench = app.benchmark;
     if ((bench.phase != BenchmarkPhase::None || !bench.results.empty())
         && ImGui::CollapsingHeader("Benchmark", ImGuiTreeNodeFlags_DefaultOpen) && table("benchmark")) {
-        constexpr std::array kPhases = {"done", "painting", "navigating", "opening", "exporting"};
+        constexpr std::array kPhases = {
+            "done", "painting", "navigating", "selecting", "layers", "history", "edit", "opening", "exporting",
+        };
         row("Phase", "%s", kPhases[std::to_underlying(bench.phase)]);
         for (const BenchmarkResult& result : bench.results) {
             row(std::string(result.name).c_str(), "%.1f ms", result.milliseconds);
@@ -2562,6 +2564,107 @@ void StatisticsWindow(Window window) noexcept {
 
 // The chosen atlas's cells at mip 0, kTileAtlasDebugColumns per row, sized to the window width. Premultiplied cells are
 // drawn as straight alpha, so translucent paint looks darker than on the canvas.
+void BenchmarkWindow(Window window) noexcept {
+    BenchmarkState& bench = gAppState.benchmark;
+    const bool running = bench.phase != BenchmarkPhase::None;
+    if (!running && !bench.finishedDialog) {
+        return;
+    }
+    if (const auto state = WindowGetState(window); !state) {
+        return;
+    }
+
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const ImVec2 center = viewport->GetCenter();
+
+    if (running) {
+        ImGui::SetNextWindowPos(center, ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowSize(ImVec2(420.0f, 0.0f), ImGuiCond_Always);
+        constexpr ImGuiWindowFlags kFlags =
+            ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize;
+        if (ImGui::Begin("Benchmark Running", nullptr, kFlags)) {
+            constexpr std::array<const char*, 8> kLabels = {
+                "Paint", "Navigate", "Selection", "Layers", "History", "Edit", "Open", "Export",
+            };
+            const int activeIndex = static_cast<int>(std::to_underlying(bench.phase)) - 1;
+            for (int i = 0; i < static_cast<int>(kLabels.size()); ++i) {
+                if (i > 0) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled(">");
+                    ImGui::SameLine();
+                }
+                if (i < activeIndex) {
+                    ImGui::TextColored(ImVec4(0.35f, 0.85f, 0.45f, 1.0f), "%s", kLabels[static_cast<std::size_t>(i)]);
+                } else if (i == activeIndex) {
+                    ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.25f, 1.0f), "%s", kLabels[static_cast<std::size_t>(i)]);
+                } else {
+                    ImGui::TextDisabled("%s", kLabels[static_cast<std::size_t>(i)]);
+                }
+            }
+            ImGui::Spacing();
+            ImGui::ProgressBar(bench.progress, ImVec2(-1.0f, 0.0f));
+            ImGui::TextUnformatted(bench.status.c_str());
+
+            const double elapsedSec =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - bench.totalStart).count();
+            ImGui::TextDisabled("Elapsed: %.1f s", elapsedSec);
+
+            if (!bench.results.empty() && ImGui::BeginTable("bench_live", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV)) {
+                for (const BenchmarkResult& result : bench.results) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    ImGui::TextUnformatted(result.name.data(), result.name.data() + result.name.size());
+                    ImGui::TableNextColumn();
+                    ImGui::Text("%.1f ms", result.milliseconds);
+                }
+                ImGui::EndTable();
+            }
+            ImGui::Spacing();
+            if (ImGui::Button("Cancel", ImVec2(120.0f, 0.0f))) {
+                bench.cancelRequested = true;
+            }
+        }
+        ImGui::End();
+        return;
+    }
+
+    // Finished dialog (modal).
+    const char* title = bench.finishedOk ? "Benchmark Finished" : "Benchmark Stopped";
+    ImGui::OpenPopup(title);
+    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(440.0f, 0.0f), ImGuiCond_Always);
+    if (ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoResize)) {
+        if (bench.finishedOk) {
+            ImGui::Text("Benchmark finished in %.2f s.", bench.totalMs / 1000.0);
+        } else {
+            ImGui::TextWrapped("%s", bench.status.c_str());
+        }
+        ImGui::Spacing();
+        if (!bench.results.empty()
+            && ImGui::BeginTable("bench_done", 2,
+                                 ImGuiTableFlags_RowBg | ImGuiTableFlags_Borders | ImGuiTableFlags_ScrollY,
+                                 ImVec2(0.0f, std::min(300.0f, 24.0f * static_cast<float>(bench.results.size() + 1))))) {
+            ImGui::TableSetupColumn("Phase");
+            ImGui::TableSetupColumn("Time", ImGuiTableColumnFlags_WidthFixed, 100.0f);
+            ImGui::TableHeadersRow();
+            for (const BenchmarkResult& result : bench.results) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(result.name.data(), result.name.data() + result.name.size());
+                ImGui::TableNextColumn();
+                ImGui::Text("%.1f ms", result.milliseconds);
+            }
+            ImGui::EndTable();
+        }
+        ImGui::Spacing();
+        if (ImGui::Button("OK", ImVec2(120.0f, 0.0f))) {
+            bench.finishedDialog = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+}
+
 void TileAtlasWindow(Window window) noexcept {
     ZoneScopedN("TileAtlasWindow");
     ImGui::SetNextWindowSize(ImVec2(400.0f, 450.0f), ImGuiCond_FirstUseEver);
@@ -4265,6 +4368,7 @@ void UiWindowFrame(Window window, Viewport* viewport, Color::Srgb* backgroundCol
     if (gUiState.tileAtlasShown[window]) {
         TileAtlasWindow(window);
     }
+    BenchmarkWindow(window);
     if (gUiState.statisticsShown[window]) {
         StatisticsWindow(window);
     }

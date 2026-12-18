@@ -35,7 +35,7 @@ set(SPDLOG_SYSTEM_INCLUDES ON)
 set(SPDLOG_NO_EXCEPTIONS ON)
 add_subdirectory(vendors/spdlog)
 
-set(TRACY_ENABLE ON)
+option(TRACY_ENABLE "Enable Tracy profiling instrumentation" ON)
 set(TRACY_ON_DEMAND ON)
 set(TRACY_ONLY_LOCALHOST ON)
 set(TRACY_STATIC ON)

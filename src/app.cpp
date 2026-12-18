@@ -3270,6 +3270,8 @@ constexpr std::uint32_t kBenchmarkLayers = 4;
 constexpr std::uint32_t kBenchmarkStrokes = 24;
 constexpr double kBenchmarkSide = 6144.0;
 constexpr std::uint32_t kBenchmarkFrames = 240;
+constexpr std::uint32_t kBenchmarkTransformFrames = 60;
+constexpr std::uint32_t kBenchmarkColorAdjustFrames = 30;
 // Updates in a row with nothing left to do before a phase counts as done.
 constexpr std::uint32_t kBenchmarkSettleUpdates = 3;
 
@@ -3277,8 +3279,18 @@ constexpr std::uint32_t kBenchmarkSettleUpdates = 3;
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
 
+void BenchmarkTracyMessage(std::string_view text) noexcept {
+#if defined(TRACY_ENABLE)
+    TracyMessage(text.data(), text.size());
+#else
+    (void)text;
+#endif
+}
+
 void BenchmarkRecord(std::string_view name, double milliseconds) noexcept {
     gAppState.benchmark.results.push_back(BenchmarkResult{.name = name, .milliseconds = milliseconds});
+    const std::string msg = std::format("benchmark end: {} ({:.1f} ms)", name, milliseconds);
+    BenchmarkTracyMessage(msg);
     MIDORI_LOG_INFO("benchmark: {} {:.1f} ms", name, milliseconds);
 }
 
@@ -3354,8 +3366,778 @@ void BenchmarkStroke(std::uint32_t index) noexcept {
     StrokeEnd();
 }
 
-// debug.benchmark: a new tab with kBenchmarkLayers layers, which BenchmarkUpdate paints, navigates, saves, opens again
-// and exports.
+constexpr auto kBenchmarkWatchdog = std::chrono::seconds(30);
+
+void BenchmarkSetStatus(float progress, std::string text) noexcept {
+    BenchmarkState& bench = gAppState.benchmark;
+    bench.progress = std::clamp(progress, 0.0f, 1.0f);
+    bench.status = std::move(text);
+}
+
+void BenchmarkTouchProgress() noexcept {
+    gAppState.benchmark.lastProgress = std::chrono::steady_clock::now();
+}
+
+// Logs and displays which subsystem is still busy when the watchdog fires.
+void BenchmarkLogStuckReason() noexcept {
+    const AppState& app = gAppState;
+    const StrokeState& stroke = app.stroke;
+    const bool shaderPending = std::ranges::any_of(
+        app.tools.shaders, [](const ToolShader& shader) { return shader.compiling || shader.ready; });
+    const bool uploadPending =
+        std::ranges::any_of(app.transfers.uploads, [](const TileSlot& slot) { return slot.state != TileSlotState::Free; });
+    const bool downloadPending =
+        std::ranges::any_of(app.transfers.downloads, [](const TileSlot& slot) { return slot.state != TileSlotState::Free; });
+    std::string reasons;
+    const auto add = [&](std::string_view label, bool cond) {
+        if (cond) {
+            if (!reasons.empty()) {
+                reasons += ", ";
+            }
+            reasons += label;
+        }
+    };
+    add("app.busy", app.busy);
+    add("stroke", stroke.canvas != kCanvasInvalid);
+    add("stroke.ended", stroke.canvas != kCanvasInvalid && stroke.ended);
+    add("transformDirty", stroke.canvas != kCanvasInvalid && stroke.transformDirty);
+    add("atlasPending", GraphicsTileAtlasPending());
+    add("selAtlasPending", GraphicsSelectionAtlasPending());
+    add("exporting", app.exporting.canvas != kCanvasInvalid);
+    add("exportQueue", !app.exportQueue.empty());
+    add("historyPool.ops", !app.historyPool.ops.empty());
+    add("shaderPending", shaderPending);
+    add("uploadPending", uploadPending);
+    add("downloadPending", downloadPending);
+    if (app.benchmark.canvas != kCanvasInvalid) {
+        const CanvasState& canvas = app.canvases[app.benchmark.canvas];
+        add("canvas.history.pending", canvas.history.pending != 0);
+        add("canvas.merge", canvas.merge.result != kLayerInvalid);
+        add("canvas.creates", !canvas.creates.empty());
+        add("canvas.mipBuilds", !canvas.mipBuilds.empty());
+        add("canvas.composites", !canvas.composites.empty());
+    }
+    if (reasons.empty()) {
+        reasons = "unknown";
+    }
+    if (app.exporting.canvas != kCanvasInvalid) {
+        const ExportState& exp = app.exporting;
+        const CanvasState& expCanvas = app.canvases[exp.canvas];
+        std::string extra =
+            std::format(" ({}x{}, masked={}, remaining={}", exp.width, exp.height, exp.masked, exp.remaining.size());
+        if (!exp.remaining.empty() && !expCanvas.layersOrder.empty()) {
+            const Layer root = expCanvas.layersOrder.back();
+            const TileKey key = TileGridPosLayerKey(exp.remaining.front(), root);
+            if (const auto found = expCanvas.tileIndices.find(key); found != expCanvas.tileIndices.end()) {
+                const TileState& tile = expCanvas.tiles[found->second];
+                extra += std::format(", first=dirty:{}/cell:{}/inComp:{}",
+                                     HasAnyFlag(tile.flags, TileFlags::Dirty),
+                                     tile.cell != kTileAtlasCellInvalid,
+                                     std::ranges::contains(expCanvas.composites, key));
+            } else {
+                extra += ", first=missing";
+            }
+        }
+        extra += ")";
+        MIDORI_LOG_ERROR("benchmark: export state{}", extra);
+    }
+    MIDORI_LOG_ERROR("benchmark: timed out in '{}' (waiting on: {})", app.benchmark.status, reasons);
+    gAppState.benchmark.status = std::format("Timed out waiting on: {}", reasons);
+}
+
+// Runs a rectangular selection stroke on the benchmark canvas.
+void BenchmarkSelectRect(double minX, double minY, double maxX, double maxY, StrokeMode mode) noexcept {
+    ZoneScopedN("BenchmarkSelectRect");
+    const BenchmarkState& bench = gAppState.benchmark;
+    CanvasState& canvas = gAppState.canvases[bench.canvas];
+    const Layer layer = LayerSelectionTake(canvas);
+    if (layer == kLayerInvalid) {
+        return;
+    }
+    StrokeBegin(StrokeBeginInfo{
+        .brush = {},
+        .color = Color::Srgb{.r = 1.0f, .g = 1.0f, .b = 1.0f, .a = 1.0f},
+        .point = {.x = minX, .y = minY, .pressure = 1.0f},
+        .layer = layer,
+        .view = bench.view,
+        .mode = mode,
+        .blendMode = BlendMode::Normal,
+        .shape = StrokeShape::Rect,
+    });
+    StrokeTo(StrokePoint{.x = maxX, .y = maxY, .time = 1.0, .pressure = 1.0f});
+    SelectionBoundsFollow();
+    StrokeEnd();
+}
+
+// Runs a deterministic star-shaped lasso selection stroke on the benchmark canvas.
+void BenchmarkSelectLasso(double cx, double cy, double outerRadius, double innerRadius, std::uint32_t vertices,
+                          StrokeMode mode) noexcept {
+    ZoneScopedN("BenchmarkSelectLasso");
+    const BenchmarkState& bench = gAppState.benchmark;
+    CanvasState& canvas = gAppState.canvases[bench.canvas];
+    const Layer layer = LayerSelectionTake(canvas);
+    if (layer == kLayerInvalid) {
+        return;
+    }
+    const auto vertexAt = [&](std::uint32_t i) {
+        const double angle = (2.0 * std::numbers::pi * static_cast<double>(i)) / static_cast<double>(vertices);
+        const double radius = (i % 2 == 0) ? outerRadius : innerRadius;
+        return StrokePoint{
+            .x = cx + (std::cos(angle) * radius),
+            .y = cy + (std::sin(angle) * radius),
+            .time = static_cast<double>(i) / static_cast<double>(vertices),
+            .pressure = 1.0f,
+        };
+    };
+    StrokeBegin(StrokeBeginInfo{
+        .brush = {},
+        .color = Color::Srgb{.r = 1.0f, .g = 1.0f, .b = 1.0f, .a = 1.0f},
+        .point = vertexAt(0),
+        .layer = layer,
+        .view = bench.view,
+        .mode = mode,
+        .blendMode = BlendMode::Normal,
+        .shape = StrokeShape::Lasso,
+    });
+    for (std::uint32_t i = 1; i < vertices; ++i) {
+        StrokeTo(vertexAt(i));
+    }
+    SelectionBoundsFollow();
+    StrokeEnd();
+}
+
+enum BenchmarkSelectionStep : std::uint32_t {
+    kBenchSelRectCreate = 0,
+    kBenchSelLassoCreate,
+    kBenchSelAdd,
+    kBenchSelSubtract,
+    kBenchSelIntersect,
+    kBenchSelExclude,
+    kBenchSelTransform,
+    kBenchSelColorAdjust,
+    kBenchSelLevels,
+    kBenchSelDelete,
+    kBenchSelClear,
+    kBenchSelDone,
+};
+
+[[nodiscard]] std::string_view BenchmarkSelectionLabel(std::uint32_t step) noexcept {
+    switch (step) {
+        case kBenchSelRectCreate:  return "selection rect create";
+        case kBenchSelLassoCreate: return "selection lasso create";
+        case kBenchSelAdd:         return "selection add";
+        case kBenchSelSubtract:    return "selection subtract";
+        case kBenchSelIntersect:   return "selection intersect";
+        case kBenchSelExclude:     return "selection exclude";
+        case kBenchSelTransform:   return "selection transform";
+        case kBenchSelColorAdjust: return "selection colorAdjust";
+        case kBenchSelLevels:      return "selection levels";
+        case kBenchSelDelete:      return "selection delete";
+        case kBenchSelClear:       return "selection clear";
+        default:                   return "selection";
+    }
+}
+
+[[nodiscard]] float BenchmarkSelectionProgress(std::uint32_t step, float sub = 0.0f) noexcept {
+    const float frac = (static_cast<float>(step) + std::clamp(sub, 0.0f, 1.0f)) / static_cast<float>(kBenchSelDone);
+    return 0.45f + (0.20f * frac);
+}
+
+// Drives all selection sub-steps deterministically. Returns true when every sub-step has settled.
+[[nodiscard]] bool BenchmarkSelectionUpdate() noexcept {
+    ZoneScopedN("BenchmarkSelectionUpdate");
+    AppState& app = gAppState;
+    BenchmarkState& bench = app.benchmark;
+    CanvasState& canvas = app.canvases[bench.canvas];
+
+    if (LayerSelectionTake(canvas) == kLayerInvalid) {
+        MIDORI_LOG_WARN("benchmark: could not allocate selection layer; skipping selection phase");
+        return true;
+    }
+
+    // Multi-frame interactive sub-steps.
+    if (bench.selectionSubActive && bench.selectionStep == kBenchSelTransform) {
+        const auto now = std::chrono::steady_clock::now();
+        bench.frameMax =
+            std::max(bench.frameMax, std::chrono::duration<double, std::milli>(now - bench.frameTime).count());
+        bench.frameTime = now;
+        if (bench.step < kBenchmarkTransformFrames && AppTransforming()) {
+            const double t = static_cast<double>(bench.step++) / static_cast<double>(kBenchmarkTransformFrames - 1);
+            const TransformParams params{
+                .offsetX = std::sin(t * 2.0 * std::numbers::pi) * 256.0,
+                .offsetY = std::cos(t * 2.0 * std::numbers::pi) * 192.0,
+                .scaleX = 1.0 + (0.25 * std::sin(t * std::numbers::pi)),
+                .scaleY = 1.0 - (0.15 * std::sin(t * std::numbers::pi)),
+                .rotation = t * (std::numbers::pi / 8.0),
+            };
+            StrokeTransformTo(TransformMatrix(params, app.stroke.selectionBefore));
+            canvas.selectionBounds = StrokeTransformBounds(app.stroke.transform, app.stroke.selectionBefore);
+            BenchmarkSetStatus(
+                BenchmarkSelectionProgress(bench.selectionStep,
+                                           static_cast<float>(bench.step) / static_cast<float>(kBenchmarkTransformFrames)),
+                std::format("Selection: Transform ({}/{})", bench.step, kBenchmarkTransformFrames));
+            BenchmarkTouchProgress();
+            return false;
+        }
+        AppTransformEnd(true);
+        bench.selectionSubActive = false;
+        bench.idleUpdates = 0;
+        BenchmarkRecord("selection transform", MillisecondsSince(bench.phaseStart));
+        BenchmarkRecord("selection transform slowest frame", bench.frameMax);
+        ++bench.selectionStep;
+        BenchmarkTouchProgress();
+        return false;
+    }
+
+    if (bench.selectionSubActive && bench.selectionStep == kBenchSelColorAdjust) {
+        if (bench.step < kBenchmarkColorAdjustFrames && AppColorAdjusting()) {
+            const double t = static_cast<double>(bench.step++) / static_cast<double>(kBenchmarkColorAdjustFrames - 1);
+            StrokeColorAdjustTo(ColorAdjustParams{
+                .hue = static_cast<float>((t - 0.5) * 180.0),
+                .saturation = static_cast<float>(0.35 * std::sin(t * std::numbers::pi)),
+                .lightness = 0.0f,
+                .contrast = static_cast<float>(0.25 * std::sin(t * std::numbers::pi)),
+                .mode = ColorAdjustMode::ColorTweak,
+            });
+            BenchmarkSetStatus(
+                BenchmarkSelectionProgress(
+                    bench.selectionStep, static_cast<float>(bench.step) / static_cast<float>(kBenchmarkColorAdjustFrames)),
+                std::format("Selection: Color adjust ({}/{})", bench.step, kBenchmarkColorAdjustFrames));
+            BenchmarkTouchProgress();
+            return false;
+        }
+        AppColorAdjustEnd(true);
+        bench.selectionSubActive = false;
+        bench.idleUpdates = 0;
+        BenchmarkRecord("selection colorAdjust", MillisecondsSince(bench.phaseStart));
+        ++bench.selectionStep;
+        BenchmarkTouchProgress();
+        return false;
+    }
+
+    if (bench.selectionSubActive && bench.selectionStep == kBenchSelLevels) {
+        if (bench.step < kBenchmarkColorAdjustFrames && AppColorAdjusting()) {
+            const double t = static_cast<double>(bench.step++) / static_cast<double>(kBenchmarkColorAdjustFrames - 1);
+            Curve curve{};
+            curve.count = 3;
+            curve.points[0] = {.x = 0.0f, .y = 0.0f};
+            curve.points[1] = {.x = 0.5f, .y = static_cast<float>(0.35 + (0.3 * t))};
+            curve.points[2] = {.x = 1.0f, .y = 1.0f};
+            StrokeColorAdjustTo(ColorAdjustParams{
+                .curve = curve,
+                .mode = ColorAdjustMode::Levels,
+                .channels = kColorChannelsRgb,
+            });
+            BenchmarkSetStatus(
+                BenchmarkSelectionProgress(
+                    bench.selectionStep, static_cast<float>(bench.step) / static_cast<float>(kBenchmarkColorAdjustFrames)),
+                std::format("Selection: Levels ({}/{})", bench.step, kBenchmarkColorAdjustFrames));
+            BenchmarkTouchProgress();
+            return false;
+        }
+        AppColorAdjustEnd(true);
+        bench.selectionSubActive = false;
+        bench.idleUpdates = 0;
+        BenchmarkRecord("selection levels", MillisecondsSince(bench.phaseStart));
+        ++bench.selectionStep;
+        BenchmarkTouchProgress();
+        return false;
+    }
+
+    if (!BenchmarkSettled()) {
+        return false;
+    }
+
+    if (bench.selectionSubActive) {
+        BenchmarkRecord(BenchmarkSelectionLabel(bench.selectionStep), MillisecondsSince(bench.phaseStart));
+        bench.selectionSubActive = false;
+        ++bench.selectionStep;
+        BenchmarkTouchProgress();
+    }
+
+    if (bench.selectionStep >= kBenchSelDone) {
+        return true;
+    }
+
+    if (const auto windowState = WindowGetState(bench.window)) {
+        app.canvasViews[bench.view].viewport =
+            ViewportSnap(BenchmarkViewport(app.canvasViews[bench.view], windowState->dpiScale, 0.25),
+                         windowState->dpiScale);
+    }
+    canvas.activeLayer = canvas.layersOrder[0];
+    bench.phaseStart = std::chrono::steady_clock::now();
+    bench.idleUpdates = 0;
+    bench.selectionSubActive = true;
+    BenchmarkTouchProgress();
+    BenchmarkSetStatus(BenchmarkSelectionProgress(bench.selectionStep),
+                       std::format("Selection ({}/{}): {}", bench.selectionStep + 1,
+                                   static_cast<std::uint32_t>(kBenchSelDone),
+                                   BenchmarkSelectionLabel(bench.selectionStep)));
+
+    switch (bench.selectionStep) {
+        case kBenchSelRectCreate: {
+            ZoneScopedN("benchmark.selection.rect");
+            BenchmarkTracyMessage("benchmark start: selection.rect");
+            BenchmarkSelectRect(-1024.0, -1024.0, 1024.0, 1024.0, StrokeMode::Replace);
+            break;
+        }
+        case kBenchSelLassoCreate: {
+            ZoneScopedN("benchmark.selection.lasso");
+            BenchmarkTracyMessage("benchmark start: selection.lasso");
+            BenchmarkSelectLasso(0.0, 0.0, 1100.0, 550.0, 64, StrokeMode::Replace);
+            break;
+        }
+        case kBenchSelAdd: {
+            ZoneScopedN("benchmark.selection.add");
+            BenchmarkTracyMessage("benchmark start: selection.add");
+            BenchmarkSelectRect(-1152.0, -384.0, 1152.0, 384.0, StrokeMode::Paint);
+            break;
+        }
+        case kBenchSelSubtract: {
+            ZoneScopedN("benchmark.selection.subtract");
+            BenchmarkTracyMessage("benchmark start: selection.subtract");
+            BenchmarkSelectRect(-256.0, -256.0, 256.0, 256.0, StrokeMode::Erase);
+            break;
+        }
+        case kBenchSelIntersect: {
+            ZoneScopedN("benchmark.selection.intersect");
+            BenchmarkTracyMessage("benchmark start: selection.intersect");
+            BenchmarkSelectRect(-896.0, -896.0, 896.0, 896.0, StrokeMode::Intersect);
+            break;
+        }
+        case kBenchSelExclude: {
+            ZoneScopedN("benchmark.selection.exclude");
+            BenchmarkTracyMessage("benchmark start: selection.exclude");
+            BenchmarkSelectRect(-512.0, -512.0, 512.0, 512.0, StrokeMode::Exclude);
+            break;
+        }
+        case kBenchSelTransform: {
+            ZoneScopedN("benchmark.selection.transform");
+            BenchmarkTracyMessage("benchmark start: selection.transform");
+            bench.step = 0;
+            bench.frameMax = 0.0;
+            bench.frameTime = bench.phaseStart;
+            if (SelectionEmpty(canvas.selectionBounds)
+                || ActionBlocked(bench.window, ActionId::SelectionTransform, 0) != Text::Count_) {
+                MIDORI_LOG_WARN("benchmark: selection transform skipped (empty or blocked)");
+                bench.selectionSubActive = false;
+                ++bench.selectionStep;
+            } else if (const auto res = AppTransformMode(bench.window); !res || !AppTransforming()) {
+                MIDORI_LOG_WARN("benchmark: selection transform failed to start");
+                bench.selectionSubActive = false;
+                ++bench.selectionStep;
+            }
+            break;
+        }
+        case kBenchSelColorAdjust: {
+            ZoneScopedN("benchmark.selection.colorAdjust");
+            BenchmarkTracyMessage("benchmark start: selection.colorAdjust");
+            bench.step = 0;
+            if (SelectionEmpty(canvas.selectionBounds)
+                || ActionBlocked(bench.window, ActionId::SelectionColorAdjust, 0) != Text::Count_) {
+                MIDORI_LOG_WARN("benchmark: selection colorAdjust skipped (empty or blocked)");
+                bench.selectionSubActive = false;
+                ++bench.selectionStep;
+            } else if (const auto res = AppColorAdjustMode(bench.window, ColorAdjustMode::ColorTweak);
+                       !res || !AppColorAdjusting()) {
+                MIDORI_LOG_WARN("benchmark: selection colorAdjust failed to start");
+                bench.selectionSubActive = false;
+                ++bench.selectionStep;
+            }
+            break;
+        }
+        case kBenchSelLevels: {
+            ZoneScopedN("benchmark.selection.levels");
+            BenchmarkTracyMessage("benchmark start: selection.levels");
+            bench.step = 0;
+            if (SelectionEmpty(canvas.selectionBounds)
+                || ActionBlocked(bench.window, ActionId::SelectionLevels, 0) != Text::Count_) {
+                MIDORI_LOG_WARN("benchmark: selection levels skipped (empty or blocked)");
+                bench.selectionSubActive = false;
+                ++bench.selectionStep;
+            } else if (const auto res = AppColorAdjustMode(bench.window, ColorAdjustMode::Levels);
+                       !res || !AppColorAdjusting()) {
+                MIDORI_LOG_WARN("benchmark: selection levels failed to start");
+                bench.selectionSubActive = false;
+                ++bench.selectionStep;
+            }
+            break;
+        }
+        case kBenchSelDelete: {
+            ZoneScopedN("benchmark.selection.delete");
+            BenchmarkTracyMessage("benchmark start: selection.delete");
+            if (SelectionEmpty(canvas.selectionBounds)) {
+                MIDORI_LOG_WARN("benchmark: selection delete skipped (empty)");
+                bench.selectionSubActive = false;
+                ++bench.selectionStep;
+            } else {
+                SelectionDelete(bench.window);
+            }
+            break;
+        }
+        case kBenchSelClear: {
+            ZoneScopedN("benchmark.selection.clear");
+            BenchmarkTracyMessage("benchmark start: selection.clear");
+            if (SelectionEmpty(canvas.selectionBounds)) {
+                MIDORI_LOG_WARN("benchmark: selection clear skipped (empty)");
+                bench.selectionSubActive = false;
+                ++bench.selectionStep;
+            } else {
+                SelectionClear(bench.window);
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    return false;
+}
+
+constexpr std::uint32_t kBenchmarkOpacityFrames = 30;
+constexpr std::uint32_t kBenchmarkHistorySteps = 3;
+
+enum BenchmarkLayerStep : std::uint32_t {
+    kBenchLayerNew = 0,
+    kBenchLayerNewFolder,
+    kBenchLayerOpacity,
+    kBenchLayerBlend,
+    kBenchLayerHide,
+    kBenchLayerShow,
+    kBenchLayerLock,
+    kBenchLayerUnlock,
+    kBenchLayerMove,
+    kBenchLayerMerge,
+    kBenchLayerDelete,
+    kBenchLayerDone,
+};
+
+[[nodiscard]] std::string_view BenchmarkLayerLabel(std::uint32_t step) noexcept {
+    switch (step) {
+        case kBenchLayerNew:       return "layer new";
+        case kBenchLayerNewFolder: return "layer new folder";
+        case kBenchLayerOpacity:   return "layer opacity";
+        case kBenchLayerBlend:     return "layer blend";
+        case kBenchLayerHide:      return "layer hide";
+        case kBenchLayerShow:      return "layer show";
+        case kBenchLayerLock:      return "layer lock";
+        case kBenchLayerUnlock:    return "layer unlock";
+        case kBenchLayerMove:      return "layer move";
+        case kBenchLayerMerge:     return "layer merge";
+        case kBenchLayerDelete:    return "layer delete";
+        default:                   return "layer";
+    }
+}
+
+[[nodiscard]] float BenchmarkLayerProgress(std::uint32_t step, float sub = 0.0f) noexcept {
+    const float frac = (static_cast<float>(step) + std::clamp(sub, 0.0f, 1.0f)) / static_cast<float>(kBenchLayerDone);
+    return 0.65f + (0.13f * frac);
+}
+
+[[nodiscard]] bool BenchmarkLayersUpdate() noexcept {
+    ZoneScopedN("BenchmarkLayersUpdate");
+    AppState& app = gAppState;
+    BenchmarkState& bench = app.benchmark;
+    CanvasState& canvas = app.canvases[bench.canvas];
+
+    if (bench.subActive && bench.subStep == kBenchLayerOpacity) {
+        if (bench.step < kBenchmarkOpacityFrames && !canvas.layersOrder.empty()) {
+            const Layer target = canvas.layersOrder[0];
+            LayerProperties props = LayerPropertiesGet(canvas, target);
+            const float t = static_cast<float>(bench.step++) / static_cast<float>(kBenchmarkOpacityFrames - 1);
+            props.opacity = 0.2f + (0.8f * std::abs(std::sin(t * std::numbers::pi_v<float>)));
+            (void)LayerPropertiesSet(bench.canvas, target, props);
+            BenchmarkSetStatus(
+                BenchmarkLayerProgress(bench.subStep,
+                                       static_cast<float>(bench.step) / static_cast<float>(kBenchmarkOpacityFrames)),
+                std::format("Layers: Opacity ({}/{})", bench.step, kBenchmarkOpacityFrames));
+            BenchmarkTouchProgress();
+            return false;
+        }
+        if (!canvas.layersOrder.empty()) {
+            const Layer target = canvas.layersOrder[0];
+            LayerProperties before = LayerPropertiesGet(canvas, target);
+            before.opacity = 1.0f;
+            LayerProperties props = before;
+            props.opacity = 1.0f;
+            (void)LayerPropertiesSet(bench.canvas, target, props);
+            LayerPropertiesCommit(bench.canvas, std::span(&target, 1), std::span(&before, 1));
+        }
+        bench.subActive = false;
+        bench.idleUpdates = 0;
+        BenchmarkRecord("layer opacity", MillisecondsSince(bench.phaseStart));
+        ++bench.subStep;
+        BenchmarkTouchProgress();
+        return false;
+    }
+
+    if (!BenchmarkSettled()) {
+        return false;
+    }
+
+    if (bench.subActive) {
+        BenchmarkRecord(BenchmarkLayerLabel(bench.subStep), MillisecondsSince(bench.phaseStart));
+        bench.subActive = false;
+        ++bench.subStep;
+        BenchmarkTouchProgress();
+    }
+
+    if (bench.subStep >= kBenchLayerDone) {
+        return true;
+    }
+
+    bench.phaseStart = std::chrono::steady_clock::now();
+    bench.idleUpdates = 0;
+    bench.subActive = true;
+    BenchmarkTouchProgress();
+    BenchmarkSetStatus(BenchmarkLayerProgress(bench.subStep),
+                       std::format("Layers ({}/{}): {}", bench.subStep + 1,
+                                   static_cast<std::uint32_t>(kBenchLayerDone), BenchmarkLayerLabel(bench.subStep)));
+
+    switch (bench.subStep) {
+        case kBenchLayerNew: {
+            ZoneScopedN("benchmark.layer.new");
+            BenchmarkTracyMessage("benchmark start: layer.new");
+            AppLayerNew(bench.window, false);
+            break;
+        }
+        case kBenchLayerNewFolder: {
+            ZoneScopedN("benchmark.layer.newFolder");
+            BenchmarkTracyMessage("benchmark start: layer.newFolder");
+            AppLayerNew(bench.window, true);
+            break;
+        }
+        case kBenchLayerOpacity: {
+            ZoneScopedN("benchmark.layer.opacity");
+            BenchmarkTracyMessage("benchmark start: layer.opacity");
+            bench.step = 0;
+            break;
+        }
+        case kBenchLayerBlend: {
+            ZoneScopedN("benchmark.layer.blend");
+            BenchmarkTracyMessage("benchmark start: layer.blend");
+            if (!canvas.layersOrder.empty()) {
+                canvas.activeLayer = canvas.layersOrder[0];
+                AppLayerBlendModeCycle(bench.window, true);
+                AppLayerBlendModeCycle(bench.window, false);
+            }
+            break;
+        }
+        case kBenchLayerHide: {
+            ZoneScopedN("benchmark.layer.hide");
+            BenchmarkTracyMessage("benchmark start: layer.hide");
+            if (!canvas.layersOrder.empty()) {
+                canvas.activeLayer = canvas.layersOrder[0];
+                AppLayerToggleHidden(bench.window);
+            }
+            break;
+        }
+        case kBenchLayerShow: {
+            ZoneScopedN("benchmark.layer.show");
+            BenchmarkTracyMessage("benchmark start: layer.show");
+            if (!canvas.layersOrder.empty()) {
+                canvas.activeLayer = canvas.layersOrder[0];
+                AppLayerToggleHidden(bench.window);
+            }
+            break;
+        }
+        case kBenchLayerLock: {
+            ZoneScopedN("benchmark.layer.lock");
+            BenchmarkTracyMessage("benchmark start: layer.lock");
+            if (!canvas.layersOrder.empty()) {
+                canvas.activeLayer = canvas.layersOrder[0];
+                AppLayerToggleLocked(bench.window);
+            }
+            break;
+        }
+        case kBenchLayerUnlock: {
+            ZoneScopedN("benchmark.layer.unlock");
+            BenchmarkTracyMessage("benchmark start: layer.unlock");
+            if (!canvas.layersOrder.empty()) {
+                canvas.activeLayer = canvas.layersOrder[0];
+                AppLayerToggleLocked(bench.window);
+            }
+            break;
+        }
+        case kBenchLayerMove: {
+            ZoneScopedN("benchmark.layer.move");
+            BenchmarkTracyMessage("benchmark start: layer.move");
+            if (canvas.layersOrder.size() >= 2) {
+                canvas.activeLayer = canvas.layersOrder[0];
+                AppLayerMove(bench.window, true);
+                AppLayerMove(bench.window, false);
+            }
+            break;
+        }
+        case kBenchLayerMerge: {
+            ZoneScopedN("benchmark.layer.merge");
+            BenchmarkTracyMessage("benchmark start: layer.merge");
+            if (canvas.layersOrder.size() >= 2) {
+                // Merge one of the painted layers down (skipping empty layers we just added).
+                canvas.activeLayer = canvas.layersOrder[1];
+                AppLayerMerge(bench.window);
+            }
+            break;
+        }
+        case kBenchLayerDelete: {
+            ZoneScopedN("benchmark.layer.delete");
+            BenchmarkTracyMessage("benchmark start: layer.delete");
+            if (canvas.layersOrder.size() >= 2) {
+                canvas.activeLayer = canvas.layersOrder.back();
+                AppLayerDelete(bench.window);
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    return false;
+}
+
+[[nodiscard]] bool BenchmarkHistoryUpdate() noexcept {
+    ZoneScopedN("BenchmarkHistoryUpdate");
+    BenchmarkState& bench = gAppState.benchmark;
+    if (!BenchmarkSettled()) {
+        return false;
+    }
+    // subStep: 0..kBenchmarkHistorySteps-1 = undo, kBenchmarkHistorySteps..2*kBenchmarkHistorySteps-1 = redo
+    if (bench.subActive) {
+        ++bench.step;
+        BenchmarkTouchProgress();
+        if (bench.subStep == 0 && bench.step >= kBenchmarkHistorySteps) {
+            BenchmarkRecord("history undo", MillisecondsSince(bench.phaseStart));
+            bench.subStep = 1;
+            bench.step = 0;
+            bench.subActive = false;
+            return false;
+        }
+        if (bench.subStep == 1 && bench.step >= kBenchmarkHistorySteps) {
+            BenchmarkRecord("history redo", MillisecondsSince(bench.phaseStart));
+            bench.subActive = false;
+            return true;
+        }
+    }
+
+    if (!bench.subActive) {
+        bench.phaseStart = std::chrono::steady_clock::now();
+        bench.step = 0;
+        bench.subActive = true;
+    }
+    bench.idleUpdates = 0;
+    BenchmarkTouchProgress();
+    if (bench.subStep == 0) {
+        ZoneScopedN("benchmark.history.undo");
+        if (bench.step == 0) {
+            BenchmarkTracyMessage("benchmark start: history.undo");
+        }
+        BenchmarkSetStatus(0.78f + (0.035f * (static_cast<float>(bench.step + 1) / static_cast<float>(kBenchmarkHistorySteps))),
+                           std::format("History: Undo ({}/{})", bench.step + 1, kBenchmarkHistorySteps));
+        (void)AppUndo(bench.window);
+    } else {
+        ZoneScopedN("benchmark.history.redo");
+        if (bench.step == 0) {
+            BenchmarkTracyMessage("benchmark start: history.redo");
+        }
+        BenchmarkSetStatus(0.815f + (0.035f * (static_cast<float>(bench.step + 1) / static_cast<float>(kBenchmarkHistorySteps))),
+                           std::format("History: Redo ({}/{})", bench.step + 1, kBenchmarkHistorySteps));
+        (void)AppRedo(bench.window);
+    }
+    return false;
+}
+
+enum BenchmarkEditStep : std::uint32_t {
+    kBenchEditSelect = 0,
+    kBenchEditCopy,
+    kBenchEditCut,
+    kBenchEditPaste,
+    kBenchEditClear,
+    kBenchEditDone,
+};
+
+[[nodiscard]] bool BenchmarkEditUpdate() noexcept {
+    ZoneScopedN("BenchmarkEditUpdate");
+    BenchmarkState& bench = gAppState.benchmark;
+    CanvasState& canvas = gAppState.canvases[bench.canvas];
+    if (!BenchmarkSettled()) {
+        return false;
+    }
+
+    if (bench.subActive) {
+        const std::string_view label = [&]() -> std::string_view {
+            switch (bench.subStep) {
+                case kBenchEditCopy:  return "edit copy";
+                case kBenchEditCut:   return "edit cut";
+                case kBenchEditPaste: return "edit paste";
+                default:              return "";
+            }
+        }();
+        if (!label.empty()) {
+            BenchmarkRecord(label, MillisecondsSince(bench.phaseStart));
+        }
+        bench.subActive = false;
+        ++bench.subStep;
+        BenchmarkTouchProgress();
+    }
+
+    if (bench.subStep >= kBenchEditDone) {
+        return true;
+    }
+
+    if (!canvas.layersOrder.empty()) {
+        canvas.activeLayer = canvas.layersOrder[0];
+    }
+    bench.phaseStart = std::chrono::steady_clock::now();
+    bench.idleUpdates = 0;
+    bench.subActive = true;
+    BenchmarkTouchProgress();
+    const float frac = static_cast<float>(bench.subStep) / static_cast<float>(kBenchEditDone);
+    BenchmarkSetStatus(0.85f + (0.05f * frac),
+                       std::format("Edit ({}/{})", bench.subStep + 1, static_cast<std::uint32_t>(kBenchEditDone)));
+
+    switch (bench.subStep) {
+        case kBenchEditSelect: {
+            ZoneScopedN("benchmark.edit.select");
+            BenchmarkTracyMessage("benchmark start: edit.select");
+            BenchmarkSelectRect(-768.0, -768.0, 768.0, 768.0, StrokeMode::Replace);
+            break;
+        }
+        case kBenchEditCopy: {
+            ZoneScopedN("benchmark.edit.copy");
+            BenchmarkTracyMessage("benchmark start: edit.copy");
+            if (!SelectionEmpty(canvas.selectionBounds)) {
+                AppCopy(bench.window, false);
+            }
+            break;
+        }
+        case kBenchEditCut: {
+            ZoneScopedN("benchmark.edit.cut");
+            BenchmarkTracyMessage("benchmark start: edit.cut");
+            if (!SelectionEmpty(canvas.selectionBounds)) {
+                AppCopy(bench.window, true);
+            }
+            break;
+        }
+        case kBenchEditPaste: {
+            ZoneScopedN("benchmark.edit.paste");
+            BenchmarkTracyMessage("benchmark start: edit.paste");
+            AppPaste(bench.window);
+            break;
+        }
+        case kBenchEditClear: {
+            ZoneScopedN("benchmark.edit.clear");
+            BenchmarkTracyMessage("benchmark start: edit.clear");
+            if (!SelectionEmpty(canvas.selectionBounds)) {
+                SelectionClear(bench.window);
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    return false;
+}
+
+// debug.benchmark: a new tab with kBenchmarkLayers layers, which BenchmarkUpdate paints, navigates, manipulates
+// selections on, saves, opens again and exports.
 void AppBenchmarkStart(Window window) noexcept {
     ZoneScopedN("AppBenchmarkStart");
     AppState& app = gAppState;
@@ -3373,25 +4155,68 @@ void AppBenchmarkStart(Window window) noexcept {
     for (std::uint32_t i = 1; i < kBenchmarkLayers; ++i) {
         AppLayerNew(window, false);
     }
+    const auto now = std::chrono::steady_clock::now();
     app.benchmark = BenchmarkState{
         .results = {},
+        .status = "Compiling built-in brush...",
         .file = {},
-        .phaseStart = std::chrono::steady_clock::now(),
-        .frameTime = {},
+        .outputPath = app.benchmark.outputPath,
+        .totalStart = now,
+        .phaseStart = now,
+        .frameTime = now,
+        .lastProgress = now,
+        .totalMs = 0.0,
         .frameMax = 0.0,
+        .progress = 0.0f,
         .step = 0,
+        .selectionStep = 0,
         .idleUpdates = 0,
         .canvas = app.canvasViews[view].canvas,
         .view = view,
         .window = window,
         .phase = BenchmarkPhase::Paint,
+        .exitOnComplete = app.benchmark.exitOnComplete,
+        .selectionSubActive = false,
+        .cancelRequested = false,
+        .finishedDialog = false,
+        .finishedOk = false,
     };
     MIDORI_LOG_INFO("benchmark: started, {} {} {}", MIDORI_VERSION_STRING, MIDORI_PROFILE, MIDORI_COMPILER);
 }
 
-// Appended to benchmarks.csv beside preferences.json, a header first in a new file, so runs compare across versions.
+// Appended to benchmarks.csv beside preferences.json, and optionally written as JSON to --benchmark-out.
 void BenchmarkWrite() noexcept {
     const BenchmarkState& bench = gAppState.benchmark;
+    const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+
+    if (!bench.outputPath.empty()) {
+        std::error_code ec;
+        if (bench.outputPath.has_parent_path()) {
+            std::filesystem::create_directories(bench.outputPath.parent_path(), ec);
+        }
+        std::ofstream json(bench.outputPath, std::ios::binary | std::ios::trunc);
+        if (json) {
+            json << "{\n";
+            json << std::format("  \"date\": \"{:%F %T}\",\n", now);
+            json << std::format("  \"version\": \"{}\",\n", MIDORI_VERSION_STRING);
+            json << std::format("  \"profile\": \"{}\",\n", MIDORI_PROFILE);
+            json << std::format("  \"compiler\": \"{}\",\n", MIDORI_COMPILER);
+            json << std::format("  \"architecture\": \"{}\",\n", MIDORI_ARCHITECTURE);
+            json << "  \"results_ms\": {\n";
+            for (std::size_t i = 0; i < bench.results.size(); ++i) {
+                const BenchmarkResult& result = bench.results[i];
+                const std::string_view comma = (i + 1 < bench.results.size()) ? "," : "";
+                json << std::format("    \"{}\": {:.3f}{}\n", result.name, result.milliseconds, comma);
+            }
+            json << "  }\n}\n";
+            if (!json) {
+                MIDORI_LOG_WARN("benchmark: writing {} failed", PathUtf8(bench.outputPath));
+            }
+        } else {
+            MIDORI_LOG_WARN("benchmark: opening {} failed", PathUtf8(bench.outputPath));
+        }
+    }
+
     const auto settings = PlatformUserSettingsPath();
     if (!settings) {
         return;
@@ -3407,7 +4232,6 @@ void BenchmarkWrite() noexcept {
         }
         file << '\n';
     }
-    const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
     file << std::format("{:%F %T},{},{},{}", now, MIDORI_VERSION_STRING, MIDORI_PROFILE, MIDORI_COMPILER);
     for (const BenchmarkResult& result : bench.results) {
         file << std::format(",{:.1f}", result.milliseconds);
@@ -3418,11 +4242,23 @@ void BenchmarkWrite() noexcept {
     }
 }
 
-// The benchmark's tab closed, its files deleted; the results stay for the statistics window.
+// The benchmark's tab closed, its files deleted; results stay for the finished dialog and statistics window.
 void BenchmarkEnd(bool completed) noexcept {
     BenchmarkState& bench = gAppState.benchmark;
+    bench.totalMs = MillisecondsSince(bench.totalStart);
+    if (AppTransforming()) {
+        AppTransformEnd(false);
+    }
+    if (AppColorAdjusting()) {
+        AppColorAdjustEnd(false);
+    }
     if (completed) {
         BenchmarkWrite();
+        BenchmarkSetStatus(1.0f, "Finished");
+    } else if (bench.cancelRequested) {
+        bench.status = "Cancelled";
+    } else if (bench.status.empty()) {
+        bench.status = "Stopped";
     }
     if (bench.view != kCanvasViewInvalid && gAppState.canvasViews[bench.view].id == bench.view) {
         CanvasViewDetach(bench.view);
@@ -3433,12 +4269,21 @@ void BenchmarkEnd(bool completed) noexcept {
         std::filesystem::path png = bench.file;
         std::filesystem::remove(png.replace_extension(".png"), ec);
     }
+    const bool exitApp = bench.exitOnComplete;
     bench.file.clear();
     bench.phase = BenchmarkPhase::None;
+    bench.selectionSubActive = false;
+    bench.cancelRequested = false;
+    bench.exitOnComplete = false;
+    bench.finishedOk = completed;
+    bench.finishedDialog = !exitApp;
+    MIDORI_LOG_INFO("benchmark: {} in {:.1f} ms", completed ? "finished" : "stopped", bench.totalMs);
+    if (exitApp) {
+        (void)AppQuit();
+    }
 }
 
-// Each update: one stroke at a time, then a frame of navigation at a time, then the save, open and export, each phase
-// timed until the app settles. Stops when its tab or window is closed.
+// Each update advances the active phase, updates the progress bar, and guards against stalls with a watchdog.
 void BenchmarkUpdate() noexcept {
     AppState& app = gAppState;
     BenchmarkState& bench = app.benchmark;
@@ -3446,26 +4291,38 @@ void BenchmarkUpdate() noexcept {
         return;
     }
     ZoneScopedN("BenchmarkUpdate");
+    if (bench.cancelRequested) {
+        MIDORI_LOG_INFO("benchmark: cancelled by user");
+        BenchmarkEnd(false);
+        return;
+    }
     const auto windowState = WindowGetState(bench.window);
     if (!windowState || bench.view == kCanvasViewInvalid || app.canvasViews[bench.view].id != bench.view
         || app.canvasViews[bench.view].canvas != bench.canvas) {
         MIDORI_LOG_WARN("benchmark: stopped, its tab or window closed");
         bench.view = kCanvasViewInvalid;
+        bench.status = "Stopped (tab or window closed)";
         BenchmarkEnd(false);
         return;
     }
+    if (std::chrono::steady_clock::now() - bench.lastProgress > kBenchmarkWatchdog) {
+        BenchmarkLogStuckReason();
+        BenchmarkEnd(false);
+        return;
+    }
+
     CanvasViewState& view = app.canvasViews[bench.view];
     switch (bench.phase) {
-        case BenchmarkPhase::Paint:
+        case BenchmarkPhase::Paint: {
             if (app.stroke.canvas != kCanvasInvalid) {
                 return;
             }
-            if (bench.step < kBenchmarkLayers * kBenchmarkStrokes) {
-                // The built-in brush, the same everywhere, compiles only once a tool picks it, so the benchmark asks
-                // for it, and times from its first stroke.
+            constexpr std::uint32_t kTotalStrokes = kBenchmarkLayers * kBenchmarkStrokes;
+            if (bench.step < kTotalStrokes) {
                 if (const ToolShader& builtIn = app.tools.shaders[0]; !GraphicsBrushLoaded(0)) {
                     if (!builtIn.error.empty()) {
                         MIDORI_LOG_ERROR("benchmark: the built-in brush does not compile: {}", builtIn.error);
+                        bench.status = "Failed: built-in brush did not compile";
                         BenchmarkEnd(false);
                     } else if (!builtIn.compiling && !builtIn.ready) {
                         BrushShaderLoad(0);
@@ -3475,7 +4332,11 @@ void BenchmarkUpdate() noexcept {
                 if (bench.step == 0) {
                     bench.phaseStart = std::chrono::steady_clock::now();
                 }
+                const std::uint32_t next = bench.step + 1;
+                BenchmarkSetStatus(0.30f * (static_cast<float>(next) / static_cast<float>(kTotalStrokes)),
+                                   std::format("Painting strokes ({}/{})", next, kTotalStrokes));
                 BenchmarkStroke(bench.step++);
+                BenchmarkTouchProgress();
                 return;
             }
             if (!BenchmarkSettled()) {
@@ -3484,9 +4345,12 @@ void BenchmarkUpdate() noexcept {
             BenchmarkRecord("paint", MillisecondsSince(bench.phaseStart));
             bench.phase = BenchmarkPhase::Navigate;
             bench.step = 0;
+            bench.idleUpdates = 0;
             bench.phaseStart = std::chrono::steady_clock::now();
             bench.frameTime = bench.phaseStart;
+            BenchmarkTouchProgress();
             return;
+        }
         case BenchmarkPhase::Navigate: {
             const auto now = std::chrono::steady_clock::now();
             bench.frameMax =
@@ -3495,6 +4359,9 @@ void BenchmarkUpdate() noexcept {
             if (bench.step < kBenchmarkFrames) {
                 const double t = static_cast<double>(bench.step++) / (kBenchmarkFrames - 1);
                 view.viewport = ViewportSnap(BenchmarkViewport(view, windowState->dpiScale, t), windowState->dpiScale);
+                BenchmarkSetStatus(0.30f + (0.15f * (static_cast<float>(bench.step) / static_cast<float>(kBenchmarkFrames))),
+                                   std::format("Navigating ({}/{})", bench.step, kBenchmarkFrames));
+                BenchmarkTouchProgress();
                 return;
             }
             if (!BenchmarkSettled()) {
@@ -3502,12 +4369,66 @@ void BenchmarkUpdate() noexcept {
             }
             BenchmarkRecord("navigate", MillisecondsSince(bench.phaseStart));
             BenchmarkRecord("slowest frame", bench.frameMax);
-
+            bench.phase = BenchmarkPhase::Selection;
+            bench.step = 0;
+            bench.selectionStep = 0;
+            bench.selectionSubActive = false;
+            bench.idleUpdates = 0;
+            BenchmarkTouchProgress();
+            return;
+        }
+        case BenchmarkPhase::Selection: {
+            if (!BenchmarkSelectionUpdate()) {
+                return;
+            }
+            bench.phase = BenchmarkPhase::Layers;
+            bench.step = 0;
+            bench.subStep = 0;
+            bench.subActive = false;
+            bench.idleUpdates = 0;
+            BenchmarkTouchProgress();
+            return;
+        }
+        case BenchmarkPhase::Layers: {
+            if (!BenchmarkLayersUpdate()) {
+                return;
+            }
+            bench.phase = BenchmarkPhase::History;
+            bench.step = 0;
+            bench.subStep = 0;
+            bench.subActive = false;
+            bench.idleUpdates = 0;
+            BenchmarkTouchProgress();
+            return;
+        }
+        case BenchmarkPhase::History: {
+            if (!BenchmarkHistoryUpdate()) {
+                return;
+            }
+            bench.phase = BenchmarkPhase::Edit;
+            bench.step = 0;
+            bench.subStep = 0;
+            bench.subActive = false;
+            bench.idleUpdates = 0;
+            BenchmarkTouchProgress();
+            return;
+        }
+        case BenchmarkPhase::Edit: {
+            if (!BenchmarkEditUpdate()) {
+                return;
+            }
+            BenchmarkSetStatus(0.90f, "Saving and reopening scene...");
+            BenchmarkTouchProgress();
             std::error_code ec;
-            bench.file = std::filesystem::temp_directory_path(ec) / "midori-benchmark.mori";
+            const auto stamp =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+                    .count();
+            bench.file = std::filesystem::temp_directory_path(ec) / std::format("midori-benchmark-{}.mori", stamp);
+            std::filesystem::remove(bench.file, ec);
             auto start = std::chrono::steady_clock::now();
             if (const auto saved = CanvasSaveAs(bench.canvas, bench.file); !saved) {
                 MIDORI_LOG_ERROR("benchmark: save failed: {}", ErrorMessage(saved.error()));
+                bench.status = "Failed: could not save scene";
                 BenchmarkEnd(false);
                 return;
             }
@@ -3518,24 +4439,30 @@ void BenchmarkUpdate() noexcept {
             const auto opened = CanvasOpen(bench.file);
             if (!opened) {
                 MIDORI_LOG_ERROR("benchmark: open failed: {}", ErrorMessage(opened.error()));
+                bench.status = "Failed: could not reopen scene";
                 BenchmarkEnd(false);
                 return;
             }
             BenchmarkRecord("open", MillisecondsSince(start));
             if (const auto shown = WindowShowCanvas(bench.window, *opened); !shown) {
                 MIDORI_LOG_ERROR("benchmark: the saved scene not shown: {}", ErrorMessage(shown.error()));
+                bench.status = "Failed: could not show reopened scene";
                 BenchmarkEnd(false);
                 return;
             }
             bench.canvas = *opened;
             bench.view = WindowCanvasView(bench.window);
+            AppLayoutUpdate(bench.window);
             app.canvasViews[bench.view].viewport =
                 BenchmarkViewport(app.canvasViews[bench.view], windowState->dpiScale, 0.0);
             bench.phase = BenchmarkPhase::Open;
+            bench.idleUpdates = 0;
             bench.phaseStart = start;
+            BenchmarkTouchProgress();
             return;
         }
         case BenchmarkPhase::Open: {
+            BenchmarkSetStatus(0.93f, "Waiting for reopened scene to show...");
             if (!BenchmarkSettled()) {
                 return;
             }
@@ -3543,6 +4470,7 @@ void BenchmarkUpdate() noexcept {
             ExportRegion region{};
             if (!ExportRegionGet(app.canvases[bench.canvas], region)) {
                 MIDORI_LOG_ERROR("benchmark: the saved scene holds no painted tile");
+                bench.status = "Failed: saved scene holds no painted tile";
                 BenchmarkEnd(false);
                 return;
             }
@@ -3550,16 +4478,28 @@ void BenchmarkUpdate() noexcept {
             ExportStart(bench.window, app.canvases[bench.canvas], region, png.replace_extension(".png"),
                         app.canvases[bench.canvas].backgroundColor);
             bench.phase = BenchmarkPhase::Export;
+            bench.idleUpdates = 0;
             bench.phaseStart = std::chrono::steady_clock::now();
+            BenchmarkSetStatus(0.95f, "Exporting PNG...");
+            BenchmarkTouchProgress();
             return;
         }
-        case BenchmarkPhase::Export:
+        case BenchmarkPhase::Export: {
+            if (app.exporting.canvas != kCanvasInvalid) {
+                const std::size_t remaining = app.exporting.remaining.size();
+                if (remaining != bench.step) {
+                    bench.step = static_cast<std::uint32_t>(remaining);
+                    BenchmarkTouchProgress();
+                }
+                BenchmarkSetStatus(0.95f, std::format("Exporting PNG ({} tiles left)...", remaining));
+            }
             if (!BenchmarkSettled()) {
                 return;
             }
             BenchmarkRecord("export", MillisecondsSince(bench.phaseStart));
             BenchmarkEnd(true);
             return;
+        }
         case BenchmarkPhase::None:
             return;
     }
@@ -5341,7 +6281,7 @@ Result<void> AppInit(AppInitInfo initInfo) noexcept {
         files.push_back(OpenFile{
             .path = initInfo.files[i], .viewport = {}, .tagsChecked = 0, .window = static_cast<std::uint8_t>(i)});
     }
-    if (files.empty() && gAppState.reopenFiles) {
+    if (files.empty() && gAppState.reopenFiles && !initInfo.benchmark) {
         std::error_code ec;
         for (const OpenFile& file : gAppState.openFiles) {
             const bool isRecovered = std::ranges::any_of(recovered, [&](const RecoveredFile& r) {
@@ -5398,7 +6338,15 @@ Result<void> AppInit(AppInitInfo initInfo) noexcept {
     for (const RecoveredFile& file : recovered) {
         RecoveredOpen(window, file);
     }
-    return ensureCanvas();
+    if (const auto res = ensureCanvas(); !res) {
+        return res;
+    }
+    if (initInfo.benchmark && window != kWindowInvalid) {
+        gAppState.benchmark.outputPath = initInfo.benchmarkOut;
+        gAppState.benchmark.exitOnComplete = initInfo.benchmarkExit;
+        AppBenchmarkStart(window);
+    }
+    return {};
 }
 
 Result<void> AppEvent(Event event) noexcept {
@@ -5554,7 +6502,8 @@ void AppWindowFrame(Window window) noexcept {
     if (const auto res = WindowSetCursor(window, AppCursor(window)); !res) {
         MIDORI_LOG_ERROR("WindowSetCursor failed: {}", ErrorMessage(res.error()));
     }
-    if (UiWantsFrame(window) || gAppState.busy || gAppState.benchmark.phase != BenchmarkPhase::None) {
+    if (UiWantsFrame(window) || gAppState.busy || gAppState.benchmark.phase != BenchmarkPhase::None
+        || gAppState.benchmark.finishedDialog) {
         GraphicsWindowRequestFrame(window);
     }
 }
@@ -5581,7 +6530,7 @@ void AppRequestFrames(bool streaming) noexcept {
                                  && !SelectionEmpty(canvas.selectionBounds)
                                  && (!transformBox || transformBox->view != view.id);
         const bool viewLasso = lassoActive && view.rect.width > 0 && view.rect.height > 0;
-        if (gAppState.busy || gAppState.benchmark.phase != BenchmarkPhase::None
+        if (gAppState.busy || gAppState.benchmark.phase != BenchmarkPhase::None || gAppState.benchmark.finishedDialog
             || (dashStepped && (selectionShown || viewLasso))) {
             GraphicsWindowRequestFrame(view.window);
         }
@@ -5598,7 +6547,6 @@ Result<void> AppUpdate() noexcept {
     }
     BrushShadersUpdate();
     PasteUpdate();
-    ExportUpdate();
     BenchmarkUpdate();
     if (gAppState.eyedropper.view != kCanvasViewInvalid && gAppState.eyedropper.moved) {
         EyedropperSample();
@@ -5626,6 +6574,7 @@ Result<void> AppUpdate() noexcept {
 void AppRender() noexcept {
     ZoneScopedN("AppRender");
     TilesMarkVisible();
+    ExportUpdate();
     StrokeUpdate();
     for (const CanvasState& canvas : gAppState.canvases) {
         if (canvas.id != kCanvasInvalid) {

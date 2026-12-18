@@ -25,6 +25,9 @@ namespace Midori {
 
 struct AppInitInfo {
     std::span<const std::filesystem::path> files; // from the command line, each opened in its own window
+    std::filesystem::path benchmarkOut;           // when non-empty, writes benchmark JSON/CSV here
+    bool benchmark{};                             // start debug.benchmark automatically after init
+    bool benchmarkExit{};                         // quit the app once the benchmark ends
 };
 
 enum struct NavigateMode : std::uint8_t {
@@ -292,10 +295,14 @@ struct RulerDragState {
 
 enum struct BenchmarkPhase : std::uint8_t {
     None,
-    Paint,    // strokes over a generated scene, until every tile is composited
-    Navigate, // a scripted zoom and pan across it, frame by frame
-    Open,     // saved, closed and opened again, until the whole view shows
-    Export,   // the whole scene as a PNG
+    Paint,     // strokes over a generated scene, until every tile is composited
+    Navigate,  // a scripted zoom and pan across it, frame by frame
+    Selection, // lasso/rect create, boolean ops, transform drag/apply, color adjust, levels, delete, clear
+    Layers,    // new, folder, opacity sweep, blend, hide/show, lock/unlock, move, merge, delete
+    History,   // undo and redo bursts
+    Edit,      // copy, cut, paste on a painted selection
+    Open,      // saved, closed and opened again, until the whole view shows
+    Export,    // the whole scene as a PNG
 };
 
 struct BenchmarkResult {
@@ -307,16 +314,30 @@ struct BenchmarkResult {
 // before the next starts; the results go to benchmarks.csv beside preferences.json and the statistics window.
 struct BenchmarkState {
     std::vector<BenchmarkResult> results;            // the last run's, in phase order
+    std::string status;                              // current progress label for the UI progress bar
     std::filesystem::path file;                      // the scene saved, in the temp directory
+    std::filesystem::path outputPath;                // optional --benchmark-out override (JSON)
+    std::chrono::steady_clock::time_point totalStart;
     std::chrono::steady_clock::time_point phaseStart;
-    std::chrono::steady_clock::time_point frameTime; // the last update's while navigating
-    double frameMax;                                 // milliseconds between two updates while navigating
-    std::uint32_t step;                              // strokes painted, or frames navigated
-    std::uint32_t idleUpdates;                       // in a row with nothing left to do, see BenchmarkSettled
+    std::chrono::steady_clock::time_point frameTime; // the last update's while navigating or transforming
+    std::chrono::steady_clock::time_point lastProgress; // watchdog: last time a step/phase advanced
+    double totalMs{};                                // wall time of the last run
+    double frameMax{};                               // milliseconds between two updates while navigating/transforming
+    float progress{};                                // [0, 1] overall progress for the UI progress bar
+    std::uint32_t step{};                            // strokes painted, frames navigated, or selection sub-steps
+    std::uint32_t selectionStep{};                   // sub-step inside BenchmarkPhase::Selection
+    std::uint32_t subStep{};                         // sub-step inside Layers / History / Edit phases
+    std::uint32_t idleUpdates{};                     // in a row with nothing left to do, see BenchmarkSettled
     Canvas canvas{kCanvasInvalid};
     CanvasView view{kCanvasViewInvalid};
     Window window{kWindowInvalid};
     BenchmarkPhase phase{};
+    bool exitOnComplete{};
+    bool selectionSubActive{};
+    bool subActive{};
+    bool cancelRequested{};
+    bool finishedDialog{};                           // shows the "Benchmark Finished" dialog until dismissed
+    bool finishedOk{};
 };
 
 // Owned by the main thread. A canvas id indexes `canvases`, a canvas view id indexes `canvasViews`.

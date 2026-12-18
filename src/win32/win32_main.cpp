@@ -7,9 +7,12 @@
 #include <shellapi.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include <tracy/Tracy.hpp>
@@ -18,24 +21,45 @@ using namespace Midori;
 
 namespace {
 
-// Every argument after the executable is a file to open, such as the one double-clicked in Explorer.
-// Relative paths are made absolute against the working directory.
-[[nodiscard]] std::vector<std::filesystem::path> CommandLineFiles() noexcept {
-    ZoneScopedN("CommandLineFiles");
+struct CommandLineOptions {
     std::vector<std::filesystem::path> files;
+    std::filesystem::path benchmarkOut;
+    bool benchmark{};
+    bool benchmarkExit{};
+    bool waitTracy{};
+};
+
+// Parses benchmark flags (--benchmark, --benchmark-exit, --benchmark-out <path>, --benchmark-wait-tracy).
+// Every other argument is a file to open, such as one double-clicked in Explorer.
+[[nodiscard]] CommandLineOptions ParseCommandLine() noexcept {
+    ZoneScopedN("ParseCommandLine");
+    CommandLineOptions options;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) {
         MIDORI_LOG_ERROR("CommandLineToArgvW failed: {}", GetLastError());
-        return files;
+        return options;
     }
     for (int i = 1; i < argc; ++i) {
-        std::error_code ec;
-        std::filesystem::path file = std::filesystem::absolute(argv[i], ec);
-        files.push_back(ec ? std::filesystem::path(argv[i]) : std::move(file));
+        const std::wstring_view arg(argv[i]);
+        if (arg == L"--benchmark") {
+            options.benchmark = true;
+        } else if (arg == L"--benchmark-exit") {
+            options.benchmarkExit = true;
+        } else if (arg == L"--benchmark-wait-tracy") {
+            options.waitTracy = true;
+        } else if (arg == L"--benchmark-out" && i + 1 < argc) {
+            std::error_code ec;
+            std::filesystem::path out = std::filesystem::absolute(argv[++i], ec);
+            options.benchmarkOut = ec ? std::filesystem::path(argv[i]) : std::move(out);
+        } else {
+            std::error_code ec;
+            std::filesystem::path file = std::filesystem::absolute(argv[i], ec);
+            options.files.push_back(ec ? std::filesystem::path(argv[i]) : std::move(file));
+        }
     }
     LocalFree(static_cast<void*>(argv));
-    return files;
+    return options;
 }
 
 #if defined(MIDORI_DEBUG)
@@ -65,8 +89,27 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE /*hPrevInstance
         LogTerminate();
         return 1;
     }
-    const std::vector<std::filesystem::path> files = CommandLineFiles();
-    if (!AppInit(AppInitInfo{.files = files})) {
+    const CommandLineOptions options = ParseCommandLine();
+#if defined(TRACY_ENABLE)
+    if (options.waitTracy) {
+        constexpr auto kTracyWaitLimit = std::chrono::seconds(15);
+        const auto start = std::chrono::steady_clock::now();
+        while (!TracyIsConnected && std::chrono::steady_clock::now() - start < kTracyWaitLimit) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        if (TracyIsConnected) {
+            MIDORI_LOG_INFO("tracy: profiler connected");
+        } else {
+            MIDORI_LOG_WARN("tracy: timed out waiting for profiler connection");
+        }
+    }
+#endif
+    if (!AppInit(AppInitInfo{
+            .files = options.files,
+            .benchmarkOut = options.benchmarkOut,
+            .benchmark = options.benchmark,
+            .benchmarkExit = options.benchmarkExit,
+        })) {
         PlatformTerminate();
         GraphicsTerminate();
         LogTerminate();
@@ -93,16 +136,7 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE /*hPrevInstance
         // Tracy matches FrameMarkStart/End by string pointer identity, so each pair shares one static literal.
         [[maybe_unused]] static constexpr const char* kUpdateFrame = "Update";
         [[maybe_unused]] static constexpr const char* kRenderFrame = "Render";
-        const bool renderStarted = GraphicsAnyWindowReady();
-        if (renderStarted) {
-            FrameMarkStart(kRenderFrame);
-        } else {
-            FrameMarkStart(kUpdateFrame);
-        }
         MSG msg{};
-        if (PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE)) {
-            FrameMark;
-        }
         bool quit = false;
         {
             ZoneScopedN("MainMessages");
@@ -120,29 +154,26 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE /*hPrevInstance
             ZoneValue(handled);
         }
         if (quit) {
-            FrameMarkEnd(renderStarted ? kRenderFrame : kUpdateFrame);
             break;
         }
 
         const bool renderReady = GraphicsAnyWindowReady();
         const bool shouldUpdate = renderReady || wait == WAIT_TIMEOUT || !GraphicsAnyWindowPending();
         if (shouldUpdate) {
+            FrameMarkStart(kUpdateFrame);
             if (const auto res = AppUpdate(); !res) {
                 MIDORI_LOG_ERROR("AppUpdate failed: {}", ErrorMessage(res.error()));
             }
-        }
-        if (!renderStarted) {
             FrameMarkEnd(kUpdateFrame);
         }
 
-        if (renderStarted || renderReady || GraphicsAnyWindowReady()) {
-            if (!renderStarted) {
-                FrameMarkStart(kRenderFrame);
-            }
+        if (renderReady || GraphicsAnyWindowReady()) {
+            FrameMarkStart(kRenderFrame);
             AppRender();
 
             const auto res = GraphicsUpdate();
             FrameMarkEnd(kRenderFrame);
+            FrameMark;
             if (!res) {
                 MIDORI_LOG_ERROR("GraphicsUpdate failed: {}", ErrorMessage(res.error()));
                 exitCode = 1;

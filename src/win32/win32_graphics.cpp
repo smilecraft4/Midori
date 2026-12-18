@@ -2780,7 +2780,7 @@ void GraphicsTileAtlasPrefetch(TileAtlas atlas) noexcept {
 }
 
 bool GraphicsTileAtlasPending() noexcept {
-    return gTilePoolPrefetch.atlas != kTileAtlasMax;
+    return gTilePoolPrefetch.atlas != kTileAtlasMax && !gTilePoolPrefetch.done.load(std::memory_order_acquire);
 }
 
 Result<void> GraphicsSelectionAtlasCreate(SelectionAtlas atlas) noexcept {
@@ -2813,7 +2813,8 @@ void GraphicsSelectionAtlasPrefetch(SelectionAtlas atlas) noexcept {
 }
 
 bool GraphicsSelectionAtlasPending() noexcept {
-    return gSelectionPoolPrefetch.atlas != kSelectionAtlasMax;
+    return gSelectionPoolPrefetch.atlas != kSelectionAtlasMax
+        && !gSelectionPoolPrefetch.done.load(std::memory_order_acquire);
 }
 
 // One debug texture: when windows show different atlases in a frame, the last to ask wins.
