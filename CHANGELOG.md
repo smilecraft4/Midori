@@ -5,6 +5,84 @@ All notable changes to Midori are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-19
+
+### Added
+
+- Painting & Rulers
+  - Straight line ruler tool with automatic cursor snapping (shown at 1 px when snapped, or all rulers shown while
+    the ruler tool is active).
+  - Axial and radial symmetry rulers (always visible in yellow at 1 px when active, with multi-select support and
+    quick ruler/symmetry toggles when using paint, erase, select or transform tools).
+  - Additional default brushes.
+- Color Adjustments
+  - Hue / Saturation / Lightness / Contrast window (`Ctrl+U`) and Bezier-curve Levels / Histogram window (`Ctrl+L`)
+    with per-channel toggles (`R`, `G`, `B`, `A`), operating on the active selection with live GPU preview.
+- Selection & Export
+  - Export zones panel and interactive export zone framing.
+  - Pixel size badge (`W × H px`) displayed below the active selection.
+- Settings & Performance
+  - Dedicated `R8_UNORM` selection tile pools (`SelectionAtlasState`) with a configurable "VRAM budget (MB)" slider in
+    Settings > Display (`vramBudgetMb` in `preferences.json`) and Color/Selection pool switcher in the Tile Atlas
+    debug window.
+  - "Transparent window" option in Settings > Display (`transparentWindow`, off by default, restart required): defaults
+    to an opaque HWND swapchain with `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` (when supported) and triple buffering for
+    lower display latency, keeping DirectComposition transparency opt-in.
+  - Clear Tile Pool and Clear Disk Cache buttons in the Tile Atlas debug window.
+- Development
+  - Expanded Tracy CPU/GPU profiling zones, tile/selection/stroke plots, split `Update`/`Render` frame marks, and a
+    benchmark/Tracy capture script.
+  - Added CLI benchmark flags (`--benchmark`, `--benchmark-exit`, `--benchmark-out`, `--benchmark-wait-tracy`) with
+    optional JSON output alongside `benchmarks.csv`, and made `TRACY_ENABLE` a configurable CMake option.
+  - Expanded `debug.benchmark` with **Selection** (rect, lasso, add, subtract, intersect, exclude, transform, color
+    adjust, levels, delete, clear), **Layers** (new, folder, opacity sweep, blend, hide/show, lock/unlock, move,
+    merge, delete), **History** (undo/redo), and **Edit** (copy, cut, paste) phases, with `benchmark.<action>` Tracy
+    zones and start/end timeline messages.
+  - Added a benchmark progress window (phase steps, progress bar, live timings, cancel button, and 30 s stall
+    watchdog) and a completion modal dialog.
+  - Added file logging to `log.txt` next to the executable alongside the MSVC debug sink.
+  - Added local `scripts/run_perf.ps1` (captures timestamped
+    `YYYY-MM-DD-HH-mm-ss-midori-v<version>-msvc-x64-<config>.tracy` traces via `tracy-capture`) and
+    `scripts/compare_perf.py`.
+
+### Changed
+
+- Performance & Scheduling
+  - Split `AppUpdate` and `AppRender`, paced `AppUpdate` to frame-ready boundaries, split Compute and Graphics command
+    lists in `Submit()` so GPU stroke/composite work overlaps CPU UI layout, and deferred swapchain `ResizeBuffers`
+    until `WM_EXITSIZEMOVE`.
+  - Replaced atlas eviction map scans with sparse bitsets, moved stroke tile tracking to 8×8 Morton chunks, made
+    `TilePoolCreate` non-blocking via background prefetch, added 8×8 chunk culling with a shared solid-selection tile,
+    and moved transform tile updates to per-render.
+  - Optimized `TilesMarkVisible`, `TileCompositesSchedule`, `TileDrawn` and `PageTableFill` to eliminate per-tile
+    hash-map lookups and clean-tile composite sorting.
+- Painting & UI
+  - Default lasso fill and erase tools now use a flow of `1.0`, always show marching ants while drawing, and allow
+    holding the eyedropper modifier on any layer paint tool.
+  - Less invasive tab layout and refined tablet pen packet handling.
+- Development
+  - Standardized Windows builds on MSVC (`build/` output directory) and removed Clang build presets.
+
+### Fixed
+
+- Selection & Painting
+  - Fixed self-overlapping lasso fill/erase paths and removed the gray artifact line between marching-ant dashes.
+  - Fixed stale viewport / transform micro-desyncs during fast panning or large transforms, and fixed small rectangle
+    selections spawning uninitialized tiles.
+- History
+  - Undoing back to the file's last saved state now clears the modified flag.
+- Performance & Export
+  - Fixed `GraphicsTileAtlasPending` and `GraphicsSelectionAtlasPending` staying `true` after a background prefetch
+    completed without being consumed, which stalled `AppBusy` and `debug.benchmark`.
+  - Fixed PNG export stalling on un-composited tiles by running `ExportUpdate` after `TilesMarkVisible` (which cleared
+    `canvas.compositeWants`) in `AppRender`.
+- Development & Profiling
+  - Fixed Tracy `FrameMark` and `Update`/`Render` frame marks so default, `Update`, and `Render` frames are all
+    recorded accurately instead of gating `FrameMark` on pending Win32 messages.
+  - Fixed `debug.benchmark` skipping the selection phase (now creates the selection layer via `LayerSelectionTake`),
+    colliding on a stale temp `.mori` file during save, computing zoom before `AppLayoutUpdate` on reopen, resetting
+    the undo timer between steps, and clearing history on oversized selection edits.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added
