@@ -337,6 +337,8 @@ struct HistoryState {
     std::vector<Layer> orders;
     std::vector<HistoryRecord> records;
     std::uint32_t current{};
+    // `current` as of the last save (or open/new); -1 when the saved state is no longer reachable via undo/redo.
+    std::int32_t savedCurrent{};
     std::uint32_t pendingFrame{}; // gAppState.frame when `pending` last left 0 or a step was applied
     std::int32_t pending{};       // steps asked for and not applied yet: negative undoes, positive redoes
 };

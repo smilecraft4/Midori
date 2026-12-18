@@ -126,6 +126,18 @@ struct TransformBox {
     CanvasView view;
 };
 
+// A live hue/saturation/contrast (ColorTweak) or Bezier curve levels (Levels) adjustment on the active layer's
+// selection, a ColorAdjust stroke while it lasts.
+struct ColorAdjustState {
+    std::array<std::uint32_t, 256> histLuma{};
+    std::array<std::uint32_t, 256> histR{};
+    std::array<std::uint32_t, 256> histG{};
+    std::array<std::uint32_t, 256> histB{};
+    std::array<std::uint32_t, 256> histA{};
+    ColorAdjustMode mode{ColorAdjustMode::ColorTweak};
+    bool wasModified{}; // the canvas's before the adjustment, put back when canceled
+};
+
 // An image pasted into a new layer: uploaded a tile per free upload slot over the updates, then selected, then
 // transformed. See PasteUpdate.
 struct PasteState {
@@ -322,6 +334,7 @@ struct AppState {
     std::array<BrushOutlineState, kWindowMax> brushOutlines; // indexed by window
     StrokeState stroke;
     TransformState transform;
+    ColorAdjustState colorAdjust;
     PasteState paste;
     CopyState copy;
     TagDragState tagDrag;
@@ -448,8 +461,8 @@ void AppExportZoneNew(Window window, bool fromSelection = false) noexcept;
 [[nodiscard]] RulerSnap AppRulerSnapForView(CanvasView view, double x, double y,
                                             std::uint32_t lockedId = 0) noexcept;
 
-// A left drag picks a color rather than paints or selects: the current tool is a Color tool, or a brush in paint mode
-// (a Layer tool's path, not erasing) while a tool.eyedropper binding is held.
+// A left drag picks a color rather than paints or selects: the current tool is a Color tool, or a Layer tool in paint
+// mode (not erasing) while a tool.eyedropper binding is held.
 [[nodiscard]] bool AppEyedropperActive() noexcept;
 
 // Why `action` with `arg` would do nothing in `window` right now, Text::Count_ when it would run. The search and the
@@ -468,5 +481,11 @@ void AppExportZoneNew(Window window, bool fromSelection = false) noexcept;
 void AppTransformEnd(bool apply) noexcept;
 [[nodiscard]] bool AppTransforming() noexcept;
 [[nodiscard]] std::optional<TransformBox> AppTransformBox(Window window) noexcept;
+
+// Adjusts hue/saturation/contrast (ColorTweak) or levels via Bezier curve (Levels) of the active layer's pixels inside
+// the selection, with live GPU preview, until applied as one undo step or canceled.
+[[nodiscard]] Result<void> AppColorAdjustMode(Window window, ColorAdjustMode mode) noexcept;
+void AppColorAdjustEnd(bool apply) noexcept;
+[[nodiscard]] bool AppColorAdjusting() noexcept;
 
 } // namespace Midori

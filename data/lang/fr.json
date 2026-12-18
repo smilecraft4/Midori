@@ -417,5 +417,17 @@
     "ruler.symmetryToggle": "Activer ou désactiver les axes de symétrie sur le canevas",
     "ruler.delete": "Supprimer une règle, ou les règles sélectionnées si id vaut 0",
     "ruler.clear": "Supprimer toutes les règles du canevas",
-    "ruler.toggleEnabled": "Activer ou désactiver l'aimantation d'une règle"
+    "ruler.toggleEnabled": "Activer ou désactiver l'aimantation d'une règle",
+    "colorAdjust": "Réglage des couleurs",
+    "colorAdjustHue": "Teinte",
+    "colorAdjustSaturation": "Saturation",
+    "colorAdjustLightness": "Luminosité",
+    "colorAdjustContrast": "Contraste",
+    "colorAdjustLevels": "Niveaux",
+    "colorAdjustChannels": "Canaux",
+    "colorAdjustLevelsTip": "Cliquer pour ajouter un point, glisser pour modeler la courbe, clic droit sur un point pour le supprimer.",
+    "colorAdjustApply": "Appliquer",
+    "colorAdjustCancel": "Annuler",
+    "selection.colorAdjust": "Ajuster la teinte, la saturation et le contraste des pixels sélectionnés",
+    "selection.levels": "Ajuster les niveaux avec une courbe de Bézier et un histogramme sur les pixels sélectionnés"
 }

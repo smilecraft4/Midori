@@ -1711,6 +1711,87 @@ void TagsOverlay(const CanvasViewState* view, const WindowState& windowState, co
                           drag.shape == ToolShape::Lasso ? ImDrawFlags_Closed : ImDrawFlags_None);
 }
 
+// Draws a crisp 1px alternating black/white 8px-period marching ants outline around a closed screen-space polygon.
+void DrawMarchingAntsPolygon(ImDrawList* drawList, std::span<const ImVec2> pts, std::uint8_t dash) noexcept {
+    if (pts.size() < 2) {
+        return;
+    }
+    constexpr float kPeriod = 8.0f;
+    constexpr float kDash = 4.0f;
+    const float phase = static_cast<float>(dash & 7u);
+    const std::size_t edgeCount = pts.size() >= 3 ? pts.size() : 1;
+    float accum = 0.0f;
+    for (std::size_t i = 0; i < edgeCount; ++i) {
+        const ImVec2 a = pts[i];
+        const ImVec2 b = pts[(i + 1) % pts.size()];
+        const float dx = b.x - a.x;
+        const float dy = b.y - a.y;
+        const float len = std::hypot(dx, dy);
+        if (len <= 1e-4f) {
+            continue;
+        }
+        const float invLen = 1.0f / len;
+        float pos = 0.0f;
+        while (pos < len) {
+            const float cycle = std::fmod(accum + pos + phase, kPeriod);
+            const bool white = cycle < kDash;
+            const float step = std::min(len - pos, (white ? kDash : kPeriod) - cycle);
+            if (step > 0.0f) {
+                const float t0 = pos * invLen;
+                const float t1 = (pos + step) * invLen;
+                drawList->AddLine(ImVec2(a.x + (dx * t0), a.y + (dy * t0)), ImVec2(a.x + (dx * t1), a.y + (dy * t1)),
+                                  white ? IM_COL32(255, 255, 255, 255) : IM_COL32(0, 0, 0, 255), 1.0f);
+            }
+            pos += std::max(step, 0.5f);
+        }
+        accum += len;
+    }
+}
+
+// Marching ants outline for non-selection lasso tools (Paint Lasso, Erase Lasso, Tag Lasso), including mirrored/rotated
+// symmetry contours. Select Lasso already renders pixel-exact marching ants in tile.ps.hlsl. Behind the UI windows.
+void LassoOverlay(const CanvasViewState* view, const WindowState& windowState) noexcept {
+    ImDrawList* drawList = ImGui::GetBackgroundDrawList();
+    const float dpi = windowState.dpiScale;
+    const std::uint8_t dash = gAppState.selectionDash;
+
+    const StrokeState& stroke = gAppState.stroke;
+    if (stroke.canvas == view->canvas && !stroke.ended && stroke.shape == StrokeShape::FillLasso) {
+        constexpr std::size_t kFirstVertex = 1;
+        if (stroke.dabs.size() > kFirstVertex + 1) {
+            const double originX = static_cast<double>(stroke.origin.x) * kTileSize;
+            const double originY = static_cast<double>(stroke.origin.y) * kTileSize;
+            std::vector<ImVec2> contour;
+            std::size_t start = kFirstVertex;
+            while (start < stroke.dabs.size()) {
+                std::size_t end = start + 1;
+                while (end < stroke.dabs.size() && stroke.dabs[end].radius <= 0.5f) {
+                    ++end;
+                }
+                contour.clear();
+                contour.reserve(end - start);
+                for (std::size_t i = start; i < end; ++i) {
+                    contour.push_back(
+                        CanvasToScreen(*view, dpi, originX + stroke.dabs[i].x, originY + stroke.dabs[i].y));
+                }
+                DrawMarchingAntsPolygon(drawList, contour, dash);
+                start = end;
+            }
+        }
+    }
+
+    const TagDragState& drag = gAppState.tagDrag;
+    if (drag.view != kCanvasViewInvalid && drag.shape == ToolShape::Lasso
+        && gAppState.canvasViews[drag.view].canvas == view->canvas && drag.points.size() >= 2) {
+        std::vector<ImVec2> pts;
+        pts.reserve(drag.points.size());
+        for (const TagPoint pt : drag.points) {
+            pts.push_back(CanvasToScreen(*view, dpi, pt.x, pt.y));
+        }
+        DrawMarchingAntsPolygon(drawList, pts, dash);
+    }
+}
+
 // Document-like frames and labels for every export zone of `view`'s canvas, plus resize handles on selected zones
 // while an ExportZone tool is active and the preview box while creating one. Behind the UI windows.
 void ExportZonesOverlay(const CanvasViewState* view, const WindowState& windowState,
@@ -2383,7 +2464,8 @@ void StatisticsWindow(Window window) noexcept {
         if (stroke.canvas == kCanvasInvalid) {
             row("Stroke", "none");
         } else {
-            constexpr std::array kShapes = {"brush", "rect", "lasso", "transform"};
+            constexpr std::array kShapes = {"brush",     "rect",       "lasso",      "transform",
+                                            "fill rect", "fill lasso", "color adjust"};
             const auto pending = std::ranges::count_if(stroke.tiles, StrokeTilePending);
             row("Stroke", "%s on canvas %u%s", kShapes[std::to_underlying(stroke.shape)], stroke.canvas,
                 stroke.ended ? ", ended" : "");
@@ -3605,6 +3687,262 @@ void PanesDraw(Window window, const WindowState& windowState) noexcept {
     ImGui::PopStyleVar(2);
 }
 
+// Floating live-preview Color Adjust window (Hue / Saturation / Contrast, Ctrl+U) operating on the active selection.
+void ColorAdjustWindow(Window window) noexcept {
+    if (!AppColorAdjusting() || gAppState.colorAdjust.mode != ColorAdjustMode::ColorTweak) {
+        return;
+    }
+    const StrokeState& stroke = gAppState.stroke;
+    if (stroke.view == kCanvasViewInvalid || gAppState.canvasViews[stroke.view].window != window) {
+        return;
+    }
+    ZoneScopedN("ColorAdjustWindow");
+    ImGui::SetNextWindowSize(ImVec2(300.0f, 0.0f), ImGuiCond_FirstUseEver);
+    bool open = true;
+    if (ImGui::Begin(TextLabel(Text::ColorAdjust), &open, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ColorAdjustParams params = stroke.colorAdjust;
+        bool changed = false;
+
+        changed |= ImGui::SliderFloat(TextLabel(Text::ColorAdjustHue), &params.hue, -180.0f, 180.0f, "%.1f\xC2\xB0",
+                                      ImGuiSliderFlags_AlwaysClamp);
+        float satPct = params.saturation * 100.0f;
+        if (ImGui::SliderFloat(TextLabel(Text::ColorAdjustSaturation), &satPct, -100.0f, 100.0f, "%.0f%%",
+                               ImGuiSliderFlags_AlwaysClamp)) {
+            params.saturation = satPct / 100.0f;
+            changed = true;
+        }
+        float lightPct = params.lightness * 100.0f;
+        if (ImGui::SliderFloat(TextLabel(Text::ColorAdjustLightness), &lightPct, -100.0f, 100.0f, "%.0f%%",
+                               ImGuiSliderFlags_AlwaysClamp)) {
+            params.lightness = lightPct / 100.0f;
+            changed = true;
+        }
+        float contrastPct = params.contrast * 100.0f;
+        if (ImGui::SliderFloat(TextLabel(Text::ColorAdjustContrast), &contrastPct, -100.0f, 100.0f, "%.0f%%",
+                               ImGuiSliderFlags_AlwaysClamp)) {
+            params.contrast = contrastPct / 100.0f;
+            changed = true;
+        }
+
+        if (changed) {
+            StrokeColorAdjustTo(params);
+        }
+
+        ImGui::Separator();
+        if (ImGui::Button(TextLabel(Text::Reset))) {
+            StrokeColorAdjustTo(ColorAdjustParams{.mode = ColorAdjustMode::ColorTweak});
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(TextLabel(Text::ColorAdjustCancel))) {
+            ActionRequestPush(window, ActionId::TransformCancel);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(TextLabel(Text::ColorAdjustApply))) {
+            ActionRequestPush(window, ActionId::TransformApply);
+        }
+    }
+    ImGui::End();
+    if (!open) {
+        ActionRequestPush(window, ActionId::TransformCancel);
+    }
+}
+
+// Floating live-preview Levels / Histogram / Bezier Curve window (Ctrl+L) operating on the active selection.
+void LevelsWindow(Window window) noexcept {
+    if (!AppColorAdjusting() || gAppState.colorAdjust.mode != ColorAdjustMode::Levels) {
+        return;
+    }
+    const StrokeState& stroke = gAppState.stroke;
+    if (stroke.view == kCanvasViewInvalid || gAppState.canvasViews[stroke.view].window != window) {
+        return;
+    }
+    ZoneScopedN("LevelsWindow");
+    bool open = true;
+    if (ImGui::Begin(TextLabel(Text::ColorAdjustLevels), &open, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ColorAdjustParams params = stroke.colorAdjust;
+        bool changed = false;
+
+        // Channel toggles: R, G, B on by default, A off by default.
+        ImGui::TextUnformatted(TextGet(Text::ColorAdjustChannels));
+        ImGui::SameLine();
+        const auto channelToggle = [&](const char* label, std::uint8_t bit, ImVec4 color) {
+            bool on = (params.channels & bit) != 0;
+            ImGui::PushStyleColor(ImGuiCol_CheckMark, color);
+            if (ImGui::Checkbox(label, &on)) {
+                params.channels = on ? static_cast<std::uint8_t>(params.channels | bit)
+                                     : static_cast<std::uint8_t>(params.channels & ~bit);
+                changed = true;
+            }
+            ImGui::PopStyleColor();
+        };
+        channelToggle("R##chR", kColorChannelR, ImVec4(1.0f, 0.35f, 0.35f, 1.0f));
+        ImGui::SameLine();
+        channelToggle("G##chG", kColorChannelG, ImVec4(0.35f, 0.95f, 0.45f, 1.0f));
+        ImGui::SameLine();
+        channelToggle("B##chB", kColorChannelB, ImVec4(0.40f, 0.65f, 1.0f, 1.0f));
+        ImGui::SameLine();
+        channelToggle("A##chA", kColorChannelA, ImVec4(0.90f, 0.90f, 0.90f, 1.0f));
+
+        // Interactive Histogram + Bezier Curve editor.
+        constexpr float kGap = 0.01f;
+        const float side = ImGui::GetFontSize() * 14.0f;
+        ImGui::InvisibleButton("##levelsCurve", ImVec2(side, side));
+        const ImVec2 min = ImGui::GetItemRectMin();
+        const ImVec2 max = ImGui::GetItemRectMax();
+        const ImVec2 mouse = ImGui::GetIO().MousePos;
+        const CurvePoint at{
+            .x = std::clamp((mouse.x - min.x) / side, 0.0f, 1.0f),
+            .y = std::clamp((max.y - mouse.y) / side, 0.0f, 1.0f),
+        };
+        int hovered = -1;
+        float nearest = ImGui::GetFontSize() * 0.65f;
+        for (std::uint32_t i = 0; i < params.curve.count; ++i) {
+            const float dist = std::hypot(min.x + (params.curve.points[i].x * side) - mouse.x,
+                                          max.y - (params.curve.points[i].y * side) - mouse.y);
+            if (dist < nearest) {
+                nearest = dist;
+                hovered = static_cast<int>(i);
+            }
+        }
+        ImGuiStorage* storage = ImGui::GetStateStorage();
+        const ImGuiID draggingId = ImGui::GetID("##levelsDragging");
+        int dragging = storage->GetInt(draggingId, -1);
+        if (ImGui::IsItemActivated()) {
+            dragging = hovered;
+            if (dragging < 0 && params.curve.count < kCurvePointsMax) {
+                std::uint32_t next = 1;
+                while (next < params.curve.count - 1 && params.curve.points[next].x < at.x) {
+                    ++next;
+                }
+                if (at.x > params.curve.points[next - 1].x + kGap && at.x < params.curve.points[next].x - kGap) {
+                    std::copy_backward(params.curve.points.begin() + next,
+                                       params.curve.points.begin() + params.curve.count,
+                                       params.curve.points.begin() + params.curve.count + 1);
+                    params.curve.points[next] = at;
+                    ++params.curve.count;
+                    dragging = static_cast<int>(next);
+                    changed = true;
+                }
+            }
+        }
+        if (ImGui::IsItemActive() && dragging >= 0 && static_cast<std::uint32_t>(dragging) < params.curve.count) {
+            const auto i = static_cast<std::uint32_t>(dragging);
+            CurvePoint& pt = params.curve.points[i];
+            const float nextY = at.y;
+            const float nextX = (i == 0)                       ? 0.0f
+                              : (i == params.curve.count - 1)  ? 1.0f
+                                                               : std::clamp(at.x, params.curve.points[i - 1].x + kGap,
+                                                                            params.curve.points[i + 1].x - kGap);
+            if (pt.x != nextX || pt.y != nextY) {
+                pt.x = nextX;
+                pt.y = nextY;
+                changed = true;
+            }
+        } else {
+            dragging = -1;
+        }
+        if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Right) && hovered > 0
+            && hovered < static_cast<int>(params.curve.count) - 1) {
+            std::copy(params.curve.points.begin() + hovered + 1, params.curve.points.begin() + params.curve.count,
+                      params.curve.points.begin() + hovered);
+            --params.curve.count;
+            dragging = -1;
+            changed = true;
+        }
+        storage->SetInt(draggingId, dragging);
+
+        // Draw background, grid, diagonal guide, histogram, curve, and control points.
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        draw->AddRectFilled(min, max, ImGui::GetColorU32(ImGuiCol_FrameBg), ImGui::GetStyle().FrameRounding);
+        for (int i = 1; i < 4; ++i) {
+            const float t = static_cast<float>(i) / 4.0f;
+            draw->AddLine(ImVec2(min.x + (t * side), min.y), ImVec2(min.x + (t * side), max.y),
+                          ImGui::GetColorU32(ImGuiCol_Border));
+            draw->AddLine(ImVec2(min.x, min.y + (t * side)), ImVec2(max.x, min.y + (t * side)),
+                          ImGui::GetColorU32(ImGuiCol_Border));
+        }
+        draw->AddLine(ImVec2(min.x, max.y), ImVec2(max.x, min.y), IM_COL32(255, 255, 255, 35), 1.0f);
+
+        const auto drawHist = [&](const std::array<std::uint32_t, 256>& bins, ImU32 color) {
+            const std::uint32_t peak = *std::ranges::max_element(bins);
+            if (peak == 0) {
+                return;
+            }
+            const float invPeak = 1.0f / static_cast<float>(peak);
+            const float binW = side / 256.0f;
+            for (std::size_t b = 0; b < 256; ++b) {
+                if (bins[b] == 0) {
+                    continue;
+                }
+                const float h = std::sqrt(static_cast<float>(bins[b]) * invPeak) * (side * 0.92f);
+                const float x0 = min.x + (static_cast<float>(b) * binW);
+                draw->AddRectFilled(ImVec2(x0, max.y - h), ImVec2(x0 + std::max(binW, 1.0f), max.y), color);
+            }
+        };
+        const ColorAdjustState& ca = gAppState.colorAdjust;
+        if (params.channels == kColorChannelsRgb) {
+            drawHist(ca.histLuma, IM_COL32(210, 215, 225, 95));
+        } else {
+            if ((params.channels & kColorChannelR) != 0) {
+                drawHist(ca.histR, IM_COL32(235, 70, 70, 95));
+            }
+            if ((params.channels & kColorChannelG) != 0) {
+                drawHist(ca.histG, IM_COL32(70, 220, 95, 95));
+            }
+            if ((params.channels & kColorChannelB) != 0) {
+                drawHist(ca.histB, IM_COL32(80, 145, 245, 95));
+            }
+            if ((params.channels & kColorChannelA) != 0) {
+                drawHist(ca.histA, IM_COL32(225, 225, 225, 85));
+            }
+        }
+
+        constexpr int kSegments = 64;
+        std::array<ImVec2, kSegments + 1> line{};
+        for (int i = 0; i <= kSegments; ++i) {
+            const float x = static_cast<float>(i) / static_cast<float>(kSegments);
+            line[static_cast<std::size_t>(i)] =
+                ImVec2(min.x + (x * side), max.y - (CurveEval(params.curve, x) * side));
+        }
+        draw->AddPolyline(line.data(), static_cast<int>(line.size()), ImGui::GetColorU32(ImGuiCol_PlotLines),
+                          std::max(1.5f, ImGui::GetFontSize() / 9.0f), ImDrawFlags_None);
+        for (std::uint32_t i = 0; i < params.curve.count; ++i) {
+            const ImVec2 center(min.x + (params.curve.points[i].x * side),
+                                max.y - (params.curve.points[i].y * side));
+            const float r = ImGui::GetFontSize() * (static_cast<int>(i) == hovered || static_cast<int>(i) == dragging
+                                                        ? 0.32f
+                                                        : 0.25f);
+            draw->AddCircleFilled(center, r, IM_COL32_WHITE);
+            draw->AddCircle(center, r, ImGui::GetColorU32(ImGuiCol_SliderGrabActive), 0, 1.5f);
+        }
+
+        ImGui::PushTextWrapPos(side);
+        ImGui::TextDisabled("%s", TextGet(Text::ColorAdjustLevelsTip));
+        ImGui::PopTextWrapPos();
+
+        if (changed) {
+            StrokeColorAdjustTo(params);
+        }
+
+        ImGui::Separator();
+        if (ImGui::Button(TextLabel(Text::Reset))) {
+            StrokeColorAdjustTo(ColorAdjustParams{.mode = ColorAdjustMode::Levels, .channels = params.channels});
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(TextLabel(Text::ColorAdjustCancel))) {
+            ActionRequestPush(window, ActionId::TransformCancel);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(TextLabel(Text::ColorAdjustApply))) {
+            ActionRequestPush(window, ActionId::TransformApply);
+        }
+    }
+    ImGui::End();
+    if (!open) {
+        ActionRequestPush(window, ActionId::TransformCancel);
+    }
+}
+
 void UiWindowFrame(Window window, Viewport* viewport, Color::Srgb* backgroundColor, ToolsState& tools) noexcept {
     ZoneScopedN("UiWindowFrame");
     MIDORI_ASSERT(window < kWindowMax && gUiState.contexts[window], "UiWindowFrame: no context for window {}", window);
@@ -3642,6 +3980,7 @@ void UiWindowFrame(Window window, Viewport* viewport, Color::Srgb* backgroundCol
                                  true);
         TagsOverlay(&shown, *state, tools);
         RulersOverlay(&shown, *state, tools);
+        LassoOverlay(&shown, *state);
         if (!gUiState.hidden[window]) {
             ExportZonesOverlay(&shown, *state, tools);
         }
@@ -3700,6 +4039,9 @@ void UiWindowFrame(Window window, Viewport* viewport, Color::Srgb* backgroundCol
             MenuAction(window, Text::Cut, ActionId::EditCut);
             MenuAction(window, Text::Copy, ActionId::EditCopy);
             MenuAction(window, Text::Paste, ActionId::EditPaste);
+            ImGui::Separator();
+            MenuAction(window, Text::ColorAdjust, ActionId::SelectionColorAdjust);
+            MenuAction(window, Text::ColorAdjustLevels, ActionId::SelectionLevels);
             ImGui::Separator();
             MenuAction(window, Text::SettingsMenu, ActionId::PanelSettings, gUiState.settingsShown[window]);
             ImGui::EndMenu();
@@ -3814,6 +4156,8 @@ void UiWindowFrame(Window window, Viewport* viewport, Color::Srgb* backgroundCol
     if (gUiState.helpShown[window]) {
         HelpWindow(window, tools);
     }
+    ColorAdjustWindow(window);
+    LevelsWindow(window);
     BrushAdjustOverlay(window, *state, tools);
     ImGui::Render();
     UiPreferences& preferences = gUiState.preferences;

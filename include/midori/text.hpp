@@ -325,6 +325,16 @@ enum struct Text : std::uint16_t {
     GestureRulerAngleSnap,
     ReasonNoRuler,
     ReasonNoRulerSelected,
+    ColorAdjust,
+    ColorAdjustHue,
+    ColorAdjustSaturation,
+    ColorAdjustLightness,
+    ColorAdjustContrast,
+    ColorAdjustLevels,
+    ColorAdjustChannels,
+    ColorAdjustLevelsTip,
+    ColorAdjustApply,
+    ColorAdjustCancel,
     Count_,
 };
 
@@ -676,6 +686,17 @@ constexpr std::array<TextInfo, std::to_underlying(Text::Count_)> kTexts = {{
     {.key = "gestureRulerAngleSnap", .english = "Snap angle to 15-degree steps"},
     {.key = "reasonNoRuler", .english = "No such ruler"},
     {.key = "reasonNoRulerSelected", .english = "No ruler selected"},
+    {.key = "colorAdjust", .english = "Color adjust"},
+    {.key = "colorAdjustHue", .english = "Hue"},
+    {.key = "colorAdjustSaturation", .english = "Saturation"},
+    {.key = "colorAdjustLightness", .english = "Lightness"},
+    {.key = "colorAdjustContrast", .english = "Contrast"},
+    {.key = "colorAdjustLevels", .english = "Levels"},
+    {.key = "colorAdjustChannels", .english = "Channels"},
+    {.key = "colorAdjustLevelsTip",
+     .english = "Click to add a point, drag to shape the curve, right-click a point to remove it."},
+    {.key = "colorAdjustApply", .english = "Apply"},
+    {.key = "colorAdjustCancel", .english = "Cancel"},
 }};
 
 struct LanguageInfo {

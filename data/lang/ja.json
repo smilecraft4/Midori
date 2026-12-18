@@ -417,5 +417,17 @@
     "ruler.symmetryToggle": "キャンバス上の対称軸を切り替え",
     "ruler.delete": "定規を削除(idが0の場合は選択中の定規を削除)",
     "ruler.clear": "キャンバス上のすべての定規を削除",
-    "ruler.toggleEnabled": "定規のスナップ有効/無効を切り替え"
+    "ruler.toggleEnabled": "定規のスナップ有効/無効を切り替え",
+    "colorAdjust": "色調補正",
+    "colorAdjustHue": "色相",
+    "colorAdjustSaturation": "彩度",
+    "colorAdjustLightness": "明度",
+    "colorAdjustContrast": "コントラスト",
+    "colorAdjustLevels": "レベル補正",
+    "colorAdjustChannels": "チャンネル",
+    "colorAdjustLevelsTip": "クリックで点を追加、ドラッグでカーブを調整、右クリックで点を削除します。",
+    "colorAdjustApply": "適用",
+    "colorAdjustCancel": "キャンセル",
+    "selection.colorAdjust": "選択範囲内の色相・彩度・コントラストを補正",
+    "selection.levels": "選択範囲内をベジェカーブとヒストグラムでレベル補正"
 }

@@ -51,6 +51,9 @@ void HistoryRedoDrop(HistoryState& history) noexcept {
     history.orders.resize(first.firstOrder);
     history.records.resize(history.current);
     history.pending = std::min(history.pending, 0);
+    if (history.savedCurrent > static_cast<std::int32_t>(history.current)) {
+        history.savedCurrent = -1;
+    }
 }
 
 // Deleted layers no record can bring back lose their tiles; the next save deletes them from the file and frees their
@@ -130,6 +133,11 @@ void HistoryLayersPurge(CanvasState& canvas) noexcept {
         record.firstOrder -= dropOrders;
     }
     history.current -= std::min(history.current, static_cast<std::uint32_t>(count));
+    if (history.savedCurrent >= 0) {
+        history.savedCurrent = history.savedCurrent < static_cast<std::int32_t>(count)
+                                 ? -1
+                                 : history.savedCurrent - static_cast<std::int32_t>(count);
+    }
     history.pending = std::clamp(history.pending, -static_cast<std::int32_t>(history.current),
                                  static_cast<std::int32_t>(history.records.size() - history.current));
     HistoryLayersPurge(*oldest);
@@ -280,6 +288,8 @@ void HistoryUpdate(Canvas canvas) noexcept {
     if (record.layerCount != 0 || record.orderBeforeCount != 0) {
         HistoryLayersApply(state, record, undo);
         history.current = undo ? history.current - 1 : history.current + 1;
+        state.modified =
+            history.savedCurrent < 0 || static_cast<std::int32_t>(history.current) != history.savedCurrent;
         history.pending += undo ? 1 : -1;
         history.pendingFrame = gAppState.frame;
         return;
@@ -379,8 +389,8 @@ void HistoryUpdate(Canvas canvas) noexcept {
     if (record.selection) {
         state.selectionBounds = undo ? record.selectionBefore : record.selectionAfter;
     }
-    state.modified = true;
     history.current = undo ? history.current - 1 : history.current + 1;
+    state.modified = history.savedCurrent < 0 || static_cast<std::int32_t>(history.current) != history.savedCurrent;
     history.pending += undo ? 1 : -1;
     history.pendingFrame = gAppState.frame;
 }

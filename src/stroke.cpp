@@ -626,25 +626,27 @@ void StrokeBegin(const StrokeBeginInfo& beginInfo) noexcept {
     stroke.blendMode = beginInfo.blendMode;
     stroke.shape = beginInfo.shape;
     stroke.transform = {};
+    stroke.colorAdjust = {};
     stroke.ended = false;
     stroke.discard = false;
     const CanvasState& canvas = gAppState.canvases[stroke.canvas];
     stroke.selectionBefore = canvas.selectionBounds;
     stroke.symmetries.clear();
     stroke.polygon.clear();
-    if (stroke.shape != StrokeShape::Transform && canvas.symmetryEnabled) {
+    if (stroke.shape != StrokeShape::Transform && stroke.shape != StrokeShape::ColorAdjust && canvas.symmetryEnabled) {
         RulerSymmetryCollect(canvas.rulers, stroke.symmetries);
     }
-    if (stroke.shape == StrokeShape::Transform) {
+    if (stroke.shape == StrokeShape::Transform || stroke.shape == StrokeShape::ColorAdjust) {
         const SelectionBounds& source = stroke.selectionBefore;
         const auto tileOf = [](double pos) {
             return static_cast<TileAxis>(std::floor(pos / kTileSize));
         };
+        const bool includeSelection = stroke.shape == StrokeShape::Transform;
         std::vector<TileKey> lifted;
         for (const TileState& tile : canvas.tiles) {
             const Layer layer = TileKeyLayer(tile.key);
             const TileGridPos gridPos = TileKeyGridPos(tile.key);
-            if ((layer == stroke.layer || layer == canvas.selection) && TileKeyMip(tile.key) == 0
+            if ((layer == stroke.layer || (includeSelection && layer == canvas.selection)) && TileKeyMip(tile.key) == 0
                 && gridPos.x >= tileOf(source.minX) && gridPos.x <= tileOf(source.maxX)
                 && gridPos.y >= tileOf(source.minY) && gridPos.y <= tileOf(source.maxY)) {
                 lifted.push_back(tile.key);
@@ -773,6 +775,31 @@ void StrokeTransformTo(const StrokeTransform& transform) noexcept {
     TransformTouch(stroke, stroke.transform);
     stroke.transform = transform;
     TransformTouch(stroke, stroke.transform);
+}
+
+void StrokeColorAdjustTo(const ColorAdjustParams& params) noexcept {
+    ZoneScopedN("StrokeColorAdjustTo");
+    StrokeState& stroke = gAppState.stroke;
+    MIDORI_ASSERT(stroke.canvas != kCanvasInvalid && !stroke.ended && stroke.shape == StrokeShape::ColorAdjust,
+                  "no color adjust in progress");
+    stroke.colorAdjust = params;
+    if (params.mode == ColorAdjustMode::Levels) {
+        CurveBake(params.curve, std::span<float, kCurveSamples>(stroke.curves.data(), kCurveSamples));
+    }
+    CanvasState& canvas = gAppState.canvases[stroke.canvas];
+    for (StrokeTile& tile : stroke.tiles) {
+        tile.dirtyMinX = 0;
+        tile.dirtyMinY = 0;
+        tile.dirtyMaxX = kTileSize;
+        tile.dirtyMaxY = kTileSize;
+        if (tile.cell != kTileAtlasCellInvalid) {
+            if (const auto found = canvas.tileIndices.find(tile.key); found != canvas.tileIndices.end()) {
+                ++canvas.tiles[found->second].edits;
+                LayerCompositesTouch(canvas, tile.key);
+            }
+        }
+    }
+    canvas.modified = true;
 }
 
 void StrokeEnd() noexcept {

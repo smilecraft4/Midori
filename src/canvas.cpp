@@ -612,6 +612,7 @@ void CanvasMarkSaved(CanvasState& canvas) noexcept {
         }
     }
     canvas.modified = false;
+    canvas.history.savedCurrent = static_cast<std::int32_t>(canvas.history.current);
 }
 
 [[nodiscard]] Result<Canvas> CanvasSlotTake() noexcept {

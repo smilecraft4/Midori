@@ -106,8 +106,44 @@ float RectMask(StrokeDab dab, float2 pos) {
     return cover.x * cover.y;
 }
 
+// Nonzero winding number of `pos` against the closed contour dabs[start, end).
+int ContourWinding(float2 pos, uint start, uint end) {
+    int winding = 0;
+    float2 a = dabs[end - 1].pos;
+    for (uint i = start; i < end; ++i) {
+        const float2 b = dabs[i].pos;
+        const float2 ab = b - a;
+        const float side = ab.x * (pos.y - a.y) - (pos.x - a.x) * ab.y;
+        if (a.y <= pos.y) {
+            if (b.y > pos.y && side > 0.0) {
+                ++winding;
+            }
+        } else if (b.y <= pos.y && side < 0.0) {
+            --winding;
+        }
+        a = b;
+    }
+    return winding;
+}
+
+// True when the nearest point `q` on edge `ab` lies on an interior self-overlapping edge (both sides have nonzero
+// winding) rather than a true outer boundary of the filled contour.
+bool IsInteriorEdge(float2 pos, float2 q, float2 ab, uint start, uint end) {
+    const float2 delta = q - pos;
+    const float dist = length(delta);
+    if (dist > 1e-4) {
+        return ContourWinding(q + (delta / dist) * 0.25, start, end) != 0;
+    }
+    const float len = length(ab);
+    if (len <= 1e-6) {
+        return true;
+    }
+    const float2 n = float2(-ab.y, ab.x) / len;
+    return ContourWinding(q + n * 0.25, start, end) != 0 && ContourWinding(q - n * 0.25, start, end) != 0;
+}
+
 // One or more closed polygons in dabs[0, dabEnd), where a vertex with radius > 0.5 starts a new contour: inside by the
-// nonzero winding rule, its edge antialiased by the distance to it.
+// nonzero winding rule, its outer boundary antialiased by the distance to it (ignoring interior self-overlap edges).
 float LassoMask(float2 pos) {
     if (dabEnd < 3) {
         return 0.0;
@@ -121,7 +157,9 @@ float LassoMask(float2 pos) {
         }
         if (end - start >= 3) {
             int winding = 0;
-            float dist = 1e30;
+            float best = 1e30;
+            float2 bestQ = pos;
+            float2 bestAb = float2(1.0, 0.0);
             float2 a = dabs[end - 1].pos;
             for (uint i = start; i < end; ++i) {
                 const float2 b = dabs[i].pos;
@@ -135,8 +173,34 @@ float LassoMask(float2 pos) {
                     --winding;
                 }
                 const float t = saturate(dot(pos - a, ab) / max(dot(ab, ab), 1e-12));
-                dist = min(dist, distance(pos, a + t * ab));
+                const float2 q = a + t * ab;
+                const float2 to = pos - q;
+                const float d2 = dot(to, to);
+                if (d2 < best) {
+                    best = d2;
+                    bestQ = q;
+                    bestAb = ab;
+                }
                 a = b;
+            }
+            float dist = sqrt(best);
+            if (winding != 0 && dist < 0.5 && IsInteriorEdge(pos, bestQ, bestAb, start, end)) {
+                // Nearest edge is an interior overlap; find the nearest true boundary edge within 0.5 texels.
+                float boundaryBest = 0.25;
+                a = dabs[end - 1].pos;
+                for (uint i = start; i < end; ++i) {
+                    const float2 b = dabs[i].pos;
+                    const float2 ab = b - a;
+                    const float t = saturate(dot(pos - a, ab) / max(dot(ab, ab), 1e-12));
+                    const float2 q = a + t * ab;
+                    const float2 to = pos - q;
+                    const float d2 = dot(to, to);
+                    if (d2 < boundaryBest && !IsInteriorEdge(pos, q, ab, start, end)) {
+                        boundaryBest = d2;
+                    }
+                    a = b;
+                }
+                dist = sqrt(boundaryBest);
             }
             bestCoverage = max(bestCoverage, saturate(0.5 + (winding != 0 ? dist : -dist)));
         }
@@ -146,10 +210,12 @@ float LassoMask(float2 pos) {
 }
 
 // The union signed distance from `pos` to one or more closed polygons in dabs[1, dabEnd) (radius > 0.5 starts a new
-// contour), positive inside by the nonzero winding rule; `nearest` is the closest point on the winning contour.
-float FillDistance(float2 pos, out float2 nearest) {
+// contour), positive inside by the nonzero winding rule; `nearest` is the closest point on the winning outer boundary
+// (ignoring interior self-overlap edges within `maxInside`).
+float FillDistance(float2 pos, float maxInside, out float2 nearest) {
     float bestSigned = -1e30;
     nearest = pos;
+    const float maxInsideSq = maxInside * maxInside;
     uint start = 1;
     while (start < dabEnd) {
         uint end = start + 1;
@@ -160,6 +226,7 @@ float FillDistance(float2 pos, out float2 nearest) {
             int winding = 0;
             float best = 1e30;
             float2 contourNearest = pos;
+            float2 bestAb = float2(1.0, 0.0);
             float2 a = dabs[end - 1].pos;
             for (uint i = start; i < end; ++i) {
                 const float2 b = dabs[i].pos;
@@ -174,11 +241,31 @@ float FillDistance(float2 pos, out float2 nearest) {
                 }
                 const float2 q = a + saturate(dot(pos - a, ab) / max(dot(ab, ab), 1e-12)) * ab;
                 const float2 to = pos - q;
-                if (dot(to, to) < best) {
-                    best = dot(to, to);
+                const float d2 = dot(to, to);
+                if (d2 < best) {
+                    best = d2;
                     contourNearest = q;
+                    bestAb = ab;
                 }
                 a = b;
+            }
+            if (winding != 0 && best < maxInsideSq && IsInteriorEdge(pos, contourNearest, bestAb, start, end)) {
+                // Nearest edge is an interior overlap; find the nearest true boundary edge within `maxInside`.
+                best = maxInsideSq;
+                contourNearest = pos;
+                a = dabs[end - 1].pos;
+                for (uint i = start; i < end; ++i) {
+                    const float2 b = dabs[i].pos;
+                    const float2 ab = b - a;
+                    const float2 q = a + saturate(dot(pos - a, ab) / max(dot(ab, ab), 1e-12)) * ab;
+                    const float2 to = pos - q;
+                    const float d2 = dot(to, to);
+                    if (d2 < best && !IsInteriorEdge(pos, q, ab, start, end)) {
+                        best = d2;
+                        contourNearest = q;
+                    }
+                    a = b;
+                }
             }
             const float signedDist = winding != 0 ? sqrt(best) : -sqrt(best);
             if (signedDist > bestSigned) {
@@ -200,7 +287,7 @@ float4 FillPaint(float2 pos, float2 canvasPos) {
         return 0.0;
     }
     float2 nearest;
-    const float inside = FillDistance(pos, nearest);
+    const float inside = FillDistance(pos, dab.radius, nearest);
     const float gap = abs(inside);
     float2 outward = float2(1.0, 0.0);
     if (gap > 1e-4) {

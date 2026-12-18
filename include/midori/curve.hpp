@@ -14,6 +14,8 @@ constexpr std::uint32_t kCurveSamples = 64;
 struct CurvePoint {
     float x;
     float y;
+
+    bool operator==(const CurvePoint&) const = default;
 };
 
 // From 0 to 1 and back into 0 to 1, smoothly through its points without overshooting them. The first point is at x 0,

@@ -307,9 +307,9 @@ void CanvasTitlesUpdate(Canvas canvas) noexcept {
     }
 }
 
-// The titles show the * once an edit modified the canvas.
+// The titles show the * while the canvas has unsaved changes.
 void CanvasEdited(Canvas canvas, bool wasModified) noexcept {
-    if (!wasModified && gAppState.canvases[canvas].modified) {
+    if (wasModified != gAppState.canvases[canvas].modified) {
         CanvasTitlesUpdate(canvas);
     }
 }
@@ -933,7 +933,8 @@ void ViewZoom(Window window, ActionId action) noexcept {
 [[nodiscard]] bool NavigateWheel(const WheelEvent& wheel, bool uiWants) noexcept {
     AppState& app = gAppState;
     const bool turning = app.navigate.mode == NavigateMode::Pan && app.navigate.button == Button::Right;
-    const bool busy = (app.stroke.canvas != kCanvasInvalid && !app.stroke.ended && !AppTransforming())
+    const bool busy = (app.stroke.canvas != kCanvasInvalid && !app.stroke.ended && !AppTransforming()
+                       && !AppColorAdjusting())
                    || app.transform.drag != TransformDrag::None || app.eyedropper.view != kCanvasViewInvalid
                    || app.tagDrag.view != kCanvasViewInvalid || app.exportZoneDrag.mode != ExportZoneDragMode::None
                    || app.rulerDrag.mode != RulerDragMode::None
@@ -1009,7 +1010,8 @@ void ViewZoom(Window window, ActionId action) noexcept {
             }
             // Not over a stroke or a drag of another kind; a transform waiting for its next drag lets it pan.
             if (button == Button::Right && !app.spaceDown
-                && (app.stroke.canvas == kCanvasInvalid || app.stroke.ended || AppTransforming())
+                && (app.stroke.canvas == kCanvasInvalid || app.stroke.ended || AppTransforming()
+                    || AppColorAdjusting())
                 && app.transform.drag == TransformDrag::None && app.eyedropper.view == kCanvasViewInvalid
                 && app.tagDrag.view == kCanvasViewInvalid
                 && app.exportZoneDrag.mode == ExportZoneDragMode::None
@@ -2087,7 +2089,8 @@ void TransformHoldEnd() noexcept {
         || ((ToolCurrent(app.tools).target != ToolTarget::Layer || AppEyedropperActive())
             && app.stroke.canvas == kCanvasInvalid)
         || app.eyedropper.view != kCanvasViewInvalid
-        || (app.stroke.canvas != kCanvasInvalid && app.stroke.shape != StrokeShape::Brush) || AppTransformBox(window)) {
+        || (app.stroke.canvas != kCanvasInvalid && app.stroke.shape != StrokeShape::Brush) || AppTransformBox(window)
+        || AppColorAdjusting()) {
         return {};
     }
     const float scale = std::abs(app.canvasViews[view].viewport.zoomX) * windowState->dpiScale;
@@ -4373,7 +4376,8 @@ void EyedropperSample() noexcept {
 [[nodiscard]] bool Paint(const Event& event, bool uiWants) noexcept {
     ZoneScopedN("Paint");
     StrokeState& stroke = gAppState.stroke;
-    const bool painting = stroke.canvas != kCanvasInvalid && !stroke.ended && stroke.shape != StrokeShape::Transform;
+    const bool painting = stroke.canvas != kCanvasInvalid && !stroke.ended && stroke.shape != StrokeShape::Transform
+                       && stroke.shape != StrokeShape::ColorAdjust;
     switch (event.type) {
         case EventType::Button: {
             if (event.button.button != Button::Left) {
@@ -4600,9 +4604,13 @@ void ViewTabStep(Window window, int step) noexcept {
             AppBenchmarkStart(window);
             return {};
         case ActionId::HistoryUndo:
-            // Undoing a transform in progress cancels it.
+            // Undoing a transform or color adjust in progress cancels it.
             if (AppTransforming()) {
                 AppTransformEnd(false);
+                return {};
+            }
+            if (AppColorAdjusting()) {
+                AppColorAdjustEnd(false);
                 return {};
             }
             return AppUndo(window);
@@ -4769,8 +4777,16 @@ void ViewTabStep(Window window, int step) noexcept {
                 return {};
             }
             return AppTransformMode(window);
+        case ActionId::SelectionColorAdjust:
+            return AppColorAdjustMode(window, ColorAdjustMode::ColorTweak);
+        case ActionId::SelectionLevels:
+            return AppColorAdjustMode(window, ColorAdjustMode::Levels);
         case ActionId::TransformApply:
         case ActionId::TransformCancel:
+            if (AppColorAdjusting()) {
+                AppColorAdjustEnd(action == ActionId::TransformApply);
+                return {};
+            }
             AppTransformEnd(action == ActionId::TransformApply);
             return {};
         case ActionId::TagSelect:
@@ -5087,6 +5103,7 @@ void RecoveredOpen(Window window, const RecoveredFile& file) noexcept {
     CanvasState& state = gAppState.canvases[*canvas];
     state.path = file.path;
     state.modified = true;
+    state.history.savedCurrent = -1;
     if (const auto shown = WindowShowCanvas(window, *canvas); !shown) {
         AppError(window, TextFormat(Text::ErrorOpen, PathUtf8(file.backup.filename()).c_str()), shown.error());
         return;
@@ -5421,6 +5438,11 @@ Result<void> AppUpdate() noexcept {
     const auto elapsed = std::chrono::steady_clock::now().time_since_epoch();
     const auto dash = static_cast<std::uint8_t>((elapsed / kSelectionDashStep) & 7);
     const bool dashStepped = dash != std::exchange(gAppState.selectionDash, dash);
+    const StrokeState& activeStroke = gAppState.stroke;
+    const bool lassoActive =
+        (activeStroke.canvas != kCanvasInvalid && !activeStroke.ended
+         && (activeStroke.shape == StrokeShape::FillLasso || activeStroke.shape == StrokeShape::Lasso))
+        || (gAppState.tagDrag.view != kCanvasViewInvalid && gAppState.tagDrag.shape == ToolShape::Lasso);
     for (const CanvasViewState& view : gAppState.canvasViews) {
         if (view.id == kCanvasViewInvalid) {
             continue;
@@ -5430,7 +5452,9 @@ Result<void> AppUpdate() noexcept {
         const bool selectionShown = view.rect.width > 0 && view.rect.height > 0 && canvas.selection != kLayerInvalid
                                  && !SelectionEmpty(canvas.selectionBounds)
                                  && (!transformBox || transformBox->view != view.id);
-        if (gAppState.busy || gAppState.benchmark.phase != BenchmarkPhase::None || (dashStepped && selectionShown)) {
+        const bool viewLasso = lassoActive && view.rect.width > 0 && view.rect.height > 0;
+        if (gAppState.busy || gAppState.benchmark.phase != BenchmarkPhase::None
+            || (dashStepped && (selectionShown || viewLasso))) {
             GraphicsWindowRequestFrame(view.window);
         }
     }
@@ -5438,7 +5462,12 @@ Result<void> AppUpdate() noexcept {
 }
 
 std::optional<std::uint32_t> AppWaitTimeoutMs() noexcept {
-    const bool anySelection = std::ranges::any_of(gAppState.canvasViews, [](const CanvasViewState& view) {
+    const StrokeState& activeStroke = gAppState.stroke;
+    const bool anyLasso =
+        (activeStroke.canvas != kCanvasInvalid && !activeStroke.ended
+         && (activeStroke.shape == StrokeShape::FillLasso || activeStroke.shape == StrokeShape::Lasso))
+        || (gAppState.tagDrag.view != kCanvasViewInvalid && gAppState.tagDrag.shape == ToolShape::Lasso);
+    const bool anySelection = anyLasso || std::ranges::any_of(gAppState.canvasViews, [](const CanvasViewState& view) {
         if (view.id == kCanvasViewInvalid || view.rect.width <= 0 || view.rect.height <= 0) {
             return false;
         }
@@ -5852,7 +5881,7 @@ Text ActionBlocked(Window window, ActionId action, std::uint32_t arg) noexcept {
             if (app.paste.canvas != kCanvasInvalid) {
                 return Text::ReasonPainting;
             }
-            if (AppTransforming()) {
+            if (AppTransforming() || AppColorAdjusting()) {
                 return action == ActionId::HistoryUndo ? Text::Count_ : Text::ReasonPainting;
             }
             const std::int32_t at = static_cast<std::int32_t>(canvas->history.current) + canvas->history.pending;
@@ -5999,9 +6028,23 @@ Text ActionBlocked(Window window, ActionId action, std::uint32_t arg) noexcept {
                      ? Text::ReasonSelectionTooLarge
                      : Text::Count_;
         }
+        case ActionId::SelectionColorAdjust:
+        case ActionId::SelectionLevels: {
+            const Text blocked = needsLayer();
+            if (blocked != Text::Count_) {
+                return blocked;
+            }
+            if (canvas->selection == kLayerInvalid || SelectionEmpty(canvas->selectionBounds)) {
+                return Text::ReasonNoSelection;
+            }
+            if (app.stroke.canvas != kCanvasInvalid) {
+                return Text::ReasonPainting;
+            }
+            return LayerPaintable(*canvas, canvas->activeLayer) ? Text::Count_ : Text::ReasonNotPaintable;
+        }
         case ActionId::TransformApply:
         case ActionId::TransformCancel:
-            return AppTransforming() ? Text::Count_ : Text::ReasonNoTransform;
+            return (AppTransforming() || AppColorAdjusting()) ? Text::Count_ : Text::ReasonNoTransform;
         case ActionId::CanvasOpenRecent:
             return arg < app.recentFiles.size() ? Text::Count_ : Text::ReasonNoRecent;
         case ActionId::CanvasRecentClear:
@@ -6165,13 +6208,122 @@ bool AppEyedropperActive() noexcept {
     if (tool.target == ToolTarget::Color) {
         return true;
     }
-    return tool.target == ToolTarget::Layer && tool.shape == ToolShape::Path && tool.blendMode != BlendMode::Erase
+    return tool.target == ToolTarget::Layer && tool.blendMode != BlendMode::Erase
         && KeymapHeld(gAppState.keymap, ActionId::ToolEyedropper, ActionContext::Canvas, gAppState.keyMods) >= 0;
 }
 
 bool AppTransforming() noexcept {
     const StrokeState& stroke = gAppState.stroke;
     return stroke.canvas != kCanvasInvalid && !stroke.ended && stroke.shape == StrokeShape::Transform;
+}
+
+Result<void> AppColorAdjustMode(Window window, ColorAdjustMode mode) noexcept {
+    ZoneScopedN("AppColorAdjustMode");
+    const ActionId action =
+        mode == ColorAdjustMode::Levels ? ActionId::SelectionLevels : ActionId::SelectionColorAdjust;
+    if (ActionBlocked(window, action, 0) != Text::Count_) {
+        return {};
+    }
+    CanvasState& canvas = *WindowCanvas(window);
+    if (canvas.history.pending != 0) {
+        return {};
+    }
+    const SelectionBounds& source = canvas.selectionBounds;
+    gAppState.colorAdjust = ColorAdjustState{.mode = mode, .wasModified = canvas.modified};
+
+    // Build per-channel histograms of the selected pixels when opening Levels.
+    if (mode == ColorAdjustMode::Levels) {
+        const auto tileOf = [](double pos) {
+            return static_cast<TileAxis>(std::floor(pos / kTileSize));
+        };
+        std::vector<TileKey> layerKeys;
+        std::vector<TileKey> maskKeys;
+        for (const TileState& tile : canvas.tiles) {
+            const TileGridPos gridPos = TileKeyGridPos(tile.key);
+            if (TileKeyLayer(tile.key) == canvas.activeLayer && TileKeyMip(tile.key) == 0
+                && gridPos.x >= tileOf(source.minX) && gridPos.x <= tileOf(source.maxX)
+                && gridPos.y >= tileOf(source.minY) && gridPos.y <= tileOf(source.maxY)) {
+                layerKeys.push_back(tile.key);
+                maskKeys.push_back(TileKeyMake(canvas.selection, 0, gridPos));
+            }
+        }
+        if (!layerKeys.empty()) {
+            const std::size_t tileBytes = TileBytes(canvas.pixelFormat);
+            std::vector<std::byte> layerPixels(layerKeys.size() * tileBytes);
+            std::vector<std::byte> maskPixels(maskKeys.size() * tileBytes);
+            if (CanvasTilesGet(canvas, layerKeys, layerPixels) && CanvasTilesGet(canvas, maskKeys, maskPixels)) {
+                const std::size_t stride = layerKeys.size() > 64 ? 4 : layerKeys.size() > 16 ? 2 : 1;
+                const std::size_t texelCount = layerKeys.size() * kTileSize * kTileSize;
+                for (std::size_t i = 0; i < texelCount; i += stride) {
+                    const std::size_t off = i * 4;
+                    const auto maskA = std::to_integer<std::uint8_t>(maskPixels[off + 3]);
+                    if (maskA == 0) {
+                        continue;
+                    }
+                    const auto a = std::to_integer<std::uint8_t>(layerPixels[off + 3]);
+                    ++gAppState.colorAdjust.histA[a];
+                    if (a == 0) {
+                        continue;
+                    }
+                    const auto unpremul = [a](std::byte raw) noexcept -> std::uint8_t {
+                        const auto v = static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(raw));
+                        return static_cast<std::uint8_t>(std::min<std::uint32_t>((v * 255u + (a / 2u)) / a, 255u));
+                    };
+                    const std::uint8_t r = unpremul(layerPixels[off + 0]);
+                    const std::uint8_t g = unpremul(layerPixels[off + 1]);
+                    const std::uint8_t b = unpremul(layerPixels[off + 2]);
+                    const auto luma = static_cast<std::uint8_t>((77u * r + 150u * g + 29u * b) >> 8);
+                    ++gAppState.colorAdjust.histR[r];
+                    ++gAppState.colorAdjust.histG[g];
+                    ++gAppState.colorAdjust.histB[b];
+                    ++gAppState.colorAdjust.histLuma[luma];
+                }
+            }
+        }
+    }
+
+    StrokeBegin(StrokeBeginInfo{
+        .brush = {},
+        .color = Color::Srgb{.r = 1.0f, .g = 1.0f, .b = 1.0f, .a = 1.0f},
+        .point = {.x = (source.minX + source.maxX) * 0.5, .y = (source.minY + source.maxY) * 0.5, .pressure = 1.0f},
+        .layer = canvas.activeLayer,
+        .view = WindowCanvasView(window),
+        .mode = StrokeMode::Paint,
+        .blendMode = BlendMode::Normal,
+        .shape = StrokeShape::ColorAdjust,
+    });
+    StrokeColorAdjustTo(ColorAdjustParams{.mode = mode});
+    CanvasEdited(canvas.id, gAppState.colorAdjust.wasModified);
+    return {};
+}
+
+void AppColorAdjustEnd(bool apply) noexcept {
+    ZoneScopedN("AppColorAdjustEnd");
+    if (!AppColorAdjusting()) {
+        return;
+    }
+    StrokeState& stroke = gAppState.stroke;
+    CanvasState& canvas = gAppState.canvases[stroke.canvas];
+    const ColorAdjustParams identity{.mode = gAppState.colorAdjust.mode};
+    const bool noOp = !apply
+                   || (gAppState.colorAdjust.mode == ColorAdjustMode::ColorTweak
+                           ? (stroke.colorAdjust.hue == 0.0f && stroke.colorAdjust.saturation == 0.0f
+                              && stroke.colorAdjust.lightness == 0.0f && stroke.colorAdjust.contrast == 0.0f)
+                           : (stroke.colorAdjust.curve == Curve{} || stroke.colorAdjust.channels == 0));
+    if (noOp) {
+        StrokeColorAdjustTo(identity);
+        stroke.discard = true;
+        if (!gAppState.colorAdjust.wasModified && canvas.modified) {
+            canvas.modified = false;
+            CanvasTitlesUpdate(canvas.id);
+        }
+    }
+    StrokeEnd();
+}
+
+bool AppColorAdjusting() noexcept {
+    const StrokeState& stroke = gAppState.stroke;
+    return stroke.canvas != kCanvasInvalid && !stroke.ended && stroke.shape == StrokeShape::ColorAdjust;
 }
 
 std::optional<TransformBox> AppTransformBox(Window window) noexcept {

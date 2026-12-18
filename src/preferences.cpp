@@ -51,7 +51,7 @@ constexpr std::array<std::string_view, std::to_underlying(SelectionOp::Count_)> 
     "replace", "add", "subtract", "intersect", "exclude",
 };
 // Bumped like kPreferencesVersion, for tools.json and workspace.json.
-constexpr int kToolsVersion = 5;
+constexpr int kToolsVersion = 6;
 constexpr std::array<std::string_view, kBrushInputCount> kBrushInputNames = {
     "pressure", "tiltX", "tiltY", "speed", "random",
 };
@@ -496,9 +496,9 @@ Json ToolJson(const ToolState& tool, const ToolsState& tools) noexcept {
     };
 }
 
-// With ShaderDefault, optionally enabling pressure sensitivity on size and opacity.
+// With ShaderDefault, optionally enabling pressure sensitivity on size and opacity, and overriding flow.
 ToolState ToolMake(std::uint32_t id, std::string_view name, ToolTarget target, ToolShape shape, BlendMode blendMode,
-                   ToolsState& tools, bool pressureSensitive = false) noexcept {
+                   ToolsState& tools, bool pressureSensitive = false, float flowOverride = -1.0f) noexcept {
     ToolState tool{.id = id, .blendMode = blendMode, .shape = shape, .target = target};
     tool.shader = ToolShaderAdd(tools, ShaderDefault());
     tool.shader = tool.shader < kToolShadersMax ? tool.shader : 0;
@@ -512,20 +512,25 @@ ToolState ToolMake(std::uint32_t id, std::string_view name, ToolTarget target, T
             }
         }
     }
+    if (flowOverride >= 0.0f) {
+        if (const int index = BrushParamFind(source.params, "flow"); index >= 0) {
+            tool.brush.params[static_cast<std::size_t>(index)].value[0] = flowOverride;
+        }
+    }
     std::copy_n(name.begin(), std::min(name.size(), tool.name.size() - 1), tool.name.begin());
     return tool;
 }
 
 // Seven distinct categories: Paint (Paint, Paint Lasso), Erase (Erase, Erase Lasso), Select (Select Box, Select
 // Lasso), Tag (Tag Box, Tag Lasso), Eyedropper, Export, and Ruler. Paint and Erase start with pressure-sensitive
-// brushes.
+// brushes; lasso fill and erase start with flow 1.
 void ToolsDefault(ToolsState& tools, const Json& preferences) noexcept {
     tools.library.push_back(ToolMake(1, "Paint", ToolTarget::Layer, ToolShape::Path, BlendMode::Normal, tools, true));
     tools.library.push_back(
-        ToolMake(2, "Paint Lasso", ToolTarget::Layer, ToolShape::Lasso, BlendMode::Normal, tools, true));
+        ToolMake(2, "Paint Lasso", ToolTarget::Layer, ToolShape::Lasso, BlendMode::Normal, tools, true, 1.0f));
     tools.library.push_back(ToolMake(3, "Erase", ToolTarget::Layer, ToolShape::Path, BlendMode::Erase, tools, true));
     tools.library.push_back(
-        ToolMake(4, "Erase Lasso", ToolTarget::Layer, ToolShape::Lasso, BlendMode::Erase, tools, true));
+        ToolMake(4, "Erase Lasso", ToolTarget::Layer, ToolShape::Lasso, BlendMode::Erase, tools, true, 1.0f));
     tools.library.push_back(ToolMake(5, "Select Box", ToolTarget::Selection, ToolShape::Box, BlendMode::Normal, tools));
     tools.library.push_back(
         ToolMake(6, "Select Lasso", ToolTarget::Selection, ToolShape::Lasso, BlendMode::Normal, tools));

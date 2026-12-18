@@ -31,10 +31,128 @@ enum struct StrokeShape : std::uint8_t {
     Rect,      // one dab, the rectangle from the first point to the last
     Lasso,     // the polygon through the dabs, one per point, closed back to the first
     Transform, // no dab: the selected pixels of the layer and the selection with them, placed by StrokeState::transform
-    FillRect,  // the brush over a polygon: dabs[0] is its stamp, the rectangle from the first point to the last its
-               // four corners after it
-    FillLasso, // the same over the polygon through the points, closed back to the first
+    FillRect,    // the brush over a polygon: dabs[0] is its stamp, the rectangle from the first point to the last its
+                 // four corners after it
+    FillLasso,   // the same over the polygon through the points, closed back to the first
+    ColorAdjust, // no dab: hue/saturation/contrast and levels applied to the active layer inside the selection
 };
+
+enum struct ColorAdjustMode : std::uint8_t {
+    ColorTweak, // Hue / Saturation / Contrast (Ctrl+U)
+    Levels,     // Bezier curve + channel mask (Ctrl+L)
+};
+
+constexpr std::uint8_t kColorChannelR = 1u << 0;
+constexpr std::uint8_t kColorChannelG = 1u << 1;
+constexpr std::uint8_t kColorChannelB = 1u << 2;
+constexpr std::uint8_t kColorChannelA = 1u << 3;
+constexpr std::uint8_t kColorChannelsRgb = kColorChannelR | kColorChannelG | kColorChannelB;
+
+// Hue/Saturation/Contrast (ColorTweak) or Bezier curve + channel mask (Levels) applied inside the active selection.
+struct ColorAdjustParams {
+    Curve curve;                             // Levels: monotone cubic Bezier curve
+    float hue{};                             // ColorTweak: degrees, [-180, 180]
+    float saturation{};                      // ColorTweak: [-1, 1], -1 = grayscale, 0 = unchanged
+    float lightness{};                       // ColorTweak: [-1, 1], -1 = black, 0 = unchanged, +1 = white
+    float contrast{};                        // ColorTweak: [-1, 1], 0 = unchanged
+    ColorAdjustMode mode{ColorAdjustMode::ColorTweak};
+    std::uint8_t channels{kColorChannelsRgb}; // Levels: R, G, B on by default, A off
+
+    bool operator==(const ColorAdjustParams&) const = default;
+};
+
+// CPU reference implementation mirroring color_adjust.cs.hlsl (straight sRGB input/output).
+[[nodiscard]] inline Color::Srgb ColorAdjustApply(Color::Srgb color, const ColorAdjustParams& params) noexcept {
+    if (params.mode == ColorAdjustMode::Levels) {
+        std::array<float, kCurveSamples> lut{};
+        CurveBake(params.curve, lut);
+        const float a = (params.channels & kColorChannelA) != 0 ? CurveSample(lut, color.a) : color.a;
+        const bool hasColor = color.a > 1e-5f;
+        const float r = (hasColor && (params.channels & kColorChannelR) != 0) ? CurveSample(lut, color.r) : color.r;
+        const float g = (hasColor && (params.channels & kColorChannelG) != 0) ? CurveSample(lut, color.g) : color.g;
+        const float b = (hasColor && (params.channels & kColorChannelB) != 0) ? CurveSample(lut, color.b) : color.b;
+        return Color::Srgb{.r = r, .g = g, .b = b, .a = a};
+    }
+
+    float r = color.r;
+    float g = color.g;
+    float b = color.b;
+
+    const float maxC = std::max({r, g, b});
+    const float minC = std::min({r, g, b});
+    const float delta = maxC - minC;
+    float h = 0.0f;
+    if (delta > 1e-6f) {
+        if (maxC == r) {
+            h = std::fmod((g - b) / delta, 6.0f);
+        } else if (maxC == g) {
+            h = ((b - r) / delta) + 2.0f;
+        } else {
+            h = ((r - g) / delta) + 4.0f;
+        }
+        h /= 6.0f;
+        if (h < 0.0f) {
+            h += 1.0f;
+        }
+    }
+    float s = maxC > 1e-6f ? delta / maxC : 0.0f;
+    const float v = maxC;
+
+    h = h + (params.hue / 360.0f);
+    h = h - std::floor(h);
+    s = std::clamp(s * (1.0f + params.saturation), 0.0f, 1.0f);
+
+    const float c = v * s;
+    const float h6 = h * 6.0f;
+    const float x = c * (1.0f - std::abs(std::fmod(h6, 2.0f) - 1.0f));
+    const float m = v - c;
+    if (h6 < 1.0f) {
+        r = c;
+        g = x;
+        b = 0.0f;
+    } else if (h6 < 2.0f) {
+        r = x;
+        g = c;
+        b = 0.0f;
+    } else if (h6 < 3.0f) {
+        r = 0.0f;
+        g = c;
+        b = x;
+    } else if (h6 < 4.0f) {
+        r = 0.0f;
+        g = x;
+        b = c;
+    } else if (h6 < 5.0f) {
+        r = x;
+        g = 0.0f;
+        b = c;
+    } else {
+        r = c;
+        g = 0.0f;
+        b = x;
+    }
+    r += m;
+    g += m;
+    b += m;
+
+    if (params.lightness > 0.0f) {
+        r = std::lerp(r, 1.0f, params.lightness);
+        g = std::lerp(g, 1.0f, params.lightness);
+        b = std::lerp(b, 1.0f, params.lightness);
+    } else if (params.lightness < 0.0f) {
+        const float k = 1.0f + params.lightness;
+        r *= k;
+        g *= k;
+        b *= k;
+    }
+
+    const float factor =
+        params.contrast >= 0.0f ? 1.0f / std::max(1.0f - (params.contrast * 0.95f), 0.05f) : 1.0f + params.contrast;
+    r = std::clamp(((r - 0.5f) * factor) + 0.5f, 0.0f, 1.0f);
+    g = std::clamp(((g - 0.5f) * factor) + 0.5f, 0.0f, 1.0f);
+    b = std::clamp(((b - 0.5f) * factor) + 0.5f, 0.0f, 1.0f);
+    return Color::Srgb{.r = r, .g = g, .b = b, .a = color.a};
+}
 
 // Canvas units to canvas units, projectively: (xx x + xy y + x, yx x + yy y + y) / (wx x + wy y + w). The divisor
 // stays above 0 over the box a transform lifts, a texel around included.
@@ -161,8 +279,9 @@ struct StrokeState {
     std::array<StrokePoint, 3> knots{};           // the last Catmull-Rom knots, up to knotCount
     MdslDab inputs;                               // at `last`
     MdslDab fillInputs;                           // latest local peaks of packet axes for FillRect / FillLasso
-    SelectionBounds selectionBefore;              // a stroke of the selection's mask: its canvas's bounds before it
+    SelectionBounds selectionBefore;              // a stroke of the selection's mask, transform, or color adjust
     StrokeTransform transform;                    // Transform: where the pixels lifted from under selectionBefore go
+    ColorAdjustParams colorAdjust;                // ColorAdjust: live hue/saturation/contrast & levels parameters
     float toNextDab{};                            // canvas units along the path
     float smoothing{};                            // as StrokeBeginInfo's
     float smoothingTail{1.0f};                    // as StrokeBeginInfo's
@@ -341,6 +460,8 @@ void StrokeTo(StrokePoint point) noexcept;
 // A Transform's pixels go where `transform` puts them; where they were and where they go are recomputed, creating the
 // tiles missing there.
 void StrokeTransformTo(const StrokeTransform& transform) noexcept;
+// A ColorAdjust stroke recomputes every lifted tile from its backup with `params`.
+void StrokeColorAdjustTo(const ColorAdjustParams& params) noexcept;
 void StrokeEnd() noexcept;
 // Once per update, after the frame's visible tiles are marked: attaches the waiting tiles that streamed in and
 // keeps the others wanted. Once the GPU recorded all of an ended stroke, its backups become a history record and it
