@@ -628,11 +628,6 @@ void CanvasMarkSaved(CanvasState& canvas) noexcept {
     return it->id;
 }
 
-// Above kAtlasEvictHigh of every block the atlases can hold, the tiles shown the longest ago are evicted down to
-// kAtlasEvictLow, so a load rarely waits for a cell.
-constexpr std::uint32_t kAtlasBlockMax = std::uint32_t{kTileAtlasPageMax} * kTileAtlasBlocks;
-constexpr std::uint32_t kAtlasEvictHigh = kAtlasBlockMax / 8 * 7;
-constexpr std::uint32_t kAtlasEvictLow = kAtlasBlockMax / 4 * 3;
 // Level-0 tiles whose level 1-3 tiles one update queues, to keep each submit's dispatches small.
 constexpr std::uint32_t kMipBuildsPerUpdate = 16;
 // Grid positions whose composites one update queues, for the same reason.
@@ -726,14 +721,16 @@ void TileSlotsAdvance() noexcept {
             slot.state = TileSlotState::Free;
             continue;
         }
+        const CanvasState& dlCanvas = gAppState.canvases[slot.canvas];
+        const bool isSel = TileKeyLayer(slot.key) == dlCanvas.selection && TileKeyMip(slot.key) == 0;
         JobSubmit(Job{
-            .file = gAppState.canvases[slot.canvas].cache,
+            .file = dlCanvas.cache,
             .key = slot.key,
             .pixels = GraphicsTileDownloadMemory(i),
             .slot = i,
             .canvas = slot.canvas,
             .type = JobType::TileWrite,
-            .format = gAppState.canvases[slot.canvas].pixelFormat,
+            .format = isSel ? PixelFormat::R8 : dlCanvas.pixelFormat,
             .failed = false,
             .empty = false,
         });
@@ -754,7 +751,10 @@ void TileUploadsPlace() noexcept {
             slot.state = TileSlotState::Free;
             continue;
         }
-        const TileAtlasCell cell = TileAtlasCellTake(TileKeyMip(slot.key), slot.canvas, slot.key);
+        const bool isSel = TileKeyLayer(slot.key) == gAppState.canvases[slot.canvas].selection
+                        && TileKeyMip(slot.key) == 0;
+        const TileAtlasCell cell = isSel ? SelectionAtlasCellTake(slot.canvas, slot.key)
+                                         : TileAtlasCellTake(TileKeyMip(slot.key), slot.canvas, slot.key);
         if (cell == kTileAtlasCellInvalid) {
             return;
         }
@@ -814,6 +814,7 @@ void TileLoadsSchedule(CanvasState& canvas) noexcept {
         if (i == kTileTransferSlots) {
             return;
         }
+        const bool isSel = TileKeyLayer(tile.key) == canvas.selection && TileKeyMip(tile.key) == 0;
         JobSubmit(Job{
             .file = HasAnyFlag(tile.flags, TileFlags::CachedDisk) ? canvas.cache : canvas.file,
             .key = tile.key,
@@ -821,7 +822,7 @@ void TileLoadsSchedule(CanvasState& canvas) noexcept {
             .slot = i,
             .canvas = canvas.id,
             .type = JobType::TileRead,
-            .format = canvas.pixelFormat,
+            .format = isSel ? PixelFormat::R8 : canvas.pixelFormat,
             .failed = false,
             .empty = false,
         });
@@ -1098,38 +1099,79 @@ void TileMergesSchedule(CanvasState& canvas, std::uint32_t& budget) noexcept {
 
 void TileAtlasRelieve() noexcept {
     const TileAtlasState& atlas = gAppState.atlas;
+    const std::uint32_t colorMaxBlocks = std::uint32_t{atlas.limit} * kTileAtlasPages * kTileAtlasBlocks;
+    const std::uint32_t colorHigh = (colorMaxBlocks / 8) * 7;
+    const std::uint32_t colorLow = (colorMaxBlocks / 4) * 3;
     std::uint32_t used = 0;
     for (std::uint32_t page = 0; page < std::uint32_t{atlas.count} * kTileAtlasPages; ++page) {
         used += static_cast<std::uint32_t>(std::popcount(atlas.used[page]));
     }
-    if (used <= kAtlasEvictHigh) {
-        return;
-    }
-    ZoneScopedN("TileAtlasRelieve");
-    struct Candidate {
-        std::uint32_t visibleFrame;
-        std::uint32_t index;
-        Canvas canvas;
-    };
-    std::vector<Candidate> candidates;
-    for (const CanvasState& canvas : gAppState.canvases) {
-        if (canvas.id == kCanvasInvalid) {
-            continue;
-        }
-        for (std::uint32_t i = 0; i < canvas.tiles.size(); ++i) {
-            if (TileEvictable(canvas.id, canvas.tiles[i])) {
-                candidates.push_back({.visibleFrame = canvas.tiles[i].visibleFrame, .index = i, .canvas = canvas.id});
+    if (used > colorHigh) {
+        ZoneScopedN("TileAtlasRelieve");
+        struct Candidate {
+            std::uint32_t visibleFrame;
+            std::uint32_t index;
+            Canvas canvas;
+        };
+        std::vector<Candidate> candidates;
+        for (const CanvasState& canvas : gAppState.canvases) {
+            if (canvas.id == kCanvasInvalid) {
+                continue;
+            }
+            for (std::uint32_t i = 0; i < canvas.tiles.size(); ++i) {
+                if (!TileAtlasCellIsSelection(canvas.tiles[i].cell) && TileEvictable(canvas.id, canvas.tiles[i])) {
+                    candidates.push_back(
+                        {.visibleFrame = canvas.tiles[i].visibleFrame, .index = i, .canvas = canvas.id});
+                }
             }
         }
-    }
-    std::ranges::sort(candidates, {}, &Candidate::visibleFrame);
-    for (const Candidate& candidate : candidates) {
-        if (used <= kAtlasEvictLow) {
-            break;
+        std::ranges::sort(candidates, {}, &Candidate::visibleFrame);
+        for (const Candidate& candidate : candidates) {
+            if (used <= colorLow) {
+                break;
+            }
+            TileState& tile = gAppState.canvases[candidate.canvas].tiles[candidate.index];
+            used -= TileAtlasLevelBlocks(TileAtlasCellLevel(tile.cell));
+            TileEvict(tile);
         }
-        TileState& tile = gAppState.canvases[candidate.canvas].tiles[candidate.index];
-        used -= TileAtlasLevelBlocks(TileAtlasCellLevel(tile.cell));
-        TileEvict(tile);
+    }
+
+    const SelectionAtlasState& sel = gAppState.selectionAtlas;
+    const std::uint32_t selMaxPages = std::uint32_t{sel.limit} * kSelectionAtlasPages;
+    const std::uint32_t selHigh = (selMaxPages / 8) * 7;
+    const std::uint32_t selLow = (selMaxPages / 4) * 3;
+    std::uint32_t selUsed = 0;
+    for (std::uint32_t c = 0; c < std::uint32_t{sel.count} * kSelectionAtlasChunks; ++c) {
+        selUsed += static_cast<std::uint32_t>(std::popcount(sel.used[c]));
+    }
+    if (selUsed > selHigh) {
+        ZoneScopedN("SelectionAtlasRelieve");
+        struct Candidate {
+            std::uint32_t visibleFrame;
+            std::uint32_t index;
+            Canvas canvas;
+        };
+        std::vector<Candidate> candidates;
+        for (const CanvasState& canvas : gAppState.canvases) {
+            if (canvas.id == kCanvasInvalid) {
+                continue;
+            }
+            for (std::uint32_t i = 0; i < canvas.tiles.size(); ++i) {
+                if (TileAtlasCellIsSelection(canvas.tiles[i].cell) && TileEvictable(canvas.id, canvas.tiles[i])) {
+                    candidates.push_back(
+                        {.visibleFrame = canvas.tiles[i].visibleFrame, .index = i, .canvas = canvas.id});
+                }
+            }
+        }
+        std::ranges::sort(candidates, {}, &Candidate::visibleFrame);
+        for (const Candidate& candidate : candidates) {
+            if (selUsed <= selLow) {
+                break;
+            }
+            TileState& tile = gAppState.canvases[candidate.canvas].tiles[candidate.index];
+            --selUsed;
+            TileEvict(tile);
+        }
     }
 }
 
@@ -1601,6 +1643,8 @@ Result<void> CanvasTilesGet(const CanvasState& canvas, std::span<const TileKey> 
     std::vector<std::size_t> downloaded;
     std::vector<TileKey> cachedKeys;
     std::vector<std::size_t> cached;
+    std::vector<TileKey> cachedSelKeys;
+    std::vector<std::size_t> cachedSel;
     std::vector<TileKey> savedKeys;
     std::vector<std::size_t> saved;
     for (std::size_t i = 0; i < keys.size(); ++i) {
@@ -1613,8 +1657,13 @@ Result<void> CanvasTilesGet(const CanvasState& canvas, std::span<const TileKey> 
             cells.push_back(tile.cell);
             downloaded.push_back(i);
         } else if (HasAnyFlag(tile.flags, TileFlags::CachedDisk)) {
-            cachedKeys.push_back(tile.key);
-            cached.push_back(i);
+            if (TileKeyLayer(tile.key) == canvas.selection && TileKeyMip(tile.key) == 0) {
+                cachedSelKeys.push_back(tile.key);
+                cachedSel.push_back(i);
+            } else {
+                cachedKeys.push_back(tile.key);
+                cached.push_back(i);
+            }
         } else if (HasAnyFlag(tile.flags, TileFlags::Saved)) {
             savedKeys.push_back(tile.key);
             saved.push_back(i);
@@ -1639,6 +1688,24 @@ Result<void> CanvasTilesGet(const CanvasState& canvas, std::span<const TileKey> 
         return std::unexpected(res.error());
     }
     scatter(cached);
+    if (!cachedSelKeys.empty()) {
+        const std::size_t selBytes = TileBytes(PixelFormat::R8);
+        gathered.resize(cachedSelKeys.size() * selBytes);
+        if (const auto res = TilesRead(canvas.cache, PixelFormat::R8, cachedSelKeys, gathered); !res) {
+            return std::unexpected(res.error());
+        }
+        for (std::size_t j = 0; j < cachedSel.size(); ++j) {
+            std::byte* dst = pixels.data() + (cachedSel[j] * tileBytes);
+            const std::byte* src = gathered.data() + (j * selBytes);
+            for (std::size_t t = 0; t < std::size_t{kTileSize} * kTileSize; ++t) {
+                const std::byte v = src[t];
+                dst[(t * 4) + 0] = v;
+                dst[(t * 4) + 1] = v;
+                dst[(t * 4) + 2] = v;
+                dst[(t * 4) + 3] = v;
+            }
+        }
+    }
     gathered.resize(savedKeys.size() * tileBytes);
     if (const auto res = TilesRead(canvas.file, canvas.pixelFormat, savedKeys, gathered); !res) {
         return std::unexpected(res.error());

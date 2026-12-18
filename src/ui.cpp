@@ -2381,14 +2381,29 @@ void StatisticsWindow(Window window) noexcept {
                     ++b;
                     continue;
                 }
-                const std::uint8_t level = atlas.owners[page][b].level;
+                const TileAtlas a = TileAtlasPageAtlas(static_cast<TileAtlasPage>(page));
+                const std::uint8_t level =
+                    atlas.owners[a] ? atlas.owners[a]->pages[TileAtlasPageSlice(static_cast<TileAtlasPage>(page))][b].level : 0;
                 ++cells[level];
                 b = static_cast<std::uint8_t>(b + TileAtlasLevelBlocks(level));
             }
         }
-        row("Atlases", "%d of %d", static_cast<int>(atlas.count), static_cast<int>(kTileAtlasMax));
+        row("Atlases", "%d of %d (cap %d)", static_cast<int>(atlas.count), static_cast<int>(atlas.limit),
+            static_cast<int>(kTileAtlasMax));
         row("Blocks used", "%d of %d", blocks, static_cast<int>(atlas.count) * kTileAtlasPages * kTileAtlasBlocks);
         row("Cells by level", "%d, %d, %d, %d", cells[0], cells[1], cells[2], cells[3]);
+        const SelectionAtlasState& selAtlas = app.selectionAtlas;
+        int selPages = 0;
+        for (std::uint32_t c = 0; c < std::uint32_t{selAtlas.count} * kSelectionAtlasChunks; ++c) {
+            selPages += std::popcount(selAtlas.used[c]);
+        }
+        row("Selection atlases", "%d of %d (%d / %d tiles)", static_cast<int>(selAtlas.count),
+            static_cast<int>(selAtlas.limit), selPages, static_cast<int>(selAtlas.count) * kSelectionAtlasPages);
+        if (app.gpuVramMb > 0) {
+            row("VRAM budget", "%u MiB (GPU %u MiB)", app.vramBudgetMb, app.gpuVramMb);
+        } else {
+            row("VRAM budget", "%u MiB", app.vramBudgetMb);
+        }
         const HistoryPoolState& pool = app.historyPool;
         const auto slotsUsed = static_cast<std::uint32_t>(kHistorySlotsMax - pool.freeSlots.size());
         row("History slots", "%u of %u (%.1f MiB)", slotsUsed, kHistorySlotsMax,
@@ -2503,46 +2518,88 @@ void TileAtlasWindow(Window window) noexcept {
         ImGui::End();
         return;
     }
-    const TileAtlasState& atlasState = gAppState.atlas;
-    const int atlasCount = atlasState.count;
-    int usedBlocks = 0;
-    for (std::size_t page = 0; page < std::size_t{atlasState.count} * kTileAtlasPages; ++page) {
-        usedBlocks += std::popcount(atlasState.used[page]);
-    }
-    ImGui::Text("%d of %d blocks used, %d atlases of %d", usedBlocks, atlasCount * kTileAtlasPages * kTileAtlasBlocks,
-                atlasCount, static_cast<int>(kTileAtlasMax));
-    const auto busy = [](const auto& slots) {
-        return static_cast<int>(
-            std::ranges::count_if(slots, [](const TileSlot& slot) { return slot.state != TileSlotState::Free; }));
-    };
-    ImGui::Text("%d uploads, %d downloads in flight of %d", busy(gAppState.transfers.uploads),
-                busy(gAppState.transfers.downloads), static_cast<int>(kTileTransferSlots));
-    int& atlas = gUiState.tileAtlasIndex[window];
-    ImGui::SliderInt("Atlas###atlas", &atlas, 0, atlasCount - 1, "%d", ImGuiSliderFlags_AlwaysClamp);
-    atlas = std::clamp(atlas, 0, atlasCount - 1);
+    int& mode = gUiState.tileAtlasMode[window];
+    ImGui::RadioButton("Color (RGBA8)", &mode, 0);
+    ImGui::SameLine();
+    ImGui::RadioButton("Selection (R8)", &mode, 1);
 
-    const std::uint64_t texture = GraphicsTileAtlasDebugTexture(static_cast<TileAtlas>(atlas));
-    if (texture == 0) {
-        ImGui::TextUnformatted("The atlas texture could not be created.");
-        ImGui::End();
-        return;
+    if (mode == 0) {
+        const TileAtlasState& atlasState = gAppState.atlas;
+        const int atlasCount = atlasState.count;
+        int usedBlocks = 0;
+        for (std::size_t page = 0; page < std::size_t{atlasState.count} * kTileAtlasPages; ++page) {
+            usedBlocks += std::popcount(atlasState.used[page]);
+        }
+        ImGui::Text("%d of %d blocks used, %d atlases of %d", usedBlocks,
+                    atlasCount * kTileAtlasPages * kTileAtlasBlocks, atlasCount, static_cast<int>(atlasState.limit));
+        const auto busy = [](const auto& slots) {
+            return static_cast<int>(
+                std::ranges::count_if(slots, [](const TileSlot& slot) { return slot.state != TileSlotState::Free; }));
+        };
+        ImGui::Text("%d uploads, %d downloads in flight of %d", busy(gAppState.transfers.uploads),
+                    busy(gAppState.transfers.downloads), static_cast<int>(kTileTransferSlots));
+        int& atlas = gUiState.tileAtlasIndex[window];
+        ImGui::SliderInt("Atlas###atlas", &atlas, 0, atlasCount - 1, "%d", ImGuiSliderFlags_AlwaysClamp);
+        atlas = std::clamp(atlas, 0, atlasCount - 1);
+
+        const std::uint64_t texture = GraphicsTileAtlasDebugTexture(static_cast<TileAtlas>(atlas));
+        if (texture == 0) {
+            ImGui::TextUnformatted("The atlas texture could not be created.");
+            ImGui::End();
+            return;
+        }
+        constexpr float kColumns = kTileAtlasDebugColumns;
+        constexpr float kRows = kTileAtlasDebugRows;
+        const float cellSize = std::max(ImGui::GetContentRegionAvail().x / kColumns, 16.0f);
+        ImDrawList* drawList = ImGui::GetWindowDrawList();
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        for (TileAtlasPage slice = 0; slice < kTileAtlasPages; ++slice) {
+            const int cellRow = slice / kTileAtlasDebugColumns;
+            const auto column = static_cast<float>(slice % kTileAtlasDebugColumns);
+            const auto row = static_cast<float>(cellRow);
+            const ImVec2 min(origin.x + (column * cellSize), origin.y + (row * cellSize));
+            const ImVec2 max(min.x + cellSize, min.y + cellSize);
+            drawList->AddImage(ImTextureRef(texture), min, max, ImVec2(column / kColumns, row / kRows),
+                               ImVec2((column + 1.0f) / kColumns, (row + 1.0f) / kRows));
+            drawList->AddRect(min, max, IM_COL32(128, 128, 128, 255));
+        }
+        ImGui::Dummy(ImVec2(cellSize * kColumns, cellSize * kRows));
+    } else {
+        const SelectionAtlasState& selState = gAppState.selectionAtlas;
+        const int selCount = selState.count;
+        int usedPages = 0;
+        for (std::uint32_t c = 0; c < std::uint32_t{selState.count} * kSelectionAtlasChunks; ++c) {
+            usedPages += std::popcount(selState.used[c]);
+        }
+        ImGui::Text("%d of %d tiles used, %d atlases of %d (16 MiB/atlas)", usedPages,
+                    selCount * kSelectionAtlasPages, selCount, static_cast<int>(selState.limit));
+        int& selAtlas = gUiState.selectionAtlasIndex[window];
+        ImGui::SliderInt("Selection Atlas###selatlas", &selAtlas, 0, selCount - 1, "%d", ImGuiSliderFlags_AlwaysClamp);
+        selAtlas = std::clamp(selAtlas, 0, selCount - 1);
+
+        const std::uint64_t texture = GraphicsSelectionAtlasDebugTexture(static_cast<SelectionAtlas>(selAtlas));
+        if (texture == 0) {
+            ImGui::TextUnformatted("The selection atlas texture could not be created.");
+            ImGui::End();
+            return;
+        }
+        constexpr float kColumns = kSelectionAtlasDebugColumns;
+        constexpr float kRows = kSelectionAtlasDebugRows;
+        const float cellSize = std::max(ImGui::GetContentRegionAvail().x / kColumns, 12.0f);
+        ImDrawList* drawList = ImGui::GetWindowDrawList();
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        for (SelectionPage slice = 0; slice < kSelectionAtlasPages; ++slice) {
+            const int cellRow = slice / kSelectionAtlasDebugColumns;
+            const auto column = static_cast<float>(slice % kSelectionAtlasDebugColumns);
+            const auto row = static_cast<float>(cellRow);
+            const ImVec2 min(origin.x + (column * cellSize), origin.y + (row * cellSize));
+            const ImVec2 max(min.x + cellSize, min.y + cellSize);
+            drawList->AddImage(ImTextureRef(texture), min, max, ImVec2(column / kColumns, row / kRows),
+                               ImVec2((column + 1.0f) / kColumns, (row + 1.0f) / kRows));
+            drawList->AddRect(min, max, IM_COL32(96, 96, 96, 255));
+        }
+        ImGui::Dummy(ImVec2(cellSize * kColumns, cellSize * kRows));
     }
-    constexpr float kColumns = kTileAtlasDebugColumns;
-    constexpr float kRows = kTileAtlasDebugRows;
-    const float cellSize = std::max(ImGui::GetContentRegionAvail().x / kColumns, 16.0f);
-    ImDrawList* drawList = ImGui::GetWindowDrawList();
-    const ImVec2 origin = ImGui::GetCursorScreenPos();
-    for (TileAtlasPage slice = 0; slice < kTileAtlasPages; ++slice) {
-        const int cellRow = slice / kTileAtlasDebugColumns;
-        const auto column = static_cast<float>(slice % kTileAtlasDebugColumns);
-        const auto row = static_cast<float>(cellRow);
-        const ImVec2 min(origin.x + (column * cellSize), origin.y + (row * cellSize));
-        const ImVec2 max(min.x + cellSize, min.y + cellSize);
-        drawList->AddImage(ImTextureRef(texture), min, max, ImVec2(column / kColumns, row / kRows),
-                           ImVec2((column + 1.0f) / kColumns, (row + 1.0f) / kRows));
-        drawList->AddRect(min, max, IM_COL32(128, 128, 128, 255));
-    }
-    ImGui::Dummy(ImVec2(cellSize * kColumns, cellSize * kRows));
     ImGui::End();
 }
 
@@ -2850,6 +2907,16 @@ void SettingsWindow(Window window) noexcept {
     ImGui::SliderFloat(TextLabel(Text::TileLodBias), &gAppState.tileLodBias, kTileLodBiasMin, kTileLodBiasMax, "%+.2f",
                        ImGuiSliderFlags_AlwaysClamp);
     ImGui::SetItemTooltip("%s", TextGet(Text::TileLodBiasTip));
+    int vramBudgetMb = static_cast<int>(gAppState.vramBudgetMb);
+    const int vramMaxMb = gAppState.gpuVramMb >= kVramBudgetMinMb
+                            ? static_cast<int>(std::min<std::uint32_t>(kVramBudgetMaxMb, gAppState.gpuVramMb))
+                            : static_cast<int>(kVramBudgetMaxMb);
+    if (ImGui::SliderInt(TextLabel(Text::VramBudget), &vramBudgetMb, static_cast<int>(kVramBudgetMinMb), vramMaxMb,
+                         "%d MB", ImGuiSliderFlags_AlwaysClamp)) {
+        gAppState.vramBudgetMb = static_cast<std::uint32_t>(vramBudgetMb);
+        AppVramBudgetApply();
+    }
+    ImGui::SetItemTooltip("%s", TextGet(Text::VramBudgetTip));
     // In percent, as the view panel shows the zoom.
     constexpr ImGuiSliderFlags kZoomFlags = ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp;
     float zoomDefault = gAppState.zoomDefault * 100.0f;

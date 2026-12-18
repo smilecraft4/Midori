@@ -53,7 +53,7 @@ namespace {
     atlas.pinned[page] |= mask;
     owner.level = level;
     for (std::uint8_t b = block; b < block + TileAtlasLevelBlocks(level); ++b) {
-        atlas.owners[page][b] = owner;
+        TileAtlasOwnerAt(atlas, page, b) = owner;
     }
     return TileAtlasCellMake(page, block, level);
 }
@@ -123,7 +123,7 @@ namespace {
         if (b >= end) {
             break;
         }
-        TileAtlasOwner& owner = atlas.owners[page][b];
+        TileAtlasOwner& owner = TileAtlasOwnerAt(atlas, page, static_cast<std::uint8_t>(b));
         const TileState* tile = TileOwnerResolve(owner);
         if (!tile || tile->visibleFrame >= bestAge || !TileEvictable(owner.canvas, *tile)) {
             return std::nullopt;
@@ -172,13 +172,89 @@ namespace {
             ++b;
             continue;
         }
-        TileState* tile = TileOwnerResolve(atlas.owners[page][b]);
-        MIDORI_ASSERT(tile && TileEvictable(atlas.owners[page][b].canvas, *tile),
+        TileAtlasOwner& evictOwner = TileAtlasOwnerAt(atlas, page, static_cast<std::uint8_t>(b));
+        TileState* tile = TileOwnerResolve(evictOwner);
+        MIDORI_ASSERT(tile && TileEvictable(evictOwner.canvas, *tile),
                       "atlas page {} block {} became unevictable", page, b);
-        b += TileAtlasLevelBlocks(atlas.owners[page][b].level);
+        b += TileAtlasLevelBlocks(evictOwner.level);
         TileEvict(*tile);
     }
     return TileAtlasCellPlace(page, bestOrigin, level, owner);
+}
+
+[[nodiscard]] TileState* SelectionOwnerResolve(SelectionOwner& owner) noexcept {
+    if (owner.canvas == kCanvasInvalid) {
+        return nullptr;
+    }
+    CanvasState& canvas = gAppState.canvases[owner.canvas];
+    if (owner.tileIndex < canvas.tiles.size() && canvas.tiles[owner.tileIndex].key == owner.key) {
+        return &canvas.tiles[owner.tileIndex];
+    }
+    const auto found = canvas.tileIndices.find(owner.key);
+    if (found == canvas.tileIndices.end()) {
+        return nullptr;
+    }
+    owner.tileIndex = found->second;
+    return &canvas.tiles[found->second];
+}
+
+[[nodiscard]] TileAtlasCell SelectionAtlasPlace(SelectionPage page, SelectionOwner owner) noexcept {
+    SelectionAtlasState& sel = gAppState.selectionAtlas;
+    const std::uint32_t chunk = page / kSelectionChunkBits;
+    const std::uint64_t bit = std::uint64_t{1} << (page % kSelectionChunkBits);
+    sel.used[chunk] |= bit;
+    sel.pinned[chunk] |= bit;
+    SelectionOwnerAt(sel, page) = owner;
+    return SelectionCellMake(page);
+}
+
+[[nodiscard]] TileAtlasCell SelectionAtlasPlaceFree(SelectionOwner owner) noexcept {
+    ZoneScopedN("SelectionAtlasPlaceFree");
+    const SelectionAtlasState& sel = gAppState.selectionAtlas;
+    const std::uint32_t chunkEnd = std::uint32_t{sel.count} * kSelectionAtlasChunks;
+    for (std::uint32_t c = 0; c < chunkEnd; ++c) {
+        // Chunk 0 bit 0 is kSelectionPageClear (reserved during GraphicsInit, marked used).
+        const std::uint64_t avail = ~sel.used[c];
+        if (avail != 0) {
+            const auto bit = static_cast<std::uint32_t>(std::countr_zero(avail));
+            return SelectionAtlasPlace(static_cast<SelectionPage>((c * kSelectionChunkBits) + bit), owner);
+        }
+    }
+    return kTileAtlasCellInvalid;
+}
+
+[[nodiscard]] TileAtlasCell SelectionAtlasPlaceEvicting(SelectionOwner owner) noexcept {
+    ZoneScopedN("SelectionAtlasPlaceEvicting");
+    SelectionAtlasState& sel = gAppState.selectionAtlas;
+    SelectionPage bestPage = kSelectionAtlasPageMax;
+    std::uint32_t bestAge = gAppState.frame > 0 ? gAppState.frame : std::numeric_limits<std::uint32_t>::max();
+    const std::uint32_t chunkEnd = std::uint32_t{sel.count} * kSelectionAtlasChunks;
+    for (std::uint32_t c = 0; c < chunkEnd && bestAge > 0; ++c) {
+        std::uint64_t candidates = sel.used[c] & ~(sel.visible[c] | sel.pinned[c]);
+        while (candidates != 0) {
+            const auto bit = static_cast<std::uint32_t>(std::countr_zero(candidates));
+            candidates &= candidates - 1;
+            const auto page = static_cast<SelectionPage>((c * kSelectionChunkBits) + bit);
+            SelectionOwner& cur = SelectionOwnerAt(sel, page);
+            const TileState* tile = SelectionOwnerResolve(cur);
+            if (!tile || tile->visibleFrame >= bestAge || !TileEvictable(cur.canvas, *tile)) {
+                continue;
+            }
+            bestPage = page;
+            bestAge = tile->visibleFrame;
+            if (bestAge == 0) {
+                break;
+            }
+        }
+    }
+    if (bestPage == kSelectionAtlasPageMax) {
+        return kTileAtlasCellInvalid;
+    }
+    TileState* tile = SelectionOwnerResolve(SelectionOwnerAt(sel, bestPage));
+    MIDORI_ASSERT(tile && TileEvictable(SelectionOwnerAt(sel, bestPage).canvas, *tile),
+                  "selection page {} became unevictable", bestPage);
+    TileEvict(*tile);
+    return SelectionAtlasPlace(bestPage, owner);
 }
 
 } // namespace
@@ -216,7 +292,7 @@ TileAtlasCell TileAtlasCellTake(std::uint8_t level, Canvas canvas, TileKey key) 
     TileAtlasState& atlas = gAppState.atlas;
     if (const TileAtlasCell cell = TileAtlasCellPlaceFree(level, owner); cell != kTileAtlasCellInvalid) {
         // When the newest atlas crosses 50% page occupancy, prefetch the next atlas asynchronously in VRAM.
-        if (atlas.count > 0 && atlas.count < kTileAtlasMax) {
+        if (atlas.count > 0 && atlas.count < atlas.limit) {
             const std::uint32_t lastStart = static_cast<std::uint32_t>(atlas.count - 1) * kTileAtlasPages;
             std::uint32_t usedPages = 0;
             for (std::uint32_t p = lastStart; p < lastStart + kTileAtlasPages; ++p) {
@@ -229,7 +305,7 @@ TileAtlasCell TileAtlasCellTake(std::uint8_t level, Canvas canvas, TileKey key) 
         return cell;
     }
     // A new atlas before any eviction: evicted tiles cost a transfer to show again.
-    if (atlas.count < kTileAtlasMax) {
+    if (atlas.count < atlas.limit) {
         if (GraphicsTileAtlasCreate(atlas.count)) {
             ++atlas.count;
             return TileAtlasCellPlaceFree(level, owner);
@@ -242,8 +318,49 @@ TileAtlasCell TileAtlasCellTake(std::uint8_t level, Canvas canvas, TileKey key) 
     return TileAtlasCellPlaceEvicting(level, owner);
 }
 
+TileAtlasCell SelectionAtlasCellTake(Canvas canvas, TileKey key) noexcept {
+    ZoneScopedN("SelectionAtlasCellTake");
+    const SelectionOwner owner{.key = key, .canvas = canvas};
+    SelectionAtlasState& sel = gAppState.selectionAtlas;
+    if (const TileAtlasCell cell = SelectionAtlasPlaceFree(owner); cell != kTileAtlasCellInvalid) {
+        if (sel.count > 0 && sel.count < sel.limit) {
+            const std::uint32_t lastChunkStart = static_cast<std::uint32_t>(sel.count - 1) * kSelectionAtlasChunks;
+            std::uint32_t used = 0;
+            for (std::uint32_t c = lastChunkStart; c < lastChunkStart + kSelectionAtlasChunks; ++c) {
+                used += static_cast<std::uint32_t>(std::popcount(sel.used[c]));
+            }
+            if (used >= kSelectionAtlasPages / 2) {
+                GraphicsSelectionAtlasPrefetch(sel.count);
+            }
+        }
+        return cell;
+    }
+    if (sel.count < sel.limit) {
+        if (GraphicsSelectionAtlasCreate(sel.count)) {
+            ++sel.count;
+            return SelectionAtlasPlaceFree(owner);
+        }
+        if (GraphicsSelectionAtlasPending()) {
+            return kTileAtlasCellInvalid;
+        }
+    }
+    return SelectionAtlasPlaceEvicting(owner);
+}
+
 void TileAtlasCellFree(TileAtlasCell cell) noexcept {
     ZoneScopedN("TileAtlasCellFree");
+    if (TileAtlasCellIsSelection(cell)) {
+        SelectionAtlasState& sel = gAppState.selectionAtlas;
+        const SelectionPage page = SelectionCellPage(cell);
+        const std::uint32_t chunk = page / kSelectionChunkBits;
+        const std::uint64_t bit = std::uint64_t{1} << (page % kSelectionChunkBits);
+        MIDORI_ASSERT((sel.used[chunk] & bit) != 0, "selection cell {:#x} not taken", cell);
+        sel.used[chunk] &= ~bit;
+        sel.visible[chunk] &= ~bit;
+        sel.pinned[chunk] &= ~bit;
+        SelectionOwnerAt(sel, page) = {};
+        return;
+    }
     TileAtlasState& atlas = gAppState.atlas;
     const TileAtlasPage page = TileAtlasCellPage(cell);
     const std::uint8_t block = TileAtlasCellBlock(cell);
@@ -254,12 +371,23 @@ void TileAtlasCellFree(TileAtlasCell cell) noexcept {
     atlas.visible[page] &= ~mask;
     atlas.pinned[page] &= ~mask;
     for (std::uint8_t b = block; b < block + TileAtlasLevelBlocks(level); ++b) {
-        atlas.owners[page][b] = {};
+        TileAtlasOwnerAt(atlas, page, b) = {};
     }
 }
 
 void TileAtlasCellOwn(TileAtlasCell cell, Canvas canvas, TileKey key) noexcept {
     ZoneScopedN("TileAtlasCellOwn");
+    if (TileAtlasCellIsSelection(cell)) {
+        SelectionAtlasState& sel = gAppState.selectionAtlas;
+        const SelectionPage page = SelectionCellPage(cell);
+        const std::uint32_t chunk = page / kSelectionChunkBits;
+        const std::uint64_t bit = std::uint64_t{1} << (page % kSelectionChunkBits);
+        if (canvas == kCanvasInvalid) {
+            sel.pinned[chunk] |= bit;
+        }
+        SelectionOwnerAt(sel, page) = SelectionOwner{.key = key, .canvas = canvas};
+        return;
+    }
     const TileAtlasPage page = TileAtlasCellPage(cell);
     const std::uint8_t block = TileAtlasCellBlock(cell);
     const std::uint8_t level = TileAtlasCellLevel(cell);
@@ -267,16 +395,23 @@ void TileAtlasCellOwn(TileAtlasCell cell, Canvas canvas, TileKey key) noexcept {
         gAppState.atlas.pinned[page] |= BlockMask(block, level);
     }
     for (std::uint8_t b = block; b < block + TileAtlasLevelBlocks(level); ++b) {
-        gAppState.atlas.owners[page][b] = TileAtlasOwner{.key = key, .canvas = canvas, .level = level};
+        TileAtlasOwnerAt(gAppState.atlas, page, b) = TileAtlasOwner{.key = key, .canvas = canvas, .level = level};
     }
 }
 
 void TileAtlasVisibleClear() noexcept {
     gAppState.atlas.visible.fill(0);
+    gAppState.selectionAtlas.visible.fill(0);
 }
 
 void TileAtlasCellMarkVisible(TileAtlasCell cell) noexcept {
     if (cell == kTileAtlasCellInvalid) {
+        return;
+    }
+    if (TileAtlasCellIsSelection(cell)) {
+        const SelectionPage page = SelectionCellPage(cell);
+        gAppState.selectionAtlas.visible[page / kSelectionChunkBits] |=
+            std::uint64_t{1} << (page % kSelectionChunkBits);
         return;
     }
     gAppState.atlas.visible[TileAtlasCellPage(cell)] |=
@@ -287,11 +422,22 @@ void TileAtlasCellSyncPinned(const TileState& tile) noexcept {
     if (tile.cell == kTileAtlasCellInvalid) {
         return;
     }
-    const TileAtlasPage page = TileAtlasCellPage(tile.cell);
-    const std::uint64_t mask = BlockMask(TileAtlasCellBlock(tile.cell), TileAtlasCellLevel(tile.cell));
     const bool pin = !HasAnyFlag(tile.flags, TileFlags::Loaded)
                   || !(TilePersisted(tile.flags) || HasAnyFlag(tile.flags, TileFlags::Composite))
                   || tile.transfer != TileTransfer::None;
+    if (TileAtlasCellIsSelection(tile.cell)) {
+        const SelectionPage page = SelectionCellPage(tile.cell);
+        const std::uint32_t chunk = page / kSelectionChunkBits;
+        const std::uint64_t bit = std::uint64_t{1} << (page % kSelectionChunkBits);
+        if (pin) {
+            gAppState.selectionAtlas.pinned[chunk] |= bit;
+        } else {
+            gAppState.selectionAtlas.pinned[chunk] &= ~bit;
+        }
+        return;
+    }
+    const TileAtlasPage page = TileAtlasCellPage(tile.cell);
+    const std::uint64_t mask = BlockMask(TileAtlasCellBlock(tile.cell), TileAtlasCellLevel(tile.cell));
     if (pin) {
         gAppState.atlas.pinned[page] |= mask;
     } else {
@@ -308,9 +454,14 @@ Result<void> TileNew(Tile tile) noexcept {
     if (canvas.tileIndices.contains(key)) {
         return {};
     }
-    const TileAtlasCell cell = TileAtlasCellTake(tile.mip, tile.canvas, key);
+    const bool isSelection = tile.layer == canvas.selection && tile.mip == 0;
+    const TileAtlasCell cell = isSelection ? SelectionAtlasCellTake(tile.canvas, key)
+                                           : TileAtlasCellTake(tile.mip, tile.canvas, key);
     if (cell == kTileAtlasCellInvalid) {
-        MIDORI_LOG_WARN("TileNew: all {} atlas pages hold visible or unsaved tiles", kTileAtlasPageMax);
+        MIDORI_LOG_WARN("TileNew: all {} {} pages hold visible or unsaved tiles",
+                        isSelection ? std::uint32_t{gAppState.selectionAtlas.limit} * kSelectionAtlasPages
+                                    : std::uint32_t{gAppState.atlas.limit} * kTileAtlasPages,
+                        isSelection ? "selection" : "atlas");
         return std::unexpected(Error::TileAtlasFull);
     }
     TileInsert(canvas, key, cell);

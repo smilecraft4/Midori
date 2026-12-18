@@ -102,17 +102,19 @@ void StrokeMipsPrepare(Canvas canvasId, TileKey key) noexcept {
 // is still clear, so the clear cell serves as its backup.
 void StrokeTileAttach(CanvasState& canvas, StrokeTile& tile, TileState& tileState, bool created) noexcept {
     ZoneScopedN("StrokeTileAttach");
+    const bool isSelection = TileAtlasCellIsSelection(tileState.cell);
     if (created) {
         tile.cell = tileState.cell;
-        tile.backupCell = kTileAtlasCellClear;
+        tile.backupCell = isSelection ? kSelectionCellClear : kTileAtlasCellClear;
         tile.backedUp = true;
         ++tileState.edits;
         return;
     }
-    const TileAtlasCell backupCell = TileAtlasCellTake(TileKeyMip(tile.key), kCanvasInvalid, tile.key);
+    const TileAtlasCell backupCell = isSelection ? SelectionAtlasCellTake(kCanvasInvalid, tile.key)
+                                                 : TileAtlasCellTake(TileKeyMip(tile.key), kCanvasInvalid, tile.key);
     if (backupCell == kTileAtlasCellInvalid) {
         // If a new atlas is being allocated asynchronously, leave tile.cell invalid so StrokeUpdate retries once ready.
-        if (GraphicsTileAtlasPending()) {
+        if (isSelection ? GraphicsSelectionAtlasPending() : GraphicsTileAtlasPending()) {
             return;
         }
         tile.cell = tileState.cell;
@@ -1039,7 +1041,8 @@ void StrokeRelease() noexcept {
     StrokeState& stroke = gAppState.stroke;
     // The GPU may still read a backup in a frame in flight; its next fill is recorded after that frame.
     for (const StrokeTile& tile : stroke.tiles) {
-        if (tile.backupCell != kTileAtlasCellInvalid && tile.backupCell != kTileAtlasCellClear) {
+        if (tile.backupCell != kTileAtlasCellInvalid && tile.backupCell != kTileAtlasCellClear
+            && tile.backupCell != kSelectionCellClear) {
             TileAtlasCellFree(tile.backupCell);
         }
     }

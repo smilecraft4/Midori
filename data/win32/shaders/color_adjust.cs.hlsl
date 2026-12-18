@@ -3,8 +3,9 @@
 // One UAV per atlas, volatile like the tile pipeline's SRVs; b1 holds the baked 64-sample level curve.
 #define COLOR_ADJUST_ROOT_SIGNATURE                                                                    \
     "RootConstants(num32BitConstants = 11, b0),"                                                       \
-    "DescriptorTable(UAV(u0, numDescriptors = 16, flags = DESCRIPTORS_VOLATILE)),"                     \
-    "CBV(b1)"
+    "DescriptorTable(UAV(u0, numDescriptors = 256, flags = DESCRIPTORS_VOLATILE)),"                    \
+    "CBV(b1),"                                                                                         \
+    "DescriptorTable(UAV(u0, space = 1, numDescriptors = 32, flags = DESCRIPTORS_VOLATILE))"
 
 static const uint kColorAdjustGroupSize = 8;
 static const uint kColorAdjustMaskEmpty = 0xFFFFFFFE;
@@ -37,6 +38,7 @@ cbuffer LevelCurve : register(b1) {
 };
 
 RWTexture2DArray<float4> tilePools[kTileAtlasMax] : register(u0);
+RWTexture2DArray<float> selectionPools[kSelectionAtlasMax] : register(u0, space1);
 
 float4 Load(uint page, uint2 texel) {
     return tilePools[TileAtlasPageAtlas(page)][uint3(texel, TileAtlasPageSlice(page))];
@@ -106,7 +108,7 @@ void CSMain(uint2 id : SV_DispatchThreadID) {
     const float4 before = Load(srcPage, texel);
     float4 result = before;
     if (maskPage != kColorAdjustMaskEmpty) {
-        const float mask = Load(maskPage, texel).a;
+        const float mask = selectionPools[SelectionPageAtlas(maskPage)][uint3(texel, SelectionPageSlice(maskPage))];
         if (mask > 0.0) {
             if (mode == kColorAdjustModeTweak) {
                 if (before.a > 1e-5) {

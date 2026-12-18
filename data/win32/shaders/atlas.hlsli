@@ -3,11 +3,14 @@
 
 // Mirrors the tile atlas constants and cell encoding in canvas.hpp. The root signatures spell kTileAtlasMax out as
 // their numDescriptors.
-static const uint kTileAtlasMax = 16;
+static const uint kTileAtlasMax = 256;
 static const uint kTileAtlasPages = 64;
 static const uint kTileAtlasBlockSize = 32;
 static const uint kTileTexels = 256;
 static const uint kTileAtlasCellInvalid = 0xFFFFFFFF;
+static const uint kSelectionAtlasMax = 32;
+static const uint kSelectionAtlasPages = 256;
+static const uint kSelectionCellFlag = 0x40000000;
 
 uint TileAtlasPageAtlas(uint page) {
     return page / kTileAtlasPages;
@@ -15,6 +18,18 @@ uint TileAtlasPageAtlas(uint page) {
 
 uint TileAtlasPageSlice(uint page) {
     return page % kTileAtlasPages;
+}
+
+uint SelectionPageAtlas(uint page) {
+    return page / kSelectionAtlasPages;
+}
+
+uint SelectionPageSlice(uint page) {
+    return page % kSelectionAtlasPages;
+}
+
+uint SelectionCellPage(uint cell) {
+    return (cell & ~kSelectionCellFlag) >> 8;
 }
 
 // A cell is page << 8 | Morton index of its first block << 2 | level.

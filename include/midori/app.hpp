@@ -327,6 +327,7 @@ struct AppState {
     std::array<CanvasViewState, kCanvasViewMax> canvasViews;
     std::array<WindowLayout, kWindowMax> layouts; // indexed by window
     TileAtlasState atlas;
+    SelectionAtlasState selectionAtlas;
     TileTransfersState transfers;
     HistoryPoolState historyPool;
     NavigateState navigate;
@@ -364,6 +365,8 @@ struct AppState {
     WindowCreateInfo windowPlacement; // the last window closed, or the first open at exit; its title unused
     CanvasFilter canvasFilter{CanvasFilter::Lanczos2}; // every view's
     float tileLodBias{0.0f};                           // added to log2(1 / zoom) when picking a view's tile level
+    std::uint32_t vramBudgetMb{kVramBudgetDefaultMb};  // user VRAM budget for color + selection tile pools
+    std::uint32_t gpuVramMb{};                         // detected dedicated GPU VRAM in MiB (0 if unknown)
     float zoomDefault{1.0f};                           // the zoom a new or reset view takes
     float zoomMin{kViewportZoomMin};                   // the settings' limits of every view
     float zoomMax{kViewportZoomMax};
@@ -396,6 +399,8 @@ void AppWindowFrame(Window window) noexcept;
 // Heavy per-frame render prep (tile visibility, stroke/history sync, tile streaming). Call only when a window is ready
 // to submit a frame.
 void AppRender() noexcept;
+// Recomputes color and selection tile pool atlas limits from `gAppState.vramBudgetMb`.
+void AppVramBudgetApply() noexcept;
 // Milliseconds until the next timed update (such as the selection outline's dash step), or std::nullopt when none is
 // active and the main loop can wait indefinitely for input.
 [[nodiscard]] std::optional<std::uint32_t> AppWaitTimeoutMs() noexcept;

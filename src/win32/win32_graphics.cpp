@@ -56,6 +56,8 @@ constexpr float kWindowBackground[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
 constexpr DXGI_FORMAT kTileFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr PixelFormat kTilePixelFormat = PixelFormat::RGBA8;
+constexpr DXGI_FORMAT kSelectionFormat = DXGI_FORMAT_R8_UNORM;
+constexpr PixelFormat kSelectionPixelFormat = PixelFormat::R8;
 // Page table entries per frame in flight, shared by the views drawn in it: a 4K view zoomed out to 1/64 needs about
 // half a million.
 constexpr std::size_t kPageTableEntriesMax = std::size_t{1} << 21;
@@ -71,6 +73,17 @@ constexpr D3D12_UNORDERED_ACCESS_VIEW_DESC kTilePoolUavDesc{
     .Format = kTileFormat,
     .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
     .Texture2DArray = {.MipSlice = 0, .FirstArraySlice = 0, .ArraySize = kTileAtlasPages, .PlaneSlice = 0},
+};
+constexpr D3D12_SHADER_RESOURCE_VIEW_DESC kSelectionPoolSrvDesc{
+    .Format = kSelectionFormat,
+    .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+    .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+    .Texture2DArray = {.MostDetailedMip = 0, .MipLevels = 1, .FirstArraySlice = 0, .ArraySize = kSelectionAtlasPages},
+};
+constexpr D3D12_UNORDERED_ACCESS_VIEW_DESC kSelectionPoolUavDesc{
+    .Format = kSelectionFormat,
+    .ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+    .Texture2DArray = {.MipSlice = 0, .FirstArraySlice = 0, .ArraySize = kSelectionAtlasPages, .PlaneSlice = 0},
 };
 
 // The tile under the view's center. The canvas pass works in canvas units from it, so its numbers stay small.
@@ -95,11 +108,15 @@ struct CanvasViewConstants {
 constexpr UINT kCanvasViewRootParameter = 0;
 constexpr UINT kPageTableRootParameter = 1;
 constexpr UINT kTilePoolRootParameter = 2;
+constexpr UINT kSelectionPoolRootParameter = 3;
 // One SRV and one UAV per atlas, null until it is created.
 constexpr UINT kTilePoolFirstView = 0;
 constexpr UINT kTilePoolFirstUav = kTilePoolFirstView + kTileAtlasMax;
-constexpr UINT kTileAtlasDebugView = kTilePoolFirstUav + kTileAtlasMax;
-constexpr UINT kBrushTextureFirstView = kTileAtlasDebugView + 1;
+constexpr UINT kSelectionPoolFirstView = kTilePoolFirstUav + kTileAtlasMax;
+constexpr UINT kSelectionPoolFirstUav = kSelectionPoolFirstView + kSelectionAtlasMax;
+constexpr UINT kTileAtlasDebugView = kSelectionPoolFirstUav + kSelectionAtlasMax;
+constexpr UINT kSelectionAtlasDebugView = kTileAtlasDebugView + 1;
+constexpr UINT kBrushTextureFirstView = kSelectionAtlasDebugView + 1;
 constexpr UINT kUiTextureFirstView = kBrushTextureFirstView + (kToolShadersMax * kMdslTexturesMax);
 constexpr UINT kCanvasViewConstantCount = sizeof(CanvasViewConstants) / sizeof(std::uint32_t);
 static_assert(kCanvasViewConstantCount == 13, "must match num32BitConstants in TILE_ROOT_SIGNATURE");
@@ -128,12 +145,14 @@ struct StrokeConstants {
     std::uint32_t mode;
     std::uint32_t maskPage; // the selection's mask tile, or kStrokeMask*
     std::uint32_t shape;
+    std::uint32_t isSelection; // 1: dstPage and srcPage live in selectionPools (R8)
 };
 constexpr UINT kStrokeConstantsRootParameter = 0;
 constexpr UINT kStrokeDabsRootParameter = 1;
 constexpr UINT kStrokeTilePoolRootParameter = 2;
 constexpr UINT kStrokeBrushRootParameter = 3;
 constexpr UINT kStrokeBrushTexturesRootParameter = 4;
+constexpr UINT kStrokeSelectionPoolRootParameter = 5;
 // The stroke's brush. Mirrors the Brush cbuffer in stroke.cs.hlsl.
 struct StrokeBrushConstants {
     TileGridPos origin;
@@ -152,7 +171,7 @@ constexpr D3D12_SHADER_RESOURCE_VIEW_DESC kBrushTextureSrvDesc{
     .Texture2D = {.MostDetailedMip = 0, .MipLevels = 1, .PlaneSlice = 0, .ResourceMinLODClamp = 0.0f},
 };
 constexpr UINT kStrokeConstantCount = sizeof(StrokeConstants) / sizeof(std::uint32_t);
-static_assert(kStrokeConstantCount == 16, "must match num32BitConstants in STROKE_ROOT_SIGNATURE");
+static_assert(kStrokeConstantCount == 17, "must match num32BitConstants in STROKE_ROOT_SIGNATURE");
 // Mirror kStrokeMask* in stroke.cs.hlsl: nothing is selected, so nothing clips; nothing is selected in this tile.
 constexpr std::uint32_t kStrokeMaskNone = 0xFFFFFFFF;
 constexpr std::uint32_t kStrokeMaskEmpty = 0xFFFFFFFE;
@@ -175,6 +194,7 @@ static_assert(sizeof(ColorAdjustConstants) == 11 * sizeof(std::uint32_t));
 constexpr UINT kColorAdjustConstantsRootParameter = 0;
 constexpr UINT kColorAdjustTilePoolRootParameter = 1;
 constexpr UINT kColorAdjustCurveRootParameter = 2;
+constexpr UINT kColorAdjustSelectionPoolRootParameter = 3;
 constexpr UINT kColorAdjustConstantCount = sizeof(ColorAdjustConstants) / sizeof(std::uint32_t);
 constexpr std::uint32_t kColorAdjustGroupSize = 8;
 
@@ -197,6 +217,7 @@ struct TransformConstants {
 constexpr UINT kTransformConstantsRootParameter = 0;
 constexpr UINT kTransformTableRootParameter = 1;
 constexpr UINT kTransformTilePoolRootParameter = 2;
+constexpr UINT kTransformSelectionPoolRootParameter = 3;
 constexpr UINT kTransformConstantCount = sizeof(TransformConstants) / sizeof(std::uint32_t);
 static_assert(kTransformConstantCount == 21, "must match num32BitConstants in TRANSFORM_ROOT_SIGNATURE");
 // Mirrors kTransformPageNone in transform.cs.hlsl.
@@ -233,6 +254,7 @@ constexpr std::size_t kCompositeSourcesMax = std::size_t{1} << 16;
 constexpr UINT kHistoryOpsRootParameter = 0;
 constexpr UINT kHistoryStoreRootParameter = 1;
 constexpr UINT kHistoryTilePoolRootParameter = 2;
+constexpr UINT kHistorySelectionPoolRootParameter = 3;
 constexpr UINT kHistoryGroupSize = 8;
 constexpr DXGI_FORMAT kSwapChainFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
 constexpr UINT kSwapChainFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
@@ -347,27 +369,41 @@ void ReleaseWindow(Win32SwapChain& slot) noexcept {
 
 // Mip 0 of the cell's page; a cell smaller than the page sits at TileAtlasCellX/Y in it.
 [[nodiscard]] CD3DX12_TEXTURE_COPY_LOCATION TilePoolLocation(TileAtlasCell cell) noexcept {
+    if (TileAtlasCellIsSelection(cell)) {
+        const SelectionPage page = SelectionCellPage(cell);
+        return {gGraphicsState.selectionPools[SelectionPageAtlas(page)], SelectionPageSlice(page)};
+    }
     const TileAtlasPage page = TileAtlasCellPage(cell);
     return {gGraphicsState.tilePools[TileAtlasPageAtlas(page)], TilePoolSubresource(page)};
 }
 
 [[nodiscard]] D3D12_BOX TileCellBox(TileAtlasCell cell) noexcept {
+    if (TileAtlasCellIsSelection(cell)) {
+        return D3D12_BOX{.left = 0, .top = 0, .front = 0, .right = kTileTexels, .bottom = kTileTexels, .back = 1};
+    }
     const std::uint32_t size = TileLevelSize(TileAtlasCellLevel(cell));
     const UINT x = TileAtlasCellX(cell);
     const UINT y = TileAtlasCellY(cell);
     return D3D12_BOX{.left = x, .top = y, .front = 0, .right = x + size, .bottom = y + size, .back = 1};
 }
 
-// Every created atlas, whole.
+// Every created color and selection atlas, whole.
 void TilePoolsTransition(D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) noexcept {
-    std::array<D3D12_RESOURCE_BARRIER, kTileAtlasMax> barriers{};
+    std::array<D3D12_RESOURCE_BARRIER, std::size_t{kTileAtlasMax} + kSelectionAtlasMax> barriers{};
     UINT count = 0;
     for (ID3D12Resource* pool : gGraphicsState.tilePools) {
         if (pool) {
             barriers[count++] = CD3DX12_RESOURCE_BARRIER::Transition(pool, before, after);
         }
     }
-    gGraphicsState.list->ResourceBarrier(count, barriers.data());
+    for (ID3D12Resource* pool : gGraphicsState.selectionPools) {
+        if (pool) {
+            barriers[count++] = CD3DX12_RESOURCE_BARRIER::Transition(pool, before, after);
+        }
+    }
+    if (count > 0) {
+        gGraphicsState.list->ResourceBarrier(count, barriers.data());
+    }
 }
 
 // Background prefetch of the next tile atlas's VRAM resource (ID3D12Device::CreateCommittedResource is free-threaded).
@@ -436,6 +472,70 @@ TilePoolPrefetchState gTilePoolPrefetch{};
                                            ViewCpu(kTilePoolFirstView + atlas));
     state.device->CreateUnorderedAccessView(state.tilePools[atlas], nullptr, &kTilePoolUavDesc,
                                             ViewCpu(kTilePoolFirstUav + atlas));
+    return {};
+}
+
+struct SelectionPoolPrefetchState {
+    std::thread thread;
+    ID3D12Resource* resource{};
+    std::atomic<bool> done{false};
+    SelectionAtlas atlas{kSelectionAtlasMax};
+};
+
+SelectionPoolPrefetchState gSelectionPoolPrefetch{};
+
+[[nodiscard]] ID3D12Resource* SelectionPoolAllocResource(ID3D12Device* device) noexcept {
+    ZoneScopedN("SelectionPoolAllocResource");
+    const CD3DX12_HEAP_PROPERTIES heap(D3D12_HEAP_TYPE_DEFAULT);
+    const CD3DX12_RESOURCE_DESC desc =
+        CD3DX12_RESOURCE_DESC::Tex2D(kSelectionFormat, kTileTexels, kTileTexels, kSelectionAtlasPages, 1, 1, 0,
+                                     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    ID3D12Resource* resource = nullptr;
+    HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &desc,
+                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                 IID_PPV_ARGS(&resource));
+    if (FAILED(hr)) {
+        hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                             IID_PPV_ARGS(&resource));
+    }
+    if (FAILED(hr)) {
+        LogHresult("ID3D12Device::CreateCommittedResource(selection)", hr);
+        return nullptr;
+    }
+    return resource;
+}
+
+[[nodiscard]] Result<void> SelectionPoolCreate(SelectionAtlas atlas) noexcept {
+    ZoneScopedN("SelectionPoolCreate");
+    GraphicsState& state = gGraphicsState;
+    ID3D12Resource* resource = nullptr;
+    if (atlas == 0) {
+        resource = SelectionPoolAllocResource(state.device);
+    } else {
+        if (gSelectionPoolPrefetch.atlas != atlas) {
+            GraphicsSelectionAtlasPrefetch(atlas);
+            return std::unexpected(Error::TileAtlasFull);
+        }
+        if (!gSelectionPoolPrefetch.done.load(std::memory_order_acquire)) {
+            return std::unexpected(Error::TileAtlasFull);
+        }
+        if (gSelectionPoolPrefetch.thread.joinable()) {
+            gSelectionPoolPrefetch.thread.join();
+        }
+        resource = std::exchange(gSelectionPoolPrefetch.resource, nullptr);
+        gSelectionPoolPrefetch.done.store(false, std::memory_order_relaxed);
+        gSelectionPoolPrefetch.atlas = kSelectionAtlasMax;
+    }
+    if (!resource) {
+        state.selectionPools[atlas] = nullptr;
+        return std::unexpected(Error::TileAtlasFull);
+    }
+    state.selectionPools[atlas] = resource;
+    state.device->CreateShaderResourceView(state.selectionPools[atlas], &kSelectionPoolSrvDesc,
+                                           ViewCpu(kSelectionPoolFirstView + atlas));
+    state.device->CreateUnorderedAccessView(state.selectionPools[atlas], nullptr, &kSelectionPoolUavDesc,
+                                            ViewCpu(kSelectionPoolFirstUav + atlas));
     return {};
 }
 
@@ -539,13 +639,16 @@ void RecordHistory() noexcept {
     const std::size_t frameOps = std::size_t{state.allocatorIndex} * kHistorySlotsMax;
     for (std::size_t i = 0; i < ops.size(); ++i) {
         const HistoryOp& op = ops[i];
-        const std::uint32_t x = TileAtlasCellX(op.cell) + (TileBlockX(op.block) * kTileAtlasBlockSize);
-        const std::uint32_t y = TileAtlasCellY(op.cell) + (TileBlockY(op.block) * kTileAtlasBlockSize);
+        const bool isSel = TileAtlasCellIsSelection(op.cell);
+        const std::uint32_t x =
+            (isSel ? 0u : TileAtlasCellX(op.cell)) + (TileBlockX(op.block) * kTileAtlasBlockSize);
+        const std::uint32_t y =
+            (isSel ? 0u : TileAtlasCellY(op.cell)) + (TileBlockY(op.block) * kTileAtlasBlockSize);
         state.historyOpsMapped[frameOps + i] = HistoryGpuOp{
             .slot = op.slot,
-            .page = TileAtlasCellPage(op.cell),
+            .page = isSel ? std::uint32_t{SelectionCellPage(op.cell)} : std::uint32_t{TileAtlasCellPage(op.cell)},
             .origin = x | (y << 16),
-            .swap = op.swap ? 1u : 0u,
+            .swap = (op.swap ? 1u : 0u) | (isSel ? 2u : 0u),
         };
     }
     state.list->SetComputeRootSignature(state.historyRootSignature);
@@ -555,6 +658,7 @@ void RecordHistory() noexcept {
     state.list->SetComputeRootUnorderedAccessView(kHistoryStoreRootParameter,
                                                   state.historyStore->GetGPUVirtualAddress());
     state.list->SetComputeRootDescriptorTable(kHistoryTilePoolRootParameter, ViewGpu(kTilePoolFirstUav));
+    state.list->SetComputeRootDescriptorTable(kHistorySelectionPoolRootParameter, ViewGpu(kSelectionPoolFirstUav));
     TilePoolsTransition(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     constexpr UINT kGroups = kTileAtlasBlockSize / kHistoryGroupSize;
     state.list->Dispatch(kGroups, kGroups, static_cast<UINT>(ops.size()));
@@ -572,33 +676,49 @@ void RecordTileCreates() noexcept {
     ZoneScopedN("RecordTileCreates");
     TracyD3D12NamedZone(state.gpuProfiler, gpuCreatesZone, state.list, "GpuTileCreates", true);
 
-    // Separate calls: the clear cell's transition starts from the state the first one leaves it in.
+    // Separate calls: the clear cells' transitions start from the state the first one leaves them in.
     ID3D12Resource* clearPool = state.tilePools[TileAtlasPageAtlas(kTileAtlasPageClear)];
     const UINT clear = TilePoolSubresource(kTileAtlasPageClear);
+    ID3D12Resource* clearSelPool = state.selectionPools[SelectionPageAtlas(kSelectionPageClear)];
+    const UINT clearSel = SelectionPageSlice(kSelectionPageClear);
     TilePoolsTransition(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-    const CD3DX12_RESOURCE_BARRIER toSource = CD3DX12_RESOURCE_BARRIER::Transition(
-        clearPool, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, clear);
-    state.list->ResourceBarrier(1, &toSource);
+    const std::array toSource = {
+        CD3DX12_RESOURCE_BARRIER::Transition(clearPool, D3D12_RESOURCE_STATE_COPY_DEST,
+                                             D3D12_RESOURCE_STATE_COPY_SOURCE, clear),
+        CD3DX12_RESOURCE_BARRIER::Transition(clearSelPool, D3D12_RESOURCE_STATE_COPY_DEST,
+                                             D3D12_RESOURCE_STATE_COPY_SOURCE, clearSel),
+    };
+    state.list->ResourceBarrier(static_cast<UINT>(toSource.size()), toSource.data());
 
-    const CD3DX12_TEXTURE_COPY_LOCATION src = TilePoolLocation(kTileAtlasCellClear);
+    const CD3DX12_TEXTURE_COPY_LOCATION srcColor = TilePoolLocation(kTileAtlasCellClear);
+    const CD3DX12_TEXTURE_COPY_LOCATION srcSel = TilePoolLocation(kSelectionCellClear);
     for (CanvasState& canvas : gAppState.canvases) {
         for (const TileKey key : canvas.creates) {
             const auto it = canvas.tileIndices.find(key);
             MIDORI_ASSERT(it != canvas.tileIndices.end(), "created tile {:#018x} is gone", key);
             TileState& tile = canvas.tiles[it->second];
             const CD3DX12_TEXTURE_COPY_LOCATION dst = TilePoolLocation(tile.cell);
-            const std::uint32_t size = TileLevelSize(TileAtlasCellLevel(tile.cell));
-            const D3D12_BOX box{.left = 0, .top = 0, .front = 0, .right = size, .bottom = size, .back = 1};
-            state.list->CopyTextureRegion(&dst, TileAtlasCellX(tile.cell), TileAtlasCellY(tile.cell), 0, &src, &box);
+            if (TileAtlasCellIsSelection(tile.cell)) {
+                const D3D12_BOX box{.left = 0, .top = 0, .front = 0, .right = kTileTexels, .bottom = kTileTexels, .back = 1};
+                state.list->CopyTextureRegion(&dst, 0, 0, 0, &srcSel, &box);
+            } else {
+                const std::uint32_t size = TileLevelSize(TileAtlasCellLevel(tile.cell));
+                const D3D12_BOX box{.left = 0, .top = 0, .front = 0, .right = size, .bottom = size, .back = 1};
+                state.list->CopyTextureRegion(&dst, TileAtlasCellX(tile.cell), TileAtlasCellY(tile.cell), 0, &srcColor, &box);
+            }
             tile.flags |= TileFlags::Loaded | TileFlags::Editable;
             TileAtlasCellSyncPinned(tile);
         }
         canvas.creates.clear();
     }
 
-    const CD3DX12_RESOURCE_BARRIER fromSource = CD3DX12_RESOURCE_BARRIER::Transition(
-        clearPool, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST, clear);
-    state.list->ResourceBarrier(1, &fromSource);
+    const std::array fromSource = {
+        CD3DX12_RESOURCE_BARRIER::Transition(clearPool, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                             D3D12_RESOURCE_STATE_COPY_DEST, clear),
+        CD3DX12_RESOURCE_BARRIER::Transition(clearSelPool, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                             D3D12_RESOURCE_STATE_COPY_DEST, clearSel),
+    };
+    state.list->ResourceBarrier(static_cast<UINT>(fromSource.size()), fromSource.data());
     TilePoolsTransition(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 }
 
@@ -622,6 +742,7 @@ void StrokeDispatch(const StrokeConstants& constants, UINT width, UINT height) n
     state.list->SetComputeRootDescriptorTable(kColorAdjustTilePoolRootParameter, ViewGpu(kTilePoolFirstUav));
     state.list->SetComputeRootConstantBufferView(kColorAdjustCurveRootParameter,
                                                  state.strokeBrush->GetGPUVirtualAddress() + brushOffset);
+    state.list->SetComputeRootDescriptorTable(kColorAdjustSelectionPoolRootParameter, ViewGpu(kSelectionPoolFirstUav));
     bool painted = false;
     for (std::size_t i = 0; i < stroke.tiles.size(); ++i) {
         const StrokeTile& tile = stroke.tiles[i];
@@ -635,7 +756,7 @@ void StrokeDispatch(const StrokeConstants& constants, UINT width, UINT height) n
             if (mask != canvas.tileIndices.end()) {
                 const TileState& maskTile = canvas.tiles[mask->second];
                 if (HasAnyFlag(maskTile.flags, TileFlags::Loaded)) {
-                    maskPage = TileAtlasCellPage(maskTile.cell);
+                    maskPage = SelectionCellPage(maskTile.cell);
                 } else {
                     held[i] = true;
                     continue;
@@ -691,12 +812,15 @@ void StrokeDispatch(const StrokeConstants& constants, UINT width, UINT height) n
             continue;
         }
         waiting = waiting || tile.cell == kTileAtlasCellInvalid;
-        if (tile.backupCell == kTileAtlasCellInvalid || tile.backupCell == kTileAtlasCellClear) {
+        if (tile.backupCell == kTileAtlasCellInvalid || tile.backupCell == kTileAtlasCellClear
+            || tile.backupCell == kSelectionCellClear) {
             continue;
         }
         const std::size_t entry = (static_cast<std::size_t>(y) * width) + static_cast<std::size_t>(x);
         const bool selection = TileKeyLayer(tile.key) == canvas.selection;
-        table[(entry * 2) + (selection ? 1 : 0)] = TileAtlasCellPage(tile.backupCell);
+        table[(entry * 2) + (selection ? 1 : 0)] =
+            selection ? std::uint32_t{SelectionCellPage(tile.backupCell)}
+                      : std::uint32_t{TileAtlasCellPage(tile.backupCell)};
     }
     if (waiting) {
         std::ranges::fill(held, true);
@@ -750,6 +874,7 @@ void StrokeDispatch(const StrokeConstants& constants, UINT width, UINT height) n
     state.list->SetComputeRootShaderResourceView(kTransformTableRootParameter, state.strokeDabs->GetGPUVirtualAddress()
                                                                                    + (frameDabs * sizeof(StrokeDab)));
     state.list->SetComputeRootDescriptorTable(kTransformTilePoolRootParameter, ViewGpu(kTilePoolFirstUav));
+    state.list->SetComputeRootDescriptorTable(kTransformSelectionPoolRootParameter, ViewGpu(kSelectionPoolFirstUav));
     bool painted = false;
     for (const StrokeTile& tile : stroke.tiles) {
         if (tile.backupCell == kTileAtlasCellInvalid || tile.dirtyMinX >= tile.dirtyMaxX) {
@@ -757,12 +882,15 @@ void StrokeDispatch(const StrokeConstants& constants, UINT width, UINT height) n
         }
         painted = true;
         const TileGridPos gridPos = TileKeyGridPos(tile.key);
+        const bool isSel = TileAtlasCellIsSelection(tile.cell);
         constants.gridPos = {.x = gridPos.x - stroke.origin.x, .y = gridPos.y - stroke.origin.y};
         constants.rectOriginX = tile.dirtyMinX;
         constants.rectOriginY = tile.dirtyMinY;
-        constants.dstPage = TileAtlasCellPage(tile.cell);
-        constants.srcPage = TileAtlasCellPage(tile.backupCell);
-        constants.selection = TileKeyLayer(tile.key) == canvas.selection ? 1u : 0u;
+        constants.dstPage = isSel ? std::uint32_t{SelectionCellPage(tile.cell)}
+                                  : std::uint32_t{TileAtlasCellPage(tile.cell)};
+        constants.srcPage = isSel ? std::uint32_t{SelectionCellPage(tile.backupCell)}
+                                  : std::uint32_t{TileAtlasCellPage(tile.backupCell)};
+        constants.selection = isSel ? 1u : 0u;
         state.list->SetComputeRoot32BitConstants(kTransformConstantsRootParameter, kTransformConstantCount, &constants,
                                                  0);
         state.list->Dispatch((tile.dirtyMaxX - tile.dirtyMinX + kTransformGroupSize - 1) / kTransformGroupSize,
@@ -804,6 +932,7 @@ void RecordStroke() noexcept {
                                                  state.strokeBrush->GetGPUVirtualAddress() + brushOffset);
     state.list->SetComputeRootDescriptorTable(kStrokeBrushTexturesRootParameter,
                                               ViewGpu(kBrushTextureFirstView + (shader * kMdslTexturesMax)));
+    state.list->SetComputeRootDescriptorTable(kStrokeSelectionPoolRootParameter, ViewGpu(kSelectionPoolFirstUav));
     TilePoolsTransition(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
     const Color::Srgb color = stroke.color;
@@ -820,6 +949,7 @@ void RecordStroke() noexcept {
         .mode = std::to_underlying(StrokeMode::Paint),
         .maskPage = kStrokeMaskNone,
         .shape = std::to_underlying(StrokeShape::Brush),
+        .isSelection = 0,
     };
     // Without dabs a normal paint copies the source.
     bool backedUp = false;
@@ -827,8 +957,12 @@ void RecordStroke() noexcept {
         if (tile.backupCell == kTileAtlasCellInvalid || tile.backedUp) {
             continue;
         }
-        constants.dstPage = TileAtlasCellPage(tile.backupCell);
-        constants.srcPage = TileAtlasCellPage(tile.cell);
+        const bool isSel = TileAtlasCellIsSelection(tile.cell);
+        constants.isSelection = isSel ? 1u : 0u;
+        constants.dstPage = isSel ? std::uint32_t{SelectionCellPage(tile.backupCell)}
+                                  : std::uint32_t{TileAtlasCellPage(tile.backupCell)};
+        constants.srcPage = isSel ? std::uint32_t{SelectionCellPage(tile.cell)}
+                                  : std::uint32_t{TileAtlasCellPage(tile.cell)};
         StrokeDispatch(constants, kTileTexels, kTileTexels);
         tile.backedUp = true;
         backedUp = true;
@@ -871,7 +1005,7 @@ void RecordStroke() noexcept {
                 constants.maskPage = kStrokeMaskEmpty;
             } else if (const TileState& maskTile = strokeCanvas.tiles[mask->second];
                        HasAnyFlag(maskTile.flags, TileFlags::Loaded)) {
-                constants.maskPage = TileAtlasCellPage(maskTile.cell);
+                constants.maskPage = SelectionCellPage(maskTile.cell);
             } else {
                 held[i] = true;
                 continue;
@@ -881,11 +1015,15 @@ void RecordStroke() noexcept {
         ++dispatchedTiles;
         // Relative like the dabs.
         const TileGridPos gridPos = TileKeyGridPos(tile.key);
+        const bool isSel = TileAtlasCellIsSelection(tile.cell);
+        constants.isSelection = isSel ? 1u : 0u;
         constants.gridPos = {.x = gridPos.x - stroke.origin.x, .y = gridPos.y - stroke.origin.y};
         constants.rectOriginX = tile.dirtyMinX;
         constants.rectOriginY = tile.dirtyMinY;
-        constants.dstPage = TileAtlasCellPage(tile.cell);
-        constants.srcPage = TileAtlasCellPage(tile.backupCell);
+        constants.dstPage = isSel ? std::uint32_t{SelectionCellPage(tile.cell)}
+                                  : std::uint32_t{TileAtlasCellPage(tile.cell)};
+        constants.srcPage = isSel ? std::uint32_t{SelectionCellPage(tile.backupCell)}
+                                  : std::uint32_t{TileAtlasCellPage(tile.backupCell)};
         constants.dabFirst = tile.firstDab;
         StrokeDispatch(constants, tile.dirtyMaxX - tile.dirtyMinX, tile.dirtyMaxY - tile.dirtyMinY);
     }
@@ -954,34 +1092,60 @@ void RecordStroke() noexcept {
 // draws it.
 void RecordTileAtlasDebug() noexcept {
     GraphicsState& state = gGraphicsState;
-    if (!state.tileAtlasDebugRequested) {
+    const bool doColor = std::exchange(state.tileAtlasDebugRequested, false);
+    const bool doSelection = std::exchange(state.selectionAtlasDebugRequested, false);
+    if (!doColor && !doSelection) {
         return;
     }
-    state.tileAtlasDebugRequested = false;
     ZoneScopedN("RecordTileAtlasDebug");
     TracyD3D12NamedZone(state.gpuProfiler, gpuAtlasDebugZone, state.list, "GpuTileAtlasDebug", true);
 
-    ID3D12Resource* pool = state.tilePools[state.tileAtlasDebugAtlas];
-    const std::array toCopy = {
-        CD3DX12_RESOURCE_BARRIER::Transition(pool, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                             D3D12_RESOURCE_STATE_COPY_SOURCE),
-        CD3DX12_RESOURCE_BARRIER::Transition(state.tileAtlasDebug, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                             D3D12_RESOURCE_STATE_COPY_DEST),
-    };
-    state.list->ResourceBarrier(static_cast<UINT>(toCopy.size()), toCopy.data());
-    const CD3DX12_TEXTURE_COPY_LOCATION dst(state.tileAtlasDebug, 0);
-    for (TileAtlasPage slice = 0; slice < kTileAtlasPages; ++slice) {
-        const CD3DX12_TEXTURE_COPY_LOCATION src(pool, TilePoolSubresource(slice));
-        state.list->CopyTextureRegion(&dst, (slice % kTileAtlasDebugColumns) * kTileTexels,
-                                      (slice / kTileAtlasDebugColumns) * kTileTexels, 0, &src, nullptr);
+    if (doColor) {
+        ID3D12Resource* pool = state.tilePools[state.tileAtlasDebugAtlas];
+        const std::array toCopy = {
+            CD3DX12_RESOURCE_BARRIER::Transition(pool, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                                 D3D12_RESOURCE_STATE_COPY_SOURCE),
+            CD3DX12_RESOURCE_BARRIER::Transition(state.tileAtlasDebug, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                                 D3D12_RESOURCE_STATE_COPY_DEST),
+        };
+        state.list->ResourceBarrier(static_cast<UINT>(toCopy.size()), toCopy.data());
+        const CD3DX12_TEXTURE_COPY_LOCATION dst(state.tileAtlasDebug, 0);
+        for (TileAtlasPage slice = 0; slice < kTileAtlasPages; ++slice) {
+            const CD3DX12_TEXTURE_COPY_LOCATION src(pool, TilePoolSubresource(slice));
+            state.list->CopyTextureRegion(&dst, (slice % kTileAtlasDebugColumns) * kTileTexels,
+                                          (slice / kTileAtlasDebugColumns) * kTileTexels, 0, &src, nullptr);
+        }
+        const std::array toShader = {
+            CD3DX12_RESOURCE_BARRIER::Transition(pool, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            CD3DX12_RESOURCE_BARRIER::Transition(state.tileAtlasDebug, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+        };
+        state.list->ResourceBarrier(static_cast<UINT>(toShader.size()), toShader.data());
     }
-    const std::array toShader = {
-        CD3DX12_RESOURCE_BARRIER::Transition(pool, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-        CD3DX12_RESOURCE_BARRIER::Transition(state.tileAtlasDebug, D3D12_RESOURCE_STATE_COPY_DEST,
-                                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-    };
-    state.list->ResourceBarrier(static_cast<UINT>(toShader.size()), toShader.data());
+    if (doSelection) {
+        ID3D12Resource* pool = state.selectionPools[state.selectionAtlasDebugAtlas];
+        const std::array toCopy = {
+            CD3DX12_RESOURCE_BARRIER::Transition(pool, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                                 D3D12_RESOURCE_STATE_COPY_SOURCE),
+            CD3DX12_RESOURCE_BARRIER::Transition(state.selectionAtlasDebug, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                                 D3D12_RESOURCE_STATE_COPY_DEST),
+        };
+        state.list->ResourceBarrier(static_cast<UINT>(toCopy.size()), toCopy.data());
+        const CD3DX12_TEXTURE_COPY_LOCATION dst(state.selectionAtlasDebug, 0);
+        for (SelectionPage slice = 0; slice < kSelectionAtlasPages; ++slice) {
+            const CD3DX12_TEXTURE_COPY_LOCATION src(pool, slice);
+            state.list->CopyTextureRegion(&dst, (slice % kSelectionAtlasDebugColumns) * kTileTexels,
+                                          (slice / kSelectionAtlasDebugColumns) * kTileTexels, 0, &src, nullptr);
+        }
+        const std::array toShader = {
+            CD3DX12_RESOURCE_BARRIER::Transition(pool, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            CD3DX12_RESOURCE_BARRIER::Transition(state.selectionAtlasDebug, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+        };
+        state.list->ResourceBarrier(static_cast<UINT>(toShader.size()), toShader.data());
+    }
 }
 
 // Outside Submit: waits for the GPU so the current allocator is free, and opens the list on it.
@@ -1022,7 +1186,18 @@ void ListExecuteAndWait() noexcept {
 }
 
 // The tile at `offset` in a buffer, laid out as TileLevelPitch rows of its level.
-[[nodiscard]] D3D12_PLACED_SUBRESOURCE_FOOTPRINT TileBufferFootprint(std::size_t offset, TileMip level) noexcept {
+[[nodiscard]] D3D12_PLACED_SUBRESOURCE_FOOTPRINT TileBufferFootprint(std::size_t offset, TileAtlasCell cell) noexcept {
+    if (TileAtlasCellIsSelection(cell)) {
+        return D3D12_PLACED_SUBRESOURCE_FOOTPRINT{
+            .Offset = offset,
+            .Footprint = {.Format = kSelectionFormat,
+                          .Width = kTileTexels,
+                          .Height = kTileTexels,
+                          .Depth = 1,
+                          .RowPitch = static_cast<UINT>(TileLevelPitch(0, kSelectionPixelFormat))},
+        };
+    }
+    const TileMip level = TileAtlasCellLevel(cell);
     const std::uint32_t size = TileLevelSize(level);
     return D3D12_PLACED_SUBRESOURCE_FOOTPRINT{
         .Offset = offset,
@@ -1036,12 +1211,14 @@ void ListExecuteAndWait() noexcept {
 
 void TileCopyToCell(ID3D12Resource* buffer, std::size_t offset, TileAtlasCell cell) noexcept {
     const CD3DX12_TEXTURE_COPY_LOCATION dst = TilePoolLocation(cell);
-    const CD3DX12_TEXTURE_COPY_LOCATION src(buffer, TileBufferFootprint(offset, TileAtlasCellLevel(cell)));
-    gGraphicsState.list->CopyTextureRegion(&dst, TileAtlasCellX(cell), TileAtlasCellY(cell), 0, &src, nullptr);
+    const CD3DX12_TEXTURE_COPY_LOCATION src(buffer, TileBufferFootprint(offset, cell));
+    const UINT x = TileAtlasCellIsSelection(cell) ? 0u : TileAtlasCellX(cell);
+    const UINT y = TileAtlasCellIsSelection(cell) ? 0u : TileAtlasCellY(cell);
+    gGraphicsState.list->CopyTextureRegion(&dst, x, y, 0, &src, nullptr);
 }
 
 void TileCopyFromCell(TileAtlasCell cell, ID3D12Resource* buffer, std::size_t offset) noexcept {
-    const CD3DX12_TEXTURE_COPY_LOCATION dst(buffer, TileBufferFootprint(offset, TileAtlasCellLevel(cell)));
+    const CD3DX12_TEXTURE_COPY_LOCATION dst(buffer, TileBufferFootprint(offset, cell));
     const CD3DX12_TEXTURE_COPY_LOCATION src = TilePoolLocation(cell);
     const D3D12_BOX box = TileCellBox(cell);
     gGraphicsState.list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
@@ -1382,6 +1559,7 @@ void RecordTileDownloads() noexcept {
                 state.list->SetPipelineState(state.tilePipeline);
                 state.list->SetGraphicsRootSignature(state.tileRootSignature);
                 state.list->SetGraphicsRootDescriptorTable(kTilePoolRootParameter, ViewGpu(kTilePoolFirstView));
+                state.list->SetGraphicsRootDescriptorTable(kSelectionPoolRootParameter, ViewGpu(kSelectionPoolFirstView));
                 state.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
                 state.list->OMSetRenderTargets(1, &rtvs[i], FALSE, nullptr);
                 state.list->RSSetScissorRects(1, &rect);
@@ -1734,16 +1912,25 @@ Result<void> GraphicsInit(GraphicsInitInfo initInfo) noexcept {
             state.device->CreateUnorderedAccessView(nullptr, nullptr, &kTilePoolUavDesc,
                                                     ViewCpu(kTilePoolFirstUav + atlas));
         }
-        if (!TilePoolCreate(0)) {
+        for (SelectionAtlas atlas = 0; atlas < kSelectionAtlasMax; ++atlas) {
+            state.device->CreateShaderResourceView(nullptr, &kSelectionPoolSrvDesc,
+                                                   ViewCpu(kSelectionPoolFirstView + atlas));
+            state.device->CreateUnorderedAccessView(nullptr, nullptr, &kSelectionPoolUavDesc,
+                                                    ViewCpu(kSelectionPoolFirstUav + atlas));
+        }
+        if (!TilePoolCreate(0) || !SelectionPoolCreate(0)) {
             GraphicsTerminate();
             return std::unexpected(Error::GraphicsInitFailed);
         }
 
-        // The clear cell: transparent black.
+        // The clear cells: transparent black (color) and 0.0 (selection).
         const D3D12_RESOURCE_DESC poolDesc = state.tilePools[0]->GetDesc();
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
         UINT64 uploadSize = 0;
         state.device->GetCopyableFootprints(&poolDesc, 0, 1, 0, &footprint, nullptr, nullptr, &uploadSize);
+        const D3D12_RESOURCE_DESC selDesc = state.selectionPools[0]->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT selFootprint{};
+        state.device->GetCopyableFootprints(&selDesc, 0, 1, 0, &selFootprint, nullptr, nullptr, nullptr);
         ID3D12Resource* upload = nullptr;
         const CD3DX12_HEAP_PROPERTIES uploadHeap(D3D12_HEAP_TYPE_UPLOAD);
         const CD3DX12_RESOURCE_DESC uploadDesc = CD3DX12_RESOURCE_DESC::Buffer(uploadSize);
@@ -1767,6 +1954,9 @@ Result<void> GraphicsInit(GraphicsInitInfo initInfo) noexcept {
         const CD3DX12_TEXTURE_COPY_LOCATION dst = TilePoolLocation(kTileAtlasCellClear);
         const CD3DX12_TEXTURE_COPY_LOCATION src(upload, footprint);
         state.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        const CD3DX12_TEXTURE_COPY_LOCATION selDst = TilePoolLocation(kSelectionCellClear);
+        const CD3DX12_TEXTURE_COPY_LOCATION selSrc(upload, selFootprint);
+        state.list->CopyTextureRegion(&selDst, 0, 0, 0, &selSrc, nullptr);
         TilePoolsTransition(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         state.list->Close();
         ID3D12CommandList* lists[] = {state.list};
@@ -2088,6 +2278,12 @@ void GraphicsTerminate() noexcept {
     Release(gTilePoolPrefetch.resource);
     gTilePoolPrefetch.done.store(false, std::memory_order_relaxed);
     gTilePoolPrefetch.atlas = kTileAtlasMax;
+    if (gSelectionPoolPrefetch.thread.joinable()) {
+        gSelectionPoolPrefetch.thread.join();
+    }
+    Release(gSelectionPoolPrefetch.resource);
+    gSelectionPoolPrefetch.done.store(false, std::memory_order_relaxed);
+    gSelectionPoolPrefetch.atlas = kSelectionAtlasMax;
     if (gBrushCompile.thread.joinable()) {
         gBrushCompile.thread.join();
     }
@@ -2102,9 +2298,13 @@ void GraphicsTerminate() noexcept {
     Release(state.mipPipeline);
     Release(state.mipRootSignature);
     Release(state.tileAtlasDebug);
+    Release(state.selectionAtlasDebug);
     Release(state.tileUploads);
     Release(state.tileDownloads);
     for (ID3D12Resource*& pool : state.tilePools) {
+        Release(pool);
+    }
+    for (ID3D12Resource*& pool : state.selectionPools) {
         Release(pool);
     }
     Release(state.views);
@@ -2496,6 +2696,39 @@ bool GraphicsTileAtlasPending() noexcept {
     return gTilePoolPrefetch.atlas != kTileAtlasMax;
 }
 
+Result<void> GraphicsSelectionAtlasCreate(SelectionAtlas atlas) noexcept {
+    ZoneScopedN("GraphicsSelectionAtlasCreate");
+    MIDORI_ASSERT(atlas > 0 && atlas < kSelectionAtlasMax && !gGraphicsState.selectionPools[atlas]
+                      && gGraphicsState.selectionPools[atlas - 1],
+                  "selection atlas {} created out of order", atlas);
+    return SelectionPoolCreate(atlas);
+}
+
+void GraphicsSelectionAtlasPrefetch(SelectionAtlas atlas) noexcept {
+    if (atlas == 0 || atlas >= kSelectionAtlasMax || gGraphicsState.selectionPools[atlas]
+        || gSelectionPoolPrefetch.atlas == atlas || !gGraphicsState.device) {
+        return;
+    }
+    if (gSelectionPoolPrefetch.thread.joinable()) {
+        if (!gSelectionPoolPrefetch.done.load(std::memory_order_acquire)) {
+            return;
+        }
+        gSelectionPoolPrefetch.thread.join();
+    }
+    Release(gSelectionPoolPrefetch.resource);
+    gSelectionPoolPrefetch.done.store(false, std::memory_order_relaxed);
+    gSelectionPoolPrefetch.atlas = atlas;
+    ID3D12Device* device = gGraphicsState.device;
+    gSelectionPoolPrefetch.thread = std::thread([device]() noexcept {
+        gSelectionPoolPrefetch.resource = SelectionPoolAllocResource(device);
+        gSelectionPoolPrefetch.done.store(true, std::memory_order_release);
+    });
+}
+
+bool GraphicsSelectionAtlasPending() noexcept {
+    return gSelectionPoolPrefetch.atlas != kSelectionAtlasMax;
+}
+
 // One debug texture: when windows show different atlases in a frame, the last to ask wins.
 std::uint64_t GraphicsTileAtlasDebugTexture(TileAtlas atlas) noexcept {
     ZoneScopedN("GraphicsTileAtlasDebugTexture");
@@ -2517,6 +2750,39 @@ std::uint64_t GraphicsTileAtlasDebugTexture(TileAtlas atlas) noexcept {
     }
     state.tileAtlasDebugRequested = true;
     return ViewGpu(kTileAtlasDebugView).ptr;
+}
+
+std::uint64_t GraphicsSelectionAtlasDebugTexture(SelectionAtlas atlas) noexcept {
+    ZoneScopedN("GraphicsSelectionAtlasDebugTexture");
+    GraphicsState& state = gGraphicsState;
+    MIDORI_ASSERT(atlas < kSelectionAtlasMax && state.selectionPools[atlas], "selection atlas {} not created", atlas);
+    state.selectionAtlasDebugAtlas = atlas;
+    if (!state.selectionAtlasDebug) {
+        const CD3DX12_HEAP_PROPERTIES heap(D3D12_HEAP_TYPE_DEFAULT);
+        const CD3DX12_RESOURCE_DESC desc = CD3DX12_RESOURCE_DESC::Tex2D(
+            kSelectionFormat, UINT64{kSelectionAtlasDebugColumns} * kTileTexels,
+            kSelectionAtlasDebugRows * kTileTexels, 1, 1);
+        if (const HRESULT hr = state.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                                                     nullptr, IID_PPV_ARGS(&state.selectionAtlasDebug));
+            FAILED(hr)) {
+            LogHresult("ID3D12Device::CreateCommittedResource(selectionDebug)", hr);
+            return 0;
+        }
+        const D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{
+            .Format = kSelectionFormat,
+            .ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
+            .Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
+                D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
+                D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
+                D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
+                D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1),
+            .Texture2D = {.MostDetailedMip = 0, .MipLevels = 1, .PlaneSlice = 0, .ResourceMinLODClamp = 0.0f},
+        };
+        state.device->CreateShaderResourceView(state.selectionAtlasDebug, &srvDesc, ViewCpu(kSelectionAtlasDebugView));
+    }
+    state.selectionAtlasDebugRequested = true;
+    return ViewGpu(kSelectionAtlasDebugView).ptr;
 }
 
 Result<void> GraphicsTilesDownload(std::span<const TileAtlasCell> cells, std::span<std::byte> pixels) noexcept {
@@ -2558,7 +2824,23 @@ Result<void> GraphicsTilesDownload(std::span<const TileAtlasCell> cells, std::sp
         (*readback)->Release();
         return std::unexpected(Error::GraphicsTransferFailed);
     }
-    std::memcpy(pixels.data(), mapped, pixels.size());
+    const std::size_t tileBytes = TileBytes(kTilePixelFormat);
+    const auto* srcBytes = static_cast<const std::byte*>(mapped);
+    for (std::size_t i = 0; i < cells.size(); ++i) {
+        std::byte* dstTile = pixels.data() + (i * tileBytes);
+        const std::byte* srcTile = srcBytes + (i * tileBytes);
+        if (TileAtlasCellIsSelection(cells[i])) {
+            for (std::size_t t = 0; t < std::size_t{kTileSize} * kTileSize; ++t) {
+                const std::byte v = srcTile[t];
+                dstTile[(t * 4) + 0] = v;
+                dstTile[(t * 4) + 1] = v;
+                dstTile[(t * 4) + 2] = v;
+                dstTile[(t * 4) + 3] = v;
+            }
+        } else {
+            std::memcpy(dstTile, srcTile, tileBytes);
+        }
+    }
     const D3D12_RANGE noWrite{.Begin = 0, .End = 0};
     (*readback)->Unmap(0, &noWrite);
     (*readback)->Release();

@@ -6,7 +6,7 @@
 #define TILE_BLEND_ROOT_SIGNATURE                                                                      \
     "RootConstants(num32BitConstants = 3, b0),"                                                        \
     "SRV(t0),"                                                                                         \
-    "DescriptorTable(UAV(u0, numDescriptors = 16, flags = DESCRIPTORS_VOLATILE))"
+    "DescriptorTable(UAV(u0, numDescriptors = 256, flags = DESCRIPTORS_VOLATILE))"
 
 static const uint kTileBlendGroupSize = 8;
 

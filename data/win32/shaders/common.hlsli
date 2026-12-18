@@ -7,7 +7,9 @@
 #define TILE_ROOT_SIGNATURE                                                                            \
     "RootConstants(num32BitConstants = 13, b0, visibility = SHADER_VISIBILITY_PIXEL),"                 \
     "SRV(t0, space = 1, visibility = SHADER_VISIBILITY_PIXEL),"                                        \
-    "DescriptorTable(SRV(t0, numDescriptors = 16, flags = DESCRIPTORS_VOLATILE),"                      \
+    "DescriptorTable(SRV(t0, numDescriptors = 256, flags = DESCRIPTORS_VOLATILE),"                     \
+    " visibility = SHADER_VISIBILITY_PIXEL),"                                                          \
+    "DescriptorTable(SRV(t0, space = 2, numDescriptors = 32, flags = DESCRIPTORS_VOLATILE),"           \
     " visibility = SHADER_VISIBILITY_PIXEL)"
 
 // CanvasViewConstants in win32_graphics.cpp. A pixel center p (physical pixels of the window) lands on the canvas at

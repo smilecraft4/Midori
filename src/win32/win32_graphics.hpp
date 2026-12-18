@@ -121,7 +121,10 @@ struct GraphicsState {
     ID3D12DescriptorHeap* views;                 // shader visible: the tile pool SRVs and UAVs, then UI textures
     // Texture2DArray per atlas, one slice per cell; null until created, in order.
     std::array<ID3D12Resource*, kTileAtlasMax> tilePools;
-    ID3D12Resource* tileAtlasDebug; // Texture2D of one atlas's cells, created on first use
+    // Dedicated R8_UNORM mip-0-only selection atlases (256 slices = 16 MiB each).
+    std::array<ID3D12Resource*, kSelectionAtlasMax> selectionPools;
+    ID3D12Resource* tileAtlasDebug;      // Texture2D of one color atlas's cells, created on first use
+    ID3D12Resource* selectionAtlasDebug; // Texture2D of one R8 selection atlas's slices, created on first use
     ID3D12Resource* tileUploads;    // upload heap, kTileTransferSlots tiles
     ID3D12Resource* tileDownloads;  // readback heap, kTileTransferSlots tiles
     std::byte* tileUploadsMapped;
@@ -134,8 +137,10 @@ struct GraphicsState {
     UINT viewIncrement;
     UINT allocatorIndex;
     std::array<bool, kUiTextureMax> uiTextures;
-    TileAtlas tileAtlasDebugAtlas; // the atlas `tileAtlasDebug` shows
-    bool tileAtlasDebugRequested;  // a UI frame shows `tileAtlasDebug`; the next record refreshes it
+    TileAtlas tileAtlasDebugAtlas;           // the color atlas `tileAtlasDebug` shows
+    SelectionAtlas selectionAtlasDebugAtlas; // the selection atlas `selectionAtlasDebug` shows
+    bool tileAtlasDebugRequested;            // a UI frame shows `tileAtlasDebug`; the next record refreshes it
+    bool selectionAtlasDebugRequested;       // a UI frame shows `selectionAtlasDebug`; the next record refreshes it
     // Per canvas view: its page table did not fit last time it was drawn, which was logged once.
     std::array<bool, kCanvasViewMax> pageTableOverflow;
 };

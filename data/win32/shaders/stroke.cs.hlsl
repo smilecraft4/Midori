@@ -3,11 +3,12 @@
 
 // One UAV per atlas, volatile like the tile pipeline's SRVs; then the brush's textures, kMdslTexturesMax of them.
 #define STROKE_ROOT_SIGNATURE                                                                          \
-    "RootConstants(num32BitConstants = 16, b0),"                                                       \
+    "RootConstants(num32BitConstants = 17, b0),"                                                       \
     "SRV(t0),"                                                                                         \
-    "DescriptorTable(UAV(u0, numDescriptors = 16, flags = DESCRIPTORS_VOLATILE)),"                     \
+    "DescriptorTable(UAV(u0, numDescriptors = 256, flags = DESCRIPTORS_VOLATILE)),"                    \
     "CBV(b1),"                                                                                         \
     "DescriptorTable(SRV(t1, numDescriptors = 4, flags = DESCRIPTORS_VOLATILE)),"                      \
+    "DescriptorTable(UAV(u0, space = 1, numDescriptors = 32, flags = DESCRIPTORS_VOLATILE)),"          \
     "StaticSampler(s0, filter = FILTER_MIN_MAG_MIP_LINEAR, addressU = TEXTURE_ADDRESS_WRAP, "          \
     "addressV = TEXTURE_ADDRESS_WRAP)"
 
@@ -95,10 +96,12 @@ cbuffer Stroke : register(b0) {
     uint mode;
     uint maskPage; // the selection's mask at this tile, coverage in alpha
     uint shape;
+    uint isSelection; // 1: dstPage and srcPage live in selectionPools (R8)
 };
 
 StructuredBuffer<StrokeDab> dabs : register(t0);
 RWTexture2DArray<float4> tilePools[kTileAtlasMax] : register(u0);
+RWTexture2DArray<float> selectionPools[kSelectionAtlasMax] : register(u0, space1);
 
 // How much of the texel around `pos` the rectangle covers, along each axis.
 float RectMask(StrokeDab dab, float2 pos) {
@@ -357,10 +360,16 @@ void CSMain(uint2 id : SV_DispatchThreadID) {
     if (maskPage == kStrokeMaskEmpty) {
         paint = 0.0;
     } else if (maskPage != kStrokeMaskNone) {
-        paint *= tilePools[TileAtlasPageAtlas(maskPage)][uint3(texel, TileAtlasPageSlice(maskPage))].a;
+        paint *= selectionPools[SelectionPageAtlas(maskPage)][uint3(texel, SelectionPageSlice(maskPage))];
     }
     const float coverage = paint.a;
-    const float4 below = tilePools[TileAtlasPageAtlas(srcPage)][uint3(texel, TileAtlasPageSlice(srcPage))];
+    float4 below;
+    if (isSelection != 0) {
+        const float v = selectionPools[SelectionPageAtlas(srcPage)][uint3(texel, SelectionPageSlice(srcPage))];
+        below = float4(v, v, v, v);
+    } else {
+        below = tilePools[TileAtlasPageAtlas(srcPage)][uint3(texel, TileAtlasPageSlice(srcPage))];
+    }
     const float4 src = paint * color.a;
     float4 result = Blend(below, src, blendMode);
     if (mode == kStrokeErase) {
@@ -372,5 +381,9 @@ void CSMain(uint2 id : SV_DispatchThreadID) {
     } else if (mode == kStrokeExclude) {
         result = below + src - 2.0 * below * src;
     }
-    tilePools[TileAtlasPageAtlas(dstPage)][uint3(texel, TileAtlasPageSlice(dstPage))] = result;
+    if (isSelection != 0) {
+        selectionPools[SelectionPageAtlas(dstPage)][uint3(texel, SelectionPageSlice(dstPage))] = result.a;
+    } else {
+        tilePools[TileAtlasPageAtlas(dstPage)][uint3(texel, TileAtlasPageSlice(dstPage))] = result;
+    }
 }

@@ -132,18 +132,20 @@ constexpr float kTileLodBiasMax = 3.0f;
 }
 
 // A cell of 256 >> level for the tile `key` of `canvas` (kCanvasInvalid: held by no tile, never evicted). Best
-// fit into the fullest page with room, else a new atlas while fewer than kTileAtlasMax exist, else the aligned
+// fit into the fullest page with room, else a new atlas while fewer than `atlas.limit` exist, else the aligned
 // run whose owners were shown the longest ago, all persisted, all evicted. A stroke's tiles are never evicted.
 // kTileAtlasCellInvalid when no cell can be taken.
 [[nodiscard]] TileAtlasCell TileAtlasCellTake(std::uint8_t level, Canvas canvas, TileKey key) noexcept;
+// A mip-0 cell from the dedicated R8 selection pool for `key` of `canvas` (kCanvasInvalid: backup/unowned).
+[[nodiscard]] TileAtlasCell SelectionAtlasCellTake(Canvas canvas, TileKey key) noexcept;
 void TileAtlasCellFree(TileAtlasCell cell) noexcept;
 // Hands a taken cell to the tile `key` of `canvas`, or to no tile with kCanvasInvalid.
 void TileAtlasCellOwn(TileAtlasCell cell, Canvas canvas, TileKey key) noexcept;
-// Clears the per-frame visibility bitset at the start of TilesMarkVisible.
+// Clears the per-frame visibility bitsets at the start of TilesMarkVisible.
 void TileAtlasVisibleClear() noexcept;
-// Marks `cell`'s Morton blocks visible for the current frame.
+// Marks `cell`'s blocks (color or selection) visible for the current frame.
 void TileAtlasCellMarkVisible(TileAtlasCell cell) noexcept;
-// Syncs `tile.cell`'s pinned bits in TileAtlasState::pinned from its flags and transfer state.
+// Syncs `tile.cell`'s pinned bits in TileAtlasState/SelectionAtlasState from its flags and transfer state.
 void TileAtlasCellSyncPinned(const TileState& tile) noexcept;
 
 // A new tile takes an atlas cell, evicting one if needed, and starts transparent. Creating a tile

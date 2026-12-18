@@ -86,12 +86,22 @@ void TestAtlasCells(TestContext& t) noexcept {
     MIDORI_CHECK(t, TileBlockX(3) == 1 && TileBlockY(3) == 1);
 
     const TileAtlasCell cell = TileAtlasCellMake(5, 37, 1);
+    MIDORI_CHECK(t, !TileAtlasCellIsSelection(cell));
     MIDORI_CHECK(t, TileAtlasCellPage(cell) == 5);
     MIDORI_CHECK(t, TileAtlasCellBlock(cell) == 37);
     MIDORI_CHECK(t, TileAtlasCellLevel(cell) == 1);
     MIDORI_CHECK(t, TileAtlasCellX(TileAtlasCellMake(0, 1, 0)) == kTileAtlasBlockSize);
     MIDORI_CHECK(t, TileAtlasCellY(TileAtlasCellMake(0, 2, 0)) == kTileAtlasBlockSize);
     MIDORI_CHECK(t, TileAtlasLevelBlocks(0) == 64 && TileAtlasLevelBlocks(1) == 16 && TileAtlasLevelBlocks(3) == 1);
+
+    MIDORI_CHECK(t, !TileAtlasCellIsSelection(kTileAtlasCellInvalid));
+    MIDORI_CHECK(t, !TileAtlasCellIsSelection(kTileAtlasCellClear));
+    MIDORI_CHECK(t, TileAtlasCellIsSelection(kSelectionCellClear));
+    MIDORI_CHECK(t, SelectionCellPage(kSelectionCellClear) == kSelectionPageClear);
+    const TileAtlasCell selCell = SelectionCellMake(513);
+    MIDORI_CHECK(t, TileAtlasCellIsSelection(selCell));
+    MIDORI_CHECK(t, SelectionCellPage(selCell) == 513);
+    MIDORI_CHECK(t, SelectionPageAtlas(513) == 2 && SelectionPageSlice(513) == 1);
 }
 
 } // namespace Midori

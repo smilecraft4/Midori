@@ -23,6 +23,7 @@ struct Preferences {
     WindowCreateInfo window;                        // where the first window opens; its title unused
     CanvasFilter canvasFilter{CanvasFilter::Lanczos2};
     float tileLodBias{0.0f};                        // within [kTileLodBiasMin, kTileLodBiasMax]
+    std::uint32_t vramBudgetMb{kVramBudgetDefaultMb}; // within [kVramBudgetMinMb, kVramBudgetMaxMb]
     float zoomDefault{1.0f};                        // within [kViewportZoomMin, kViewportZoomMax]
     float zoomMin{kViewportZoomMin};                // within [kViewportZoomMin, kViewportZoomMax], zoomMin <= zoomMax
     float zoomMax{kViewportZoomMax};

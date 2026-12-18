@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <span>
 #include <type_traits>
 #include <unordered_map>
@@ -155,13 +156,19 @@ enum struct TileTransfer : std::uint8_t {
 template<>
 inline constexpr bool kEnumFlags<TileTransfer> = true;
 
-// The tile pool every canvas shares: up to kTileAtlasMax atlases of kTileAtlasPages pages, created as needed. A
-// page is one 256^2 slice with 4 mips, numbered atlas * kTileAtlasPages + slice. Mirrored in atlas.hlsli.
-using TileAtlas = std::uint8_t;
-constexpr TileAtlas kTileAtlasMax = 16;
+// User-configurable VRAM budget for tile pools (color + selection), in MiB.
+constexpr std::uint32_t kVramBudgetMinMb = 256;
+constexpr std::uint32_t kVramBudgetMaxMb = 6144;
+constexpr std::uint32_t kVramBudgetDefaultMb = 1024;
+
+// The color tile pool every canvas shares: up to kTileAtlasMax atlases of kTileAtlasPages pages, created as needed up
+// to `atlas.limit` (from the VRAM budget). A page is one 256^2 RGBA8 slice with 4 mips (~21.3 MiB/atlas). Mirrored in
+// atlas.hlsli.
+using TileAtlas = std::uint16_t;
+constexpr TileAtlas kTileAtlasMax = 256;
 using TileAtlasPage = std::uint16_t;
 constexpr TileAtlasPage kTileAtlasPages = 64;
-constexpr TileAtlasPage kTileAtlasPageMax = kTileAtlasMax * kTileAtlasPages;
+constexpr TileAtlasPage kTileAtlasPageMax = static_cast<TileAtlasPage>(kTileAtlasMax * kTileAtlasPages);
 // Holds the transparent cell new tiles start from. Never handed out.
 constexpr TileAtlasPage kTileAtlasPageClear = 0;
 
@@ -177,9 +184,46 @@ constexpr TileAtlasPage kTileAtlasPageClear = 0;
 // 64 >> 2k blocks; the page's mips give its coarser levels, and box mips stay inside the cell.
 constexpr std::uint8_t kTileAtlasBlocks = 64;
 
-// One allocation: page << 8 | Morton index of its first block << 2 | level.
+// Dedicated R8_UNORM mip-0-only selection pool: up to kSelectionAtlasMax atlases of 256 slices (16 MiB/atlas, 64 KiB/tile).
+// Stored in 64-tile chunks (4 chunks per atlas) so linear bitset scans touch 64 tiles per word in L1. Mirrored in atlas.hlsli.
+using SelectionAtlas = std::uint8_t;
+constexpr SelectionAtlas kSelectionAtlasMax = 32;
+using SelectionPage = std::uint16_t;
+constexpr SelectionPage kSelectionAtlasPages = 256;
+constexpr SelectionPage kSelectionAtlasPageMax = static_cast<SelectionPage>(kSelectionAtlasMax * kSelectionAtlasPages);
+constexpr SelectionPage kSelectionPageClear = 0; // atlas 0 slice 0: always 0.0, never handed out
+constexpr std::uint32_t kSelectionChunkBits = 64;
+constexpr std::uint32_t kSelectionAtlasChunks = kSelectionAtlasPages / kSelectionChunkBits; // 4 chunks/atlas
+constexpr std::uint32_t kSelectionChunkMax = std::uint32_t{kSelectionAtlasMax} * kSelectionAtlasChunks; // 128 chunks
+
+[[nodiscard]] constexpr SelectionAtlas SelectionPageAtlas(SelectionPage page) noexcept {
+    return static_cast<SelectionAtlas>(page / kSelectionAtlasPages);
+}
+
+[[nodiscard]] constexpr SelectionPage SelectionPageSlice(SelectionPage page) noexcept {
+    return page % kSelectionAtlasPages;
+}
+
+// One allocation:
+// - Color cell:     page << 8 | Morton index of its first block << 2 | level
+// - Selection cell: kSelectionCellFlag | (selectionPage << 8)
 using TileAtlasCell = std::uint32_t;
 constexpr TileAtlasCell kTileAtlasCellInvalid = std::numeric_limits<TileAtlasCell>::max();
+constexpr TileAtlasCell kSelectionCellFlag = TileAtlasCell{1} << 30;
+
+[[nodiscard]] constexpr bool TileAtlasCellIsSelection(TileAtlasCell cell) noexcept {
+    return cell != kTileAtlasCellInvalid && (cell & kSelectionCellFlag) != 0;
+}
+
+[[nodiscard]] constexpr TileAtlasCell SelectionCellMake(SelectionPage page) noexcept {
+    return kSelectionCellFlag | (TileAtlasCell{page} << 8);
+}
+
+[[nodiscard]] constexpr SelectionPage SelectionCellPage(TileAtlasCell cell) noexcept {
+    return static_cast<SelectionPage>((cell & ~kSelectionCellFlag) >> 8);
+}
+
+constexpr TileAtlasCell kSelectionCellClear = SelectionCellMake(kSelectionPageClear);
 
 [[nodiscard]] constexpr TileAtlasCell TileAtlasCellMake(TileAtlasPage page, std::uint8_t block,
                                                         std::uint8_t level) noexcept {
@@ -238,14 +282,59 @@ struct TileAtlasOwner {
     std::uint8_t level; // of the owner's whole cell, which may span more blocks than one lookup scans
 };
 
+// Per-atlas owner block, allocated on demand when an atlas is created (64 KiB each).
+struct TileAtlasOwnersBlock {
+    std::array<std::array<TileAtlasOwner, kTileAtlasBlocks>, kTileAtlasPages> pages;
+};
+
 // Owned by the main thread, in AppState. Only the pages of created atlases are in use.
 struct TileAtlasState {
-    std::array<std::uint64_t, kTileAtlasPageMax> used;    // per page, bit i set: Morton block i is taken
-    std::array<std::uint64_t, kTileAtlasPageMax> visible; // per page, bit i set: shown this frame (cleared each frame)
-    std::array<std::uint64_t, kTileAtlasPageMax> pinned;  // per page, bit i set: unowned, unloaded, unpersisted, or in transfer
-    std::array<std::array<TileAtlasOwner, kTileAtlasBlocks>, kTileAtlasPageMax> owners;
-    TileAtlas count{};                                    // atlases created by the graphics backend, [0, count)
+    std::array<std::uint64_t, kTileAtlasPageMax> used{};    // per page, bit i set: Morton block i is taken
+    std::array<std::uint64_t, kTileAtlasPageMax> visible{}; // per page, bit i set: shown this frame (cleared each frame)
+    std::array<std::uint64_t, kTileAtlasPageMax> pinned{};  // per page, bit i set: unowned, unloaded, unpersisted, or in transfer
+    std::array<std::unique_ptr<TileAtlasOwnersBlock>, kTileAtlasMax> owners{};
+    TileAtlas count{};       // atlases created by the graphics backend, [0, count)
+    TileAtlas limit{16};     // runtime cap from VRAM budget, [2, kTileAtlasMax]
 };
+
+[[nodiscard]] inline TileAtlasOwner& TileAtlasOwnerAt(TileAtlasState& atlas, TileAtlasPage page,
+                                                      std::uint8_t block) noexcept {
+    const TileAtlas a = TileAtlasPageAtlas(page);
+    if (!atlas.owners[a]) {
+        atlas.owners[a] = std::make_unique<TileAtlasOwnersBlock>();
+    }
+    return atlas.owners[a]->pages[TileAtlasPageSlice(page)][block];
+}
+
+// Who holds a selection tile page; kCanvasInvalid marks an unowned page (clear page or stroke backup).
+struct SelectionOwner {
+    TileKey key{};
+    std::uint32_t tileIndex{std::numeric_limits<std::uint32_t>::max()};
+    Canvas canvas{kCanvasInvalid};
+};
+
+// Per-selection-atlas owner block (256 entries, 4 KiB), kept cold outside the L1 chunk bitsets.
+struct SelectionOwnersBlock {
+    std::array<SelectionOwner, kSelectionAtlasPages> pages;
+};
+
+// Chunked R8 selection pool state: 64 tiles per chunk, 4 chunks per 256-slice atlas.
+struct SelectionAtlasState {
+    std::array<std::uint64_t, kSelectionChunkMax> used{};    // bit i: tile (chunk * 64 + i) is taken
+    std::array<std::uint64_t, kSelectionChunkMax> visible{}; // bit i: tile shown this frame
+    std::array<std::uint64_t, kSelectionChunkMax> pinned{};  // bit i: unowned, unloaded, or in transfer
+    std::array<std::unique_ptr<SelectionOwnersBlock>, kSelectionAtlasMax> owners{};
+    SelectionAtlas count{};  // selection atlases created, [0, count)
+    SelectionAtlas limit{4}; // runtime cap from VRAM budget, [1, kSelectionAtlasMax]
+};
+
+[[nodiscard]] inline SelectionOwner& SelectionOwnerAt(SelectionAtlasState& sel, SelectionPage page) noexcept {
+    const SelectionAtlas a = SelectionPageAtlas(page);
+    if (!sel.owners[a]) {
+        sel.owners[a] = std::make_unique<SelectionOwnersBlock>();
+    }
+    return sel.owners[a]->pages[SelectionPageSlice(page)];
+}
 
 // A tile not visible in the current frame may lose its atlas cell; the lowest `visibleFrame` loses it first.
 struct TileState {

@@ -56,8 +56,10 @@ struct UiState {
     std::array<std::int64_t, kWindowMax> frameTimes; // steady_clock ticks of the last frame, 0 before the first
     // steady_clock ticks: the window keeps presenting until then, for ImGui to finish what its last input started.
     std::array<std::int64_t, kWindowMax> settleUntil;
-    std::array<bool, kWindowMax> tileAtlasShown; // the tile atlas debug window is open
-    std::array<int, kWindowMax> tileAtlasIndex;  // the atlas it shows
+    std::array<bool, kWindowMax> tileAtlasShown;     // the tile atlas debug window is open
+    std::array<int, kWindowMax> tileAtlasMode;       // 0: color pool, 1: R8 selection pool
+    std::array<int, kWindowMax> tileAtlasIndex;      // the color atlas it shows
+    std::array<int, kWindowMax> selectionAtlasIndex; // the selection atlas it shows
     std::array<bool, kWindowMax> statisticsShown;
     std::array<bool, kWindowMax> imguiMetricsShown;
     std::array<bool, kWindowMax> tileCellsShown; // the canvas view outlines its tiles with their atlas cell

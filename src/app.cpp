@@ -4972,7 +4972,7 @@ void ActionEnd(ActionId action) noexcept {
 [[nodiscard]] bool AppBusy(bool streaming) noexcept {
     const AppState& app = gAppState;
     const StrokeState& stroke = app.stroke;
-    if (streaming || GraphicsTileAtlasPending() || app.paste.canvas != kCanvasInvalid
+    if (streaming || GraphicsTileAtlasPending() || GraphicsSelectionAtlasPending() || app.paste.canvas != kCanvasInvalid
         || app.exporting.canvas != kCanvasInvalid
         || !app.exportQueue.empty() || !app.historyPool.ops.empty()
         || std::ranges::any_of(app.tools.shaders,
@@ -5144,6 +5144,7 @@ Result<void> AppInit(AppInitInfo initInfo) noexcept {
         gAppState.windowPlacement = preferences->window;
         gAppState.canvasFilter = preferences->canvasFilter;
         gAppState.tileLodBias = preferences->tileLodBias;
+        gAppState.vramBudgetMb = preferences->vramBudgetMb;
         gAppState.zoomDefault = preferences->zoomDefault;
         gAppState.zoomMin = preferences->zoomMin;
         gAppState.zoomMax = preferences->zoomMax;
@@ -5168,9 +5169,17 @@ Result<void> AppInit(AppInitInfo initInfo) noexcept {
         std::ranges::sort(gAppState.brushExamples);
     }
 
-    // GraphicsInit created atlas 0. The clear page is held by no tile.
+    // GraphicsInit created atlas 0 and selection atlas 0. Their clear pages are held by no tile.
     gAppState.atlas.count = 1;
     gAppState.atlas.used[kTileAtlasPageClear] = ~std::uint64_t{0};
+    gAppState.atlas.pinned[kTileAtlasPageClear] = ~std::uint64_t{0};
+    gAppState.selectionAtlas.count = 1;
+    gAppState.selectionAtlas.used[0] = std::uint64_t{1} << kSelectionPageClear;
+    gAppState.selectionAtlas.pinned[0] = std::uint64_t{1} << kSelectionPageClear;
+    if (const std::uint64_t localBudget = GraphicsMemoryGet().localBudget; localBudget > 0) {
+        gAppState.gpuVramMb = static_cast<std::uint32_t>(localBudget / (1024ull * 1024ull));
+    }
+    AppVramBudgetApply();
     // Largest first, so pop_back gives the smallest.
     gAppState.historyPool.freeSlots.reserve(kHistorySlotsMax);
     for (std::uint32_t slot = kHistorySlotsMax; slot > 0; --slot) {
@@ -5500,13 +5509,34 @@ void AppRender() noexcept {
         for (std::uint32_t p = 0; p < pageEnd; ++p) {
             atlasPagesUsed += gAppState.atlas.used[p] != 0 ? 1 : 0;
         }
+        std::int64_t selectionPagesUsed = 0;
+        const std::uint32_t selChunkEnd = std::uint32_t{gAppState.selectionAtlas.count} * kSelectionAtlasChunks;
+        for (std::uint32_t c = 0; c < selChunkEnd; ++c) {
+            selectionPagesUsed += std::popcount(gAppState.selectionAtlas.used[c]);
+        }
         TracyPlot("Tiles Total", tilesTotal);
         TracyPlot("Tiles Created", tilesCreated);
         TracyPlot("Selection Tiles", selectionTiles);
         TracyPlot("Selection Area (px^2)", selectionArea);
         TracyPlot("Atlas Pages Used", atlasPagesUsed);
+        TracyPlot("Selection Pool Pages", selectionPagesUsed);
     }
     AppRequestFrames(streaming);
+}
+
+void AppVramBudgetApply() noexcept {
+    std::uint32_t budgetMb = std::clamp(gAppState.vramBudgetMb, kVramBudgetMinMb, kVramBudgetMaxMb);
+    if (gAppState.gpuVramMb >= kVramBudgetMinMb) {
+        budgetMb = std::min(budgetMb, gAppState.gpuVramMb);
+    }
+    // ~15% to R8 selection atlases (16 MiB each, min 1), remainder to RGBA8 color atlases (~21.3 MiB each, min 2).
+    const std::uint32_t selBudgetMb = std::max<std::uint32_t>((budgetMb * 15u) / 100u, 16u);
+    const std::uint32_t selAtlases = std::clamp<std::uint32_t>(selBudgetMb / 16u, 1u, kSelectionAtlasMax);
+    const std::uint32_t colorBudgetMb = budgetMb > selAtlases * 16u ? budgetMb - (selAtlases * 16u) : 64u;
+    // Each color atlas is 64 * 256 * 256 * 4 * 4/3 bytes ~= 21.33 MiB (64/3 MiB).
+    const std::uint32_t colorAtlases = std::clamp<std::uint32_t>((colorBudgetMb * 3u) / 64u, 2u, kTileAtlasMax);
+    gAppState.selectionAtlas.limit = static_cast<SelectionAtlas>(selAtlases);
+    gAppState.atlas.limit = static_cast<TileAtlas>(colorAtlases);
 }
 
 std::optional<std::uint32_t> AppWaitTimeoutMs() noexcept {
@@ -5551,6 +5581,7 @@ void AppTerminate() noexcept {
         .window = gAppState.windowPlacement,
         .canvasFilter = gAppState.canvasFilter,
         .tileLodBias = gAppState.tileLodBias,
+        .vramBudgetMb = gAppState.vramBudgetMb,
         .zoomDefault = gAppState.zoomDefault,
         .zoomMin = gAppState.zoomMin,
         .zoomMax = gAppState.zoomMax,

@@ -2,6 +2,7 @@
 #include "common.hlsli"
 
 Texture2DArray<float4> tilePools[kTileAtlasMax] : register(t0);
+Texture2DArray<float> selectionPools[kSelectionAtlasMax] : register(t0, space2);
 
 // The cell drawn at a tile, from the origin tile; kTileAtlasCellInvalid outside the page table.
 uint TileCell(int2 tile) {
@@ -103,11 +104,9 @@ float SelectionAt(float2 canvas) {
     if (cell == kTileAtlasCellInvalid) {
         return 0.0;
     }
-    const uint page = TileAtlasCellPage(cell);
-    const uint2 origin = TileAtlasCellOrigin(cell) + uint2(texel & 255);
-    return tilePools[NonUniformResourceIndex(TileAtlasPageAtlas(page))]
-        .Load(int4(origin, TileAtlasPageSlice(page), 0))
-        .a;
+    const uint page = SelectionCellPage(cell);
+    return selectionPools[NonUniformResourceIndex(SelectionPageAtlas(page))]
+        .Load(int4(uint2(texel & 255), SelectionPageSlice(page), 0));
 }
 
 // Filtered by hand over the premultiplied texels: nearest, bilinear over 2x2, or a separable kernel over 4x4 (cubics,

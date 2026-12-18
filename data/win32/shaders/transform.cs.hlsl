@@ -4,7 +4,8 @@
 #define TRANSFORM_ROOT_SIGNATURE                                                                       \
     "RootConstants(num32BitConstants = 21, b0),"                                                       \
     "SRV(t0),"                                                                                         \
-    "DescriptorTable(UAV(u0, numDescriptors = 16, flags = DESCRIPTORS_VOLATILE))"
+    "DescriptorTable(UAV(u0, numDescriptors = 256, flags = DESCRIPTORS_VOLATILE)),"                    \
+    "DescriptorTable(UAV(u0, space = 1, numDescriptors = 32, flags = DESCRIPTORS_VOLATILE))"
 
 static const uint kTransformGroupSize = 8;
 // A lifted grid position without that tile.
@@ -30,9 +31,14 @@ cbuffer Transform : register(b0) {
 // Per lifted grid position, row by row: the backup pages of the layer's tile and of the selection's.
 StructuredBuffer<uint2> table : register(t0);
 RWTexture2DArray<float4> tilePools[kTileAtlasMax] : register(u0);
+RWTexture2DArray<float> selectionPools[kSelectionAtlasMax] : register(u0, space1);
 
 float4 Load(uint page, uint2 texel) {
     return tilePools[TileAtlasPageAtlas(page)][uint3(texel, TileAtlasPageSlice(page))];
+}
+
+float LoadSelection(uint page, uint2 texel) {
+    return selectionPools[SelectionPageAtlas(page)][uint3(texel, SelectionPageSlice(page))];
 }
 
 uint2 Pages(int2 texel) {
@@ -50,16 +56,16 @@ float4 Lifted(int2 texel) {
         return 0.0;
     }
     const uint2 local = uint2(texel & 255);
-    const float4 selected = Load(pages.y, local);
+    const float sel = LoadSelection(pages.y, local);
     if (selection != 0) {
-        return selected;
+        return float4(sel, sel, sel, sel);
     }
-    return pages.x == kTransformPageNone ? 0.0 : Load(pages.x, local) * selected.a;
+    return pages.x == kTransformPageNone ? 0.0 : Load(pages.x, local) * sel;
 }
 
 float Selected(int2 texel) {
     const uint2 pages = Pages(texel);
-    return pages.y == kTransformPageNone ? 0.0 : Load(pages.y, uint2(texel & 255)).a;
+    return pages.y == kTransformPageNone ? 0.0 : LoadSelection(pages.y, uint2(texel & 255));
 }
 
 // What the selection leaves behind, under the lifted pixels filtered bilinearly where the transform puts them.
@@ -70,7 +76,13 @@ void CSMain(uint2 id : SV_DispatchThreadID) {
     if (any(texel >= kTileTexels)) {
         return;
     }
-    const float4 before = Load(srcPage, texel);
+    float4 before;
+    if (selection != 0) {
+        const float v = LoadSelection(srcPage, texel);
+        before = float4(v, v, v, v);
+    } else {
+        before = Load(srcPage, texel);
+    }
     float4 result = before;
     if (restore == 0) {
         const int2 at = tileGridPos * int(kTileTexels) + int2(texel);
@@ -87,5 +99,9 @@ void CSMain(uint2 id : SV_DispatchThreadID) {
         const float4 left = selection != 0 ? float4(0.0, 0.0, 0.0, 0.0) : before * (1.0 - Selected(at));
         result = lifted + left * (1.0 - lifted.a);
     }
-    tilePools[TileAtlasPageAtlas(dstPage)][uint3(texel, TileAtlasPageSlice(dstPage))] = result;
+    if (selection != 0) {
+        selectionPools[SelectionPageAtlas(dstPage)][uint3(texel, SelectionPageSlice(dstPage))] = result.a;
+    } else {
+        tilePools[TileAtlasPageAtlas(dstPage)][uint3(texel, TileAtlasPageSlice(dstPage))] = result;
+    }
 }

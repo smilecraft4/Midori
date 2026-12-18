@@ -5,7 +5,7 @@
 // the tile pipeline's SRVs.
 #define TILE_MIP_ROOT_SIGNATURE                                                                        \
     "RootConstants(num32BitConstants = 6, b0),"                                                        \
-    "DescriptorTable(UAV(u0, numDescriptors = 16, flags = DESCRIPTORS_VOLATILE))"
+    "DescriptorTable(UAV(u0, numDescriptors = 256, flags = DESCRIPTORS_VOLATILE))"
 
 static const uint kTileMipGroupSize = 8;
 

@@ -374,7 +374,9 @@ void HistoryUpdate(Canvas canvas) noexcept {
         auto found = state.tileIndices.find(blocks[i].key);
         if (found == state.tileIndices.end()) {
             // A tile deleted after becoming empty (e.g. SelectionClear) is recreated before swapping its blocks back.
-            const TileAtlasCell cell = TileAtlasCellTake(0, canvas, blocks[i].key);
+            const bool isSel = TileKeyLayer(blocks[i].key) == state.selection && TileKeyMip(blocks[i].key) == 0;
+            const TileAtlasCell cell = isSel ? SelectionAtlasCellTake(canvas, blocks[i].key)
+                                             : TileAtlasCellTake(0, canvas, blocks[i].key);
             if (cell == kTileAtlasCellInvalid) {
                 continue;
             }

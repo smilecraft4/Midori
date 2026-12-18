@@ -79,11 +79,22 @@ void GraphicsTileAtlasPrefetch(TileAtlas atlas) noexcept;
 // True while a background tile atlas allocation is in flight or finished and waiting to be claimed.
 [[nodiscard]] bool GraphicsTileAtlasPending() noexcept;
 
+// Dedicated R8 selection atlases (256 slices, 1 mip, 16 MiB each). GraphicsInit creates atlas 0.
+[[nodiscard]] Result<void> GraphicsSelectionAtlasCreate(SelectionAtlas atlas) noexcept;
+void GraphicsSelectionAtlasPrefetch(SelectionAtlas atlas) noexcept;
+[[nodiscard]] bool GraphicsSelectionAtlasPending() noexcept;
+
 constexpr TileAtlasPage kTileAtlasDebugColumns = 8;
 constexpr TileAtlasPage kTileAtlasDebugRows = (kTileAtlasPages + kTileAtlasDebugColumns - 1) / kTileAtlasDebugColumns;
 // A UI texture (ImTextureID) of one created atlas's pages at mip 0, kTileAtlasDebugColumns pages per row,
 // refreshed in each frame whose UI called this. Created on the first call; 0 when that failed.
 [[nodiscard]] std::uint64_t GraphicsTileAtlasDebugTexture(TileAtlas atlas) noexcept;
+
+constexpr SelectionPage kSelectionAtlasDebugColumns = 16;
+constexpr SelectionPage kSelectionAtlasDebugRows =
+    (kSelectionAtlasPages + kSelectionAtlasDebugColumns - 1) / kSelectionAtlasDebugColumns;
+// A UI texture (ImTextureID) of one created R8 selection atlas's 256 slices (16x16 grayscale grid).
+[[nodiscard]] std::uint64_t GraphicsSelectionAtlasDebugTexture(SelectionAtlas atlas) noexcept;
 
 // A transfer slot's mapped memory, kTileSlotBytes, valid from GraphicsInit to GraphicsTerminate. Each submit records
 // the copies of the slots in TileSlotState::Record (gAppState.transfers) and moves them to Gpu with the fence it
