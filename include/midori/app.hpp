@@ -393,6 +393,9 @@ extern AppState gAppState;
 void AppWindowFrame(Window window) noexcept;
 // Once per main loop iteration, outside any submit: runs the actions the UI picked.
 [[nodiscard]] Result<void> AppUpdate() noexcept;
+// Heavy per-frame render prep (tile visibility, stroke/history sync, tile streaming). Call only when a window is ready
+// to submit a frame.
+void AppRender() noexcept;
 // Milliseconds until the next timed update (such as the selection outline's dash step), or std::nullopt when none is
 // active and the main loop can wait indefinitely for input.
 [[nodiscard]] std::optional<std::uint32_t> AppWaitTimeoutMs() noexcept;

@@ -115,10 +115,14 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE /*hPrevInstance
             MIDORI_LOG_ERROR("AppUpdate failed: {}", ErrorMessage(res.error()));
         }
 
-        if (const auto res = GraphicsUpdate(); !res) {
-            MIDORI_LOG_ERROR("GraphicsUpdate failed: {}", ErrorMessage(res.error()));
-            exitCode = 1;
-            break;
+        if (GraphicsAnyWindowReady()) {
+            AppRender();
+
+            if (const auto res = GraphicsUpdate(); !res) {
+                MIDORI_LOG_ERROR("GraphicsUpdate failed: {}", ErrorMessage(res.error()));
+                exitCode = 1;
+                break;
+            }
         }
     }
 

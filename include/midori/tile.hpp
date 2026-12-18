@@ -139,6 +139,12 @@ constexpr float kTileLodBiasMax = 3.0f;
 void TileAtlasCellFree(TileAtlasCell cell) noexcept;
 // Hands a taken cell to the tile `key` of `canvas`, or to no tile with kCanvasInvalid.
 void TileAtlasCellOwn(TileAtlasCell cell, Canvas canvas, TileKey key) noexcept;
+// Clears the per-frame visibility bitset at the start of TilesMarkVisible.
+void TileAtlasVisibleClear() noexcept;
+// Marks `cell`'s Morton blocks visible for the current frame.
+void TileAtlasCellMarkVisible(TileAtlasCell cell) noexcept;
+// Syncs `tile.cell`'s pinned bits in TileAtlasState::pinned from its flags and transfer state.
+void TileAtlasCellSyncPinned(const TileState& tile) noexcept;
 
 // A new tile takes an atlas cell, evicting one if needed, and starts transparent. Creating a tile
 // that exists or deleting one that does not does nothing. Deleting a level-0 tile deletes its level 1-3 tiles.

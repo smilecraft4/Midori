@@ -71,7 +71,13 @@ bool GraphicsBrushLoaded(std::uint32_t brush) noexcept;
                                                    const PlatformImage* image) noexcept;
 
 // GraphicsInit creates atlas 0; the others are created in order, outside any submit. Its pages start undefined.
+// Non-blocking: starts background allocation when not ready yet and returns Error::TileAtlasFull until done.
 [[nodiscard]] Result<void> GraphicsTileAtlasCreate(TileAtlas atlas) noexcept;
+// Begins allocating `atlas`'s VRAM resource asynchronously on a background thread so GraphicsTileAtlasCreate does not
+// stall the main thread when the current atlas fills up.
+void GraphicsTileAtlasPrefetch(TileAtlas atlas) noexcept;
+// True while a background tile atlas allocation is in flight or finished and waiting to be claimed.
+[[nodiscard]] bool GraphicsTileAtlasPending() noexcept;
 
 constexpr TileAtlasPage kTileAtlasDebugColumns = 8;
 constexpr TileAtlasPage kTileAtlasDebugRows = (kTileAtlasPages + kTileAtlasDebugColumns - 1) / kTileAtlasDebugColumns;

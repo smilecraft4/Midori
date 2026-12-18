@@ -112,14 +112,18 @@ int ContourWinding(float2 pos, uint start, uint end) {
     float2 a = dabs[end - 1].pos;
     for (uint i = start; i < end; ++i) {
         const float2 b = dabs[i].pos;
-        const float2 ab = b - a;
-        const float side = ab.x * (pos.y - a.y) - (pos.x - a.x) * ab.y;
         if (a.y <= pos.y) {
-            if (b.y > pos.y && side > 0.0) {
-                ++winding;
+            if (b.y > pos.y) {
+                const float2 ab = b - a;
+                if (ab.x * (pos.y - a.y) - (pos.x - a.x) * ab.y > 0.0) {
+                    ++winding;
+                }
             }
-        } else if (b.y <= pos.y && side < 0.0) {
-            --winding;
+        } else if (b.y <= pos.y) {
+            const float2 ab = b - a;
+            if (ab.x * (pos.y - a.y) - (pos.x - a.x) * ab.y < 0.0) {
+                --winding;
+            }
         }
         a = b;
     }
@@ -157,29 +161,35 @@ float LassoMask(float2 pos) {
         }
         if (end - start >= 3) {
             int winding = 0;
-            float best = 1e30;
+            // Coverage saturates at distance >= 0.5, so edges outside a 0.5-texel margin never affect AA.
+            float best = 0.25;
             float2 bestQ = pos;
             float2 bestAb = float2(1.0, 0.0);
             float2 a = dabs[end - 1].pos;
             for (uint i = start; i < end; ++i) {
                 const float2 b = dabs[i].pos;
-                const float2 ab = b - a;
-                const float side = ab.x * (pos.y - a.y) - (pos.x - a.x) * ab.y;
-                if (a.y <= pos.y) {
-                    if (b.y > pos.y && side > 0.0) {
-                        ++winding;
+                const float minY = min(a.y, b.y);
+                const float maxY = max(a.y, b.y);
+                if (pos.y >= minY - 0.5 && pos.y <= maxY + 0.5) {
+                    const float2 ab = b - a;
+                    if (a.y <= pos.y) {
+                        if (b.y > pos.y && (ab.x * (pos.y - a.y) - (pos.x - a.x) * ab.y) > 0.0) {
+                            ++winding;
+                        }
+                    } else if (b.y <= pos.y && (ab.x * (pos.y - a.y) - (pos.x - a.x) * ab.y) < 0.0) {
+                        --winding;
                     }
-                } else if (b.y <= pos.y && side < 0.0) {
-                    --winding;
-                }
-                const float t = saturate(dot(pos - a, ab) / max(dot(ab, ab), 1e-12));
-                const float2 q = a + t * ab;
-                const float2 to = pos - q;
-                const float d2 = dot(to, to);
-                if (d2 < best) {
-                    best = d2;
-                    bestQ = q;
-                    bestAb = ab;
+                    if (pos.x >= min(a.x, b.x) - 0.5 && pos.x <= max(a.x, b.x) + 0.5) {
+                        const float t = saturate(dot(pos - a, ab) / max(dot(ab, ab), 1e-12));
+                        const float2 q = a + t * ab;
+                        const float2 to = pos - q;
+                        const float d2 = dot(to, to);
+                        if (d2 < best) {
+                            best = d2;
+                            bestQ = q;
+                            bestAb = ab;
+                        }
+                    }
                 }
                 a = b;
             }
@@ -190,13 +200,16 @@ float LassoMask(float2 pos) {
                 a = dabs[end - 1].pos;
                 for (uint i = start; i < end; ++i) {
                     const float2 b = dabs[i].pos;
-                    const float2 ab = b - a;
-                    const float t = saturate(dot(pos - a, ab) / max(dot(ab, ab), 1e-12));
-                    const float2 q = a + t * ab;
-                    const float2 to = pos - q;
-                    const float d2 = dot(to, to);
-                    if (d2 < boundaryBest && !IsInteriorEdge(pos, q, ab, start, end)) {
-                        boundaryBest = d2;
+                    if (pos.y >= min(a.y, b.y) - 0.5 && pos.y <= max(a.y, b.y) + 0.5
+                        && pos.x >= min(a.x, b.x) - 0.5 && pos.x <= max(a.x, b.x) + 0.5) {
+                        const float2 ab = b - a;
+                        const float t = saturate(dot(pos - a, ab) / max(dot(ab, ab), 1e-12));
+                        const float2 q = a + t * ab;
+                        const float2 to = pos - q;
+                        const float d2 = dot(to, to);
+                        if (d2 < boundaryBest && !IsInteriorEdge(pos, q, ab, start, end)) {
+                            boundaryBest = d2;
+                        }
                     }
                     a = b;
                 }

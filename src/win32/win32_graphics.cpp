@@ -370,22 +370,68 @@ void TilePoolsTransition(D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES aft
     gGraphicsState.list->ResourceBarrier(count, barriers.data());
 }
 
-// Created in PIXEL_SHADER_RESOURCE, the state every atlas is in between transfers.
-[[nodiscard]] Result<void> TilePoolCreate(TileAtlas atlas) noexcept {
-    ZoneScopedN("TilePoolCreate");
-    GraphicsState& state = gGraphicsState;
+// Background prefetch of the next tile atlas's VRAM resource (ID3D12Device::CreateCommittedResource is free-threaded).
+struct TilePoolPrefetchState {
+    std::thread thread;
+    ID3D12Resource* resource{};
+    std::atomic<bool> done{false};
+    TileAtlas atlas{kTileAtlasMax};
+};
+
+TilePoolPrefetchState gTilePoolPrefetch{};
+
+[[nodiscard]] ID3D12Resource* TilePoolAllocResource(ID3D12Device* device) noexcept {
+    ZoneScopedN("TilePoolAllocResource");
     const CD3DX12_HEAP_PROPERTIES heap(D3D12_HEAP_TYPE_DEFAULT);
     const CD3DX12_RESOURCE_DESC desc =
         CD3DX12_RESOURCE_DESC::Tex2D(kTileFormat, kTileTexels, kTileTexels, kTileAtlasPages, kTileMipMax, 1, 0,
                                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    if (const HRESULT hr = state.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
-                                                                 IID_PPV_ARGS(&state.tilePools[atlas]));
-        FAILED(hr)) {
+    ID3D12Resource* resource = nullptr;
+    // Skip the driver's synchronous 22 MB VRAM zero-fill when supported; every cell is overwritten before being read.
+    HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &desc,
+                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                                 IID_PPV_ARGS(&resource));
+    if (FAILED(hr)) {
+        hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+                                             IID_PPV_ARGS(&resource));
+    }
+    if (FAILED(hr)) {
         LogHresult("ID3D12Device::CreateCommittedResource", hr);
+        return nullptr;
+    }
+    return resource;
+}
+
+// Created in PIXEL_SHADER_RESOURCE, the state every atlas is in between transfers.
+// Atlas 0 is created synchronously during GraphicsInit; atlases 1..15 are allocated asynchronously on a worker thread
+// and claimed here without blocking the main thread.
+[[nodiscard]] Result<void> TilePoolCreate(TileAtlas atlas) noexcept {
+    ZoneScopedN("TilePoolCreate");
+    GraphicsState& state = gGraphicsState;
+    ID3D12Resource* resource = nullptr;
+    if (atlas == 0) {
+        resource = TilePoolAllocResource(state.device);
+    } else {
+        if (gTilePoolPrefetch.atlas != atlas) {
+            GraphicsTileAtlasPrefetch(atlas);
+            return std::unexpected(Error::TileAtlasFull);
+        }
+        if (!gTilePoolPrefetch.done.load(std::memory_order_acquire)) {
+            return std::unexpected(Error::TileAtlasFull);
+        }
+        if (gTilePoolPrefetch.thread.joinable()) {
+            gTilePoolPrefetch.thread.join();
+        }
+        resource = std::exchange(gTilePoolPrefetch.resource, nullptr);
+        gTilePoolPrefetch.done.store(false, std::memory_order_relaxed);
+        gTilePoolPrefetch.atlas = kTileAtlasMax;
+    }
+    if (!resource) {
         state.tilePools[atlas] = nullptr;
         return std::unexpected(Error::TileAtlasFull);
     }
+    state.tilePools[atlas] = resource;
     state.device->CreateShaderResourceView(state.tilePools[atlas], &kTilePoolSrvDesc,
                                            ViewCpu(kTilePoolFirstView + atlas));
     state.device->CreateUnorderedAccessView(state.tilePools[atlas], nullptr, &kTilePoolUavDesc,
@@ -545,6 +591,7 @@ void RecordTileCreates() noexcept {
             const D3D12_BOX box{.left = 0, .top = 0, .front = 0, .right = size, .bottom = size, .back = 1};
             state.list->CopyTextureRegion(&dst, TileAtlasCellX(tile.cell), TileAtlasCellY(tile.cell), 0, &src, &box);
             tile.flags |= TileFlags::Loaded | TileFlags::Editable;
+            TileAtlasCellSyncPinned(tile);
         }
         canvas.creates.clear();
     }
@@ -803,6 +850,7 @@ void RecordStroke() noexcept {
                       && !SelectionEmpty(strokeCanvas.selectionBounds);
     std::vector<bool> held(stroke.tiles.size());
     bool painted = false;
+    std::int64_t dispatchedTiles = 0;
     if (stroke.shape == StrokeShape::Transform) {
         painted = RecordTransform(held, frameDabs);
     } else if (stroke.shape == StrokeShape::ColorAdjust) {
@@ -830,6 +878,7 @@ void RecordStroke() noexcept {
             }
         }
         painted = true;
+        ++dispatchedTiles;
         // Relative like the dabs.
         const TileGridPos gridPos = TileKeyGridPos(tile.key);
         constants.gridPos = {.x = gridPos.x - stroke.origin.x, .y = gridPos.y - stroke.origin.y};
@@ -840,6 +889,16 @@ void RecordStroke() noexcept {
         constants.dabFirst = tile.firstDab;
         StrokeDispatch(constants, tile.dirtyMaxX - tile.dirtyMinX, tile.dirtyMaxY - tile.dirtyMinY);
     }
+    if (stroke.shape == StrokeShape::Transform || stroke.shape == StrokeShape::ColorAdjust) {
+        for (std::size_t i = 0; i < stroke.tiles.size(); ++i) {
+            const StrokeTile& tile = stroke.tiles[i];
+            if (tile.backupCell != kTileAtlasCellInvalid && tile.dirtyMinX < tile.dirtyMaxX && !held[i]) {
+                ++dispatchedTiles;
+            }
+        }
+    }
+    TracyPlot("Stroke Dirty Tiles", dispatchedTiles);
+    TracyPlot("Stroke Dabs", static_cast<std::int64_t>(stroke.dabs.size()));
 
     // The stroke's loaded level 1-3 tiles follow its dirty texels, widened to whole 2^k blocks so each texel averages a
     // full box of level 0, as a whole build would; missing or loading ones are built after the stroke. After every
@@ -1054,6 +1113,7 @@ void RecordTileMips() noexcept {
                 const UINT groups = (size + kTileMipGroupSize - 1) / kTileMipGroupSize;
                 state.list->Dispatch(groups, groups, 1);
                 tile.flags |= TileFlags::Loaded;
+                TileAtlasCellSyncPinned(tile);
             }
         }
         canvas.mipBuilds.clear();
@@ -1145,6 +1205,7 @@ void RecordComposites() noexcept {
             constexpr UINT kGroups = kTileTexels / kCompositeGroupSize;
             state.list->Dispatch(kGroups, kGroups, 1);
             tile.flags = (tile.flags | TileFlags::Loaded | TileFlags::Editable) & ~TileFlags::Dirty;
+            TileAtlasCellSyncPinned(tile);
             if (folder == root) {
                 roots.push_back(RootComposite{.canvas = canvas.id, .key = key});
             }
@@ -1199,6 +1260,7 @@ void RecordComposites() noexcept {
             constexpr UINT kGroups = kTileTexels / kCompositeGroupSize;
             state.list->Dispatch(kGroups, kGroups, 1);
             tile.flags |= TileFlags::Loaded | TileFlags::Editable;
+            TileAtlasCellSyncPinned(tile);
         }
         merge.queued.clear();
     }
@@ -2020,6 +2082,12 @@ void GraphicsTerminate() noexcept {
     Release(state.transformRootSignature);
     Release(state.colorAdjustPipeline);
     Release(state.colorAdjustRootSignature);
+    if (gTilePoolPrefetch.thread.joinable()) {
+        gTilePoolPrefetch.thread.join();
+    }
+    Release(gTilePoolPrefetch.resource);
+    gTilePoolPrefetch.done.store(false, std::memory_order_relaxed);
+    gTilePoolPrefetch.atlas = kTileAtlasMax;
     if (gBrushCompile.thread.joinable()) {
         gBrushCompile.thread.join();
     }
@@ -2403,6 +2471,31 @@ Result<void> GraphicsTileAtlasCreate(TileAtlas atlas) noexcept {
     return TilePoolCreate(atlas);
 }
 
+void GraphicsTileAtlasPrefetch(TileAtlas atlas) noexcept {
+    if (atlas == 0 || atlas >= kTileAtlasMax || gGraphicsState.tilePools[atlas] || gTilePoolPrefetch.atlas == atlas
+        || !gGraphicsState.device) {
+        return;
+    }
+    if (gTilePoolPrefetch.thread.joinable()) {
+        if (!gTilePoolPrefetch.done.load(std::memory_order_acquire)) {
+            return;
+        }
+        gTilePoolPrefetch.thread.join();
+    }
+    Release(gTilePoolPrefetch.resource);
+    gTilePoolPrefetch.done.store(false, std::memory_order_relaxed);
+    gTilePoolPrefetch.atlas = atlas;
+    ID3D12Device* device = gGraphicsState.device;
+    gTilePoolPrefetch.thread = std::thread([device]() noexcept {
+        gTilePoolPrefetch.resource = TilePoolAllocResource(device);
+        gTilePoolPrefetch.done.store(true, std::memory_order_release);
+    });
+}
+
+bool GraphicsTileAtlasPending() noexcept {
+    return gTilePoolPrefetch.atlas != kTileAtlasMax;
+}
+
 // One debug texture: when windows show different atlases in a frame, the last to ask wins.
 std::uint64_t GraphicsTileAtlasDebugTexture(TileAtlas atlas) noexcept {
     ZoneScopedN("GraphicsTileAtlasDebugTexture");
@@ -2489,6 +2582,24 @@ DWORD GraphicsFrameWaitables(std::span<HANDLE, kWindowMax> handles, std::span<Wi
 void GraphicsWindowFrameAcquired(Window window) noexcept {
     MIDORI_ASSERT(WindowValid(window), "frame acquired for invalid window {}", window);
     gGraphicsState.windows[window].frameReady = true;
+}
+
+bool GraphicsAnyWindowReady() noexcept {
+    bool anyVisible = false;
+    for (Window window = 0; window < kWindowMax; ++window) {
+        Win32SwapChain& slot = gGraphicsState.windows[window];
+        if (!slot.swapChain || slot.width == 0 || slot.height == 0) {
+            continue;
+        }
+        anyVisible = true;
+        if (!slot.frameReady && WaitForSingleObjectEx(slot.frameWait, 0, TRUE) == WAIT_OBJECT_0) {
+            slot.frameReady = true;
+        }
+        if (slot.frameReady) {
+            return true;
+        }
+    }
+    return !anyVisible;
 }
 
 Result<void> GraphicsWindowResize(Window window, UINT width, UINT height) noexcept {

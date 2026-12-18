@@ -146,6 +146,8 @@ struct GraphicsState {
                                            std::span<Window, kWindowMax> windows) noexcept;
 // The message loop's wait returned this window's waitable, consuming it.
 void GraphicsWindowFrameAcquired(Window window) noexcept;
+// True when at least one visible window is ready to submit a frame (or no visible window exists).
+[[nodiscard]] bool GraphicsAnyWindowReady() noexcept;
 // Call on every WM_SIZE, in pixels. Presents right away: inside the modal size loop the message loop
 // does not run.
 [[nodiscard]] Result<void> GraphicsWindowResize(Window window, UINT width, UINT height) noexcept;

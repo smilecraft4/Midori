@@ -571,6 +571,7 @@ struct ViewPoint {
 void TilesMarkVisible() noexcept {
     ZoneScopedN("TilesMarkVisible");
     const std::uint32_t frame = ++gAppState.frame;
+    TileAtlasVisibleClear();
     for (Window window = 0; window < kWindowMax; ++window) {
         AppLayoutUpdate(window);
     }
@@ -621,6 +622,7 @@ void TilesMarkVisible() noexcept {
             const Layer layer = TileKeyLayer(tile.key);
             if (layer == canvas.selection && mip == 0 && !SelectionEmpty(canvas.selectionBounds)) {
                 tile.visibleFrame = frame;
+                TileAtlasCellMarkVisible(tile.cell);
             }
             if (layer != root) {
                 if (mip == 0 && !HasAnyFlag(tile.flags, TileFlags::Composite) && LayerShown(canvas, layer)) {
@@ -634,12 +636,14 @@ void TilesMarkVisible() noexcept {
             }
             if (mip == level || TileDrawn(canvas, tile, level)) {
                 tile.visibleFrame = frame;
+                TileAtlasCellMarkVisible(tile.cell);
             } else if (mip == 0) {
                 const auto found = canvas.tileIndices.find(TileKeyWithMip(tile.key, level));
                 if (found == canvas.tileIndices.end()
                     || (!HasAnyFlag(canvas.tiles[found->second].flags, TileFlags::Loaded)
                         && HasAnyFlag(tile.flags, TileFlags::Loaded))) {
                     tile.visibleFrame = frame;
+                TileAtlasCellMarkVisible(tile.cell);
                 }
             }
         }
@@ -2277,7 +2281,12 @@ void SelectionBoundsFollow() noexcept {
             }
             break;
         case StrokeMode::Erase:
-            canvas.selectionBounds = before;
+            if (stroke.shape == StrokeShape::Rect && stroke.symmetries.empty() && rect.minX <= before.minX
+                && rect.minY <= before.minY && rect.maxX >= before.maxX && rect.maxY >= before.maxY) {
+                canvas.selectionBounds = {};
+            } else {
+                canvas.selectionBounds = before;
+            }
             break;
     }
 }
@@ -3054,6 +3063,7 @@ void ExportUpdate() noexcept {
         if (const auto found = canvas.tileIndices.find(key); found != canvas.tileIndices.end()) {
             TileState& tile = canvas.tiles[found->second];
             tile.visibleFrame = gAppState.frame;
+            TileAtlasCellMarkVisible(tile.cell);
             if (!HasAnyFlag(tile.flags, TileFlags::Dirty) && tile.cell != kTileAtlasCellInvalid
                 && !std::ranges::contains(canvas.composites, key)) {
                 done.push_back(gridPos);
@@ -4962,12 +4972,13 @@ void ActionEnd(ActionId action) noexcept {
 [[nodiscard]] bool AppBusy(bool streaming) noexcept {
     const AppState& app = gAppState;
     const StrokeState& stroke = app.stroke;
-    if (streaming || app.paste.canvas != kCanvasInvalid || app.exporting.canvas != kCanvasInvalid
+    if (streaming || GraphicsTileAtlasPending() || app.paste.canvas != kCanvasInvalid
+        || app.exporting.canvas != kCanvasInvalid
         || !app.exportQueue.empty() || !app.historyPool.ops.empty()
         || std::ranges::any_of(app.tools.shaders,
                                [](const ToolShader& shader) { return shader.compiling || shader.ready; })
         || (stroke.canvas != kCanvasInvalid
-            && (stroke.ended || std::ranges::any_of(stroke.tiles, StrokeTilePending)))) {
+            && (stroke.ended || stroke.transformDirty || std::ranges::any_of(stroke.tiles, StrokeTilePending)))) {
         return true;
     }
     const auto inFlight = [](const TileSlot& slot) {
@@ -5392,46 +5403,12 @@ void AppWindowFrame(Window window) noexcept {
     if (const auto res = WindowSetCursor(window, AppCursor(window)); !res) {
         MIDORI_LOG_ERROR("WindowSetCursor failed: {}", ErrorMessage(res.error()));
     }
-    if (UiWantsFrame(window)) {
+    if (UiWantsFrame(window) || gAppState.busy || gAppState.benchmark.phase != BenchmarkPhase::None) {
         GraphicsWindowRequestFrame(window);
     }
 }
 
-Result<void> AppUpdate() noexcept {
-    ZoneScopedN("AppUpdate");
-    // A limit changed in the settings may leave a view past it.
-    for (CanvasViewState& view : gAppState.canvasViews) {
-        if (view.id != kCanvasViewInvalid) {
-            view.viewport = ViewportZoom(view.viewport, 1.0f, 1.0f, gAppState.zoomMin, gAppState.zoomMax);
-        }
-    }
-    TilesMarkVisible();
-    StrokeUpdate();
-    BrushShadersUpdate();
-    PasteUpdate();
-    ExportUpdate();
-    BenchmarkUpdate();
-    for (const CanvasState& canvas : gAppState.canvases) {
-        if (canvas.id != kCanvasInvalid) {
-            const bool wasModified = canvas.modified;
-            HistoryUpdate(canvas.id);
-            CanvasEdited(canvas.id, wasModified);
-        }
-    }
-    const bool streaming = CanvasTilesStream();
-    if (gAppState.eyedropper.view != kCanvasViewInvalid && gAppState.eyedropper.moved) {
-        EyedropperSample();
-    }
-    Autosave();
-    // A dialog an action opens may close windows, so each request checks its own.
-    for (const ActionRequest& request : std::exchange(gAppState.actionRequests, {})) {
-        if (!WindowGetState(request.window)) {
-            continue;
-        }
-        if (const auto res = ActionRun(request.window, request.action, request.arg); !res) {
-            return res;
-        }
-    }
+void AppRequestFrames(bool streaming) noexcept {
     // Otherwise a window presents only after input, see UiWantsFrame, and sleeps in between. A benchmark keeps every
     // frame coming, but is no work: it waits for the rest to be done.
     gAppState.busy = AppBusy(streaming);
@@ -5458,7 +5435,78 @@ Result<void> AppUpdate() noexcept {
             GraphicsWindowRequestFrame(view.window);
         }
     }
+}
+
+Result<void> AppUpdate() noexcept {
+    ZoneScopedN("AppUpdate");
+    // A limit changed in the settings may leave a view past it.
+    for (CanvasViewState& view : gAppState.canvasViews) {
+        if (view.id != kCanvasViewInvalid) {
+            view.viewport = ViewportZoom(view.viewport, 1.0f, 1.0f, gAppState.zoomMin, gAppState.zoomMax);
+        }
+    }
+    BrushShadersUpdate();
+    PasteUpdate();
+    ExportUpdate();
+    BenchmarkUpdate();
+    if (gAppState.eyedropper.view != kCanvasViewInvalid && gAppState.eyedropper.moved) {
+        EyedropperSample();
+    }
+    Autosave();
+    // A dialog an action opens may close windows, so each request checks its own.
+    for (const ActionRequest& request : std::exchange(gAppState.actionRequests, {})) {
+        if (!WindowGetState(request.window)) {
+            continue;
+        }
+        if (const auto res = ActionRun(request.window, request.action, request.arg); !res) {
+            return res;
+        }
+    }
+    AppRequestFrames(false);
     return {};
+}
+
+void AppRender() noexcept {
+    ZoneScopedN("AppRender");
+    TilesMarkVisible();
+    StrokeUpdate();
+    for (const CanvasState& canvas : gAppState.canvases) {
+        if (canvas.id != kCanvasInvalid) {
+            const bool wasModified = canvas.modified;
+            HistoryUpdate(canvas.id);
+            CanvasEdited(canvas.id, wasModified);
+        }
+    }
+    const bool streaming = CanvasTilesStream();
+    {
+        std::int64_t tilesTotal = 0;
+        std::int64_t tilesCreated = 0;
+        std::int64_t selectionTiles = 0;
+        double selectionArea = 0.0;
+        for (const CanvasState& canvas : gAppState.canvases) {
+            if (canvas.id == kCanvasInvalid) {
+                continue;
+            }
+            tilesTotal += static_cast<std::int64_t>(canvas.tiles.size());
+            tilesCreated += static_cast<std::int64_t>(canvas.creates.size());
+            if (canvas.selection != kLayerInvalid && !SelectionEmpty(canvas.selectionBounds)) {
+                selectionTiles += canvas.layers[canvas.selection].tileCount;
+                selectionArea += (canvas.selectionBounds.maxX - canvas.selectionBounds.minX)
+                               * (canvas.selectionBounds.maxY - canvas.selectionBounds.minY);
+            }
+        }
+        std::int64_t atlasPagesUsed = 0;
+        const std::uint32_t pageEnd = static_cast<std::uint32_t>(gAppState.atlas.count) * kTileAtlasPages;
+        for (std::uint32_t p = 0; p < pageEnd; ++p) {
+            atlasPagesUsed += gAppState.atlas.used[p] != 0 ? 1 : 0;
+        }
+        TracyPlot("Tiles Total", tilesTotal);
+        TracyPlot("Tiles Created", tilesCreated);
+        TracyPlot("Selection Tiles", selectionTiles);
+        TracyPlot("Selection Area (px^2)", selectionArea);
+        TracyPlot("Atlas Pages Used", atlasPagesUsed);
+    }
+    AppRequestFrames(streaming);
 }
 
 std::optional<std::uint32_t> AppWaitTimeoutMs() noexcept {

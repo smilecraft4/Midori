@@ -319,6 +319,7 @@ void HistoryUpdate(Canvas canvas) noexcept {
         }
         TileState& tile = state.tiles[found->second];
         tile.visibleFrame = gAppState.frame;
+        TileAtlasCellMarkVisible(tile.cell);
         ready = ready && HasAnyFlag(tile.flags, TileFlags::Loaded) && !HasAnyFlag(tile.transfer, TileTransfer::Load);
     };
     for (const HistoryBlock& block : blocks) {
@@ -346,6 +347,7 @@ void HistoryUpdate(Canvas canvas) noexcept {
         if (!exists) {
             TileState& tile = TileInsert(state, entry.key, std::exchange(entry.cell, kTileAtlasCellInvalid));
             tile.flags |= TileFlags::Loaded | TileFlags::Editable;
+            TileAtlasCellSyncPinned(tile);
             TileAtlasCellOwn(tile.cell, canvas, tile.key);
             // Deleted from the file at the next save no more; the save writes it instead.
             std::erase(state.tileDeletes, entry.key);
@@ -369,9 +371,18 @@ void HistoryUpdate(Canvas canvas) noexcept {
     }
     // A tile's blocks are contiguous.
     for (std::size_t i = 0; i < blocks.size(); ++i) {
-        const auto found = state.tileIndices.find(blocks[i].key);
+        auto found = state.tileIndices.find(blocks[i].key);
         if (found == state.tileIndices.end()) {
-            continue;
+            // A tile deleted after becoming empty (e.g. SelectionClear) is recreated before swapping its blocks back.
+            const TileAtlasCell cell = TileAtlasCellTake(0, canvas, blocks[i].key);
+            if (cell == kTileAtlasCellInvalid) {
+                continue;
+            }
+            TileState& recreated = TileInsert(state, blocks[i].key, cell);
+            recreated.flags |= TileFlags::Loaded | TileFlags::Editable;
+            TileAtlasCellSyncPinned(recreated);
+            std::erase(state.tileDeletes, blocks[i].key);
+            found = state.tileIndices.find(blocks[i].key);
         }
         TileState& tile = state.tiles[found->second];
         pool.ops.push_back(
@@ -380,6 +391,7 @@ void HistoryUpdate(Canvas canvas) noexcept {
             continue;
         }
         tile.flags = (tile.flags | TileFlags::Modified) & ~(TileFlags::CachedRam | TileFlags::CachedDisk);
+        TileAtlasCellSyncPinned(tile);
         ++tile.edits;
         std::erase(state.mipBuilds, blocks[i].key);
         TileMipsDelete(canvas, blocks[i].key);

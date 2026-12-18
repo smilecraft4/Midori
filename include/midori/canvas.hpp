@@ -233,15 +233,18 @@ constexpr TileAtlasCell kTileAtlasCellClear = TileAtlasCellMake(kTileAtlasPageCl
 // no tile (the clear cell, a stroke backup), which is never evicted.
 struct TileAtlasOwner {
     TileKey key;
+    std::uint32_t tileIndex{std::numeric_limits<std::uint32_t>::max()}; // cached index into canvas.tiles
     Canvas canvas{kCanvasInvalid};
     std::uint8_t level; // of the owner's whole cell, which may span more blocks than one lookup scans
 };
 
 // Owned by the main thread, in AppState. Only the pages of created atlases are in use.
 struct TileAtlasState {
-    std::array<std::uint64_t, kTileAtlasPageMax> used; // per page, bit i set: Morton block i is taken
+    std::array<std::uint64_t, kTileAtlasPageMax> used;    // per page, bit i set: Morton block i is taken
+    std::array<std::uint64_t, kTileAtlasPageMax> visible; // per page, bit i set: shown this frame (cleared each frame)
+    std::array<std::uint64_t, kTileAtlasPageMax> pinned;  // per page, bit i set: unowned, unloaded, unpersisted, or in transfer
     std::array<std::array<TileAtlasOwner, kTileAtlasBlocks>, kTileAtlasPageMax> owners;
-    TileAtlas count{};                                 // atlases created by the graphics backend, [0, count)
+    TileAtlas count{};                                    // atlases created by the graphics backend, [0, count)
 };
 
 // A tile not visible in the current frame may lose its atlas cell; the lowest `visibleFrame` loses it first.

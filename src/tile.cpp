@@ -47,7 +47,10 @@ namespace {
 [[nodiscard]] TileAtlasCell TileAtlasCellPlace(TileAtlasPage page, std::uint8_t block, std::uint8_t level,
                                                TileAtlasOwner owner) noexcept {
     TileAtlasState& atlas = gAppState.atlas;
-    atlas.used[page] |= BlockMask(block, level);
+    const std::uint64_t mask = BlockMask(block, level);
+    atlas.used[page] |= mask;
+    // Newly placed cells start pinned until loaded and persisted (unowned cells stay pinned until freed).
+    atlas.pinned[page] |= mask;
     owner.level = level;
     for (std::uint8_t b = block; b < block + TileAtlasLevelBlocks(level); ++b) {
         atlas.owners[page][b] = owner;
@@ -61,10 +64,20 @@ namespace {
     const TileAtlasState& atlas = gAppState.atlas;
     std::uint32_t best = kTileAtlasPageMax;
     int bestUsed = -1;
-    for (std::uint32_t page = 0; page < TileAtlasPageEnd(); ++page) {
-        if (FreeRuns(atlas.used[page], level) != 0 && std::popcount(atlas.used[page]) > bestUsed) {
-            best = page;
-            bestUsed = std::popcount(atlas.used[page]);
+    const std::uint32_t pageEnd = TileAtlasPageEnd();
+    const std::uint32_t startPage = owner.canvas == kCanvasInvalid && level == 0 ? 0 : kTileAtlasPageClear + 1;
+    for (std::uint32_t page = startPage; page < pageEnd; ++page) {
+        const std::uint64_t used = atlas.used[page];
+        if (FreeRuns(used, level) != 0) {
+            const int pop = std::popcount(used);
+            if (pop > bestUsed) {
+                best = page;
+                bestUsed = pop;
+                // Level 0 needs an entire empty page (pop == 0), so the first empty page is already optimal.
+                if (level == 0) {
+                    break;
+                }
+            }
         }
     }
     if (best == kTileAtlasPageMax) {
@@ -74,35 +87,45 @@ namespace {
     return TileAtlasCellPlace(static_cast<TileAtlasPage>(best), block, level, owner);
 }
 
-// The owner's tile when it is evictable, null otherwise.
-[[nodiscard]] TileState* TileOwnerEvictable(const TileAtlasOwner& owner) noexcept {
+// Resolves `owner` to its TileState in O(1) via the cached `tileIndex`, falling back to `tileIndices` only if the
+// tile moved (e.g. swap-and-pop on TileDelete) and updating the cache.
+[[nodiscard]] TileState* TileOwnerResolve(TileAtlasOwner& owner) noexcept {
     if (owner.canvas == kCanvasInvalid) {
         return nullptr;
     }
     CanvasState& canvas = gAppState.canvases[owner.canvas];
+    if (owner.tileIndex < canvas.tiles.size() && canvas.tiles[owner.tileIndex].key == owner.key) {
+        return &canvas.tiles[owner.tileIndex];
+    }
     const auto found = canvas.tileIndices.find(owner.key);
     if (found == canvas.tileIndices.end()) {
         return nullptr;
     }
-    TileState& tile = canvas.tiles[found->second];
-    return TileEvictable(owner.canvas, tile) ? &tile : nullptr;
+    owner.tileIndex = found->second;
+    return &canvas.tiles[found->second];
 }
 
-// The newest `visibleFrame` among the owners of an aligned run, or nothing when one of them cannot be evicted.
-// Steps over each owner's cell; one larger than the run covers all of it.
+// The newest `visibleFrame` among the owners of an aligned run, or nothing when one of them cannot be evicted or is
+// already at least as recent as `bestAge`. Steps over each owner's cell; one larger than the run covers all of it.
 [[nodiscard]] std::optional<std::uint32_t> TileAtlasRunAge(TileAtlasPage page, std::uint8_t origin,
-                                                           std::uint8_t level) noexcept {
-    const TileAtlasState& atlas = gAppState.atlas;
+                                                           std::uint8_t level, std::uint32_t bestAge) noexcept {
+    TileAtlasState& atlas = gAppState.atlas;
+    const std::uint64_t used = atlas.used[page];
     std::uint32_t newest = 0;
     const unsigned end = unsigned{origin} + TileAtlasLevelBlocks(level);
     for (unsigned b = origin; b < end;) {
-        if (((atlas.used[page] >> b) & 1) == 0) {
-            ++b;
-            continue;
+        const std::uint64_t remaining = used >> b;
+        if (remaining == 0) {
+            break;
         }
-        const TileAtlasOwner& owner = atlas.owners[page][b];
-        const TileState* tile = TileOwnerEvictable(owner);
-        if (!tile) {
+        const auto skip = static_cast<unsigned>(std::countr_zero(remaining));
+        b += skip;
+        if (b >= end) {
+            break;
+        }
+        TileAtlasOwner& owner = atlas.owners[page][b];
+        const TileState* tile = TileOwnerResolve(owner);
+        if (!tile || tile->visibleFrame >= bestAge || !TileEvictable(owner.canvas, *tile)) {
             return std::nullopt;
         }
         newest = std::max(newest, tile->visibleFrame);
@@ -119,15 +142,24 @@ namespace {
     const std::uint8_t blocks = TileAtlasLevelBlocks(level);
     std::uint32_t bestPage = kTileAtlasPageMax;
     std::uint8_t bestOrigin = 0;
-    std::uint32_t bestAge = std::numeric_limits<std::uint32_t>::max();
-    for (std::uint32_t page = 0; page < TileAtlasPageEnd(); ++page) {
-        for (unsigned origin = 0; origin < kTileAtlasBlocks; origin += blocks) {
-            const auto age =
-                TileAtlasRunAge(static_cast<TileAtlasPage>(page), static_cast<std::uint8_t>(origin), level);
-            if (age && *age < bestAge) {
+    // TileEvictable rejects any tile with visibleFrame == gAppState.frame; starting at gAppState.frame (when > 0)
+    // lets TileAtlasRunAge reject visible tiles before calling TileEvictable.
+    std::uint32_t bestAge = gAppState.frame > 0 ? gAppState.frame : std::numeric_limits<std::uint32_t>::max();
+    const std::uint32_t pageEnd = TileAtlasPageEnd();
+    for (std::uint32_t page = kTileAtlasPageClear + 1; page < pageEnd && bestAge > 0; ++page) {
+        // L1-resident bitset filter: skip any run that has a visible or pinned block without touching owners/tiles.
+        std::uint64_t runs = FreeRuns(atlas.visible[page] | atlas.pinned[page], level);
+        while (runs != 0) {
+            const auto origin = static_cast<std::uint8_t>(std::countr_zero(runs));
+            runs &= runs - 1;
+            const auto age = TileAtlasRunAge(static_cast<TileAtlasPage>(page), origin, level, bestAge);
+            if (age) {
                 bestPage = page;
-                bestOrigin = static_cast<std::uint8_t>(origin);
+                bestOrigin = origin;
                 bestAge = *age;
+                if (bestAge == 0) {
+                    break;
+                }
             }
         }
     }
@@ -140,8 +172,9 @@ namespace {
             ++b;
             continue;
         }
-        TileState* tile = TileOwnerEvictable(atlas.owners[page][b]);
-        MIDORI_ASSERT(tile, "atlas page {} block {} became unevictable", page, b);
+        TileState* tile = TileOwnerResolve(atlas.owners[page][b]);
+        MIDORI_ASSERT(tile && TileEvictable(atlas.owners[page][b].canvas, *tile),
+                      "atlas page {} block {} became unevictable", page, b);
         b += TileAtlasLevelBlocks(atlas.owners[page][b].level);
         TileEvict(*tile);
     }
@@ -153,12 +186,20 @@ namespace {
 // A level-0 tile queued to build its level 1-3 tiles, or to swap blocks with history, stays until the submit records
 // it. A composite tile is composited again when needed.
 bool TileEvictable(Canvas canvas, const TileState& tile) noexcept {
-    return HasAnyFlag(tile.flags, TileFlags::Loaded) && tile.visibleFrame != gAppState.frame
-        && (TilePersisted(tile.flags) || HasAnyFlag(tile.flags, TileFlags::Composite))
-        && tile.transfer == TileTransfer::None && !StrokeHasTile(gAppState.stroke, canvas, tile.key)
-        && std::ranges::find(gAppState.canvases[canvas].mipBuilds, tile.key)
-               == gAppState.canvases[canvas].mipBuilds.end()
-        && !std::ranges::binary_search(gAppState.historyPool.ops, tile.cell, {}, &HistoryOp::cell);
+    if (!HasAnyFlag(tile.flags, TileFlags::Loaded) || tile.visibleFrame == gAppState.frame
+        || !(TilePersisted(tile.flags) || HasAnyFlag(tile.flags, TileFlags::Composite))
+        || tile.transfer != TileTransfer::None) {
+        return false;
+    }
+    if (gAppState.stroke.canvas == canvas && StrokeHasTile(gAppState.stroke, canvas, tile.key)) {
+        return false;
+    }
+    const std::vector<TileKey>& mipBuilds = gAppState.canvases[canvas].mipBuilds;
+    if (!mipBuilds.empty() && std::ranges::find(mipBuilds, tile.key) != mipBuilds.end()) {
+        return false;
+    }
+    const std::vector<HistoryOp>& ops = gAppState.historyPool.ops;
+    return ops.empty() || !std::ranges::binary_search(ops, tile.cell, {}, &HistoryOp::cell);
 }
 
 void TileEvict(TileState& tile) noexcept {
@@ -172,14 +213,31 @@ TileAtlasCell TileAtlasCellTake(std::uint8_t level, Canvas canvas, TileKey key) 
     ZoneScopedN("TileAtlasCellTake");
     MIDORI_ASSERT(level < kTileMipMax, "atlas level {}", level);
     const TileAtlasOwner owner{.key = key, .canvas = canvas, .level = level};
+    TileAtlasState& atlas = gAppState.atlas;
     if (const TileAtlasCell cell = TileAtlasCellPlaceFree(level, owner); cell != kTileAtlasCellInvalid) {
+        // When the newest atlas crosses 50% page occupancy, prefetch the next atlas asynchronously in VRAM.
+        if (atlas.count > 0 && atlas.count < kTileAtlasMax) {
+            const std::uint32_t lastStart = static_cast<std::uint32_t>(atlas.count - 1) * kTileAtlasPages;
+            std::uint32_t usedPages = 0;
+            for (std::uint32_t p = lastStart; p < lastStart + kTileAtlasPages; ++p) {
+                usedPages += atlas.used[p] != 0 ? 1u : 0u;
+            }
+            if (usedPages >= kTileAtlasPages / 2) {
+                GraphicsTileAtlasPrefetch(atlas.count);
+            }
+        }
         return cell;
     }
     // A new atlas before any eviction: evicted tiles cost a transfer to show again.
-    TileAtlasState& atlas = gAppState.atlas;
-    if (atlas.count < kTileAtlasMax && GraphicsTileAtlasCreate(atlas.count)) {
-        ++atlas.count;
-        return TileAtlasCellPlaceFree(level, owner);
+    if (atlas.count < kTileAtlasMax) {
+        if (GraphicsTileAtlasCreate(atlas.count)) {
+            ++atlas.count;
+            return TileAtlasCellPlaceFree(level, owner);
+        }
+        // Background allocation is in flight: yield this frame instead of blocking or evicting.
+        if (GraphicsTileAtlasPending()) {
+            return kTileAtlasCellInvalid;
+        }
     }
     return TileAtlasCellPlaceEvicting(level, owner);
 }
@@ -190,9 +248,11 @@ void TileAtlasCellFree(TileAtlasCell cell) noexcept {
     const TileAtlasPage page = TileAtlasCellPage(cell);
     const std::uint8_t block = TileAtlasCellBlock(cell);
     const std::uint8_t level = TileAtlasCellLevel(cell);
-    MIDORI_ASSERT((atlas.used[page] & BlockMask(block, level)) == BlockMask(block, level), "atlas cell {:#x} not taken",
-                  cell);
-    atlas.used[page] &= ~BlockMask(block, level);
+    const std::uint64_t mask = BlockMask(block, level);
+    MIDORI_ASSERT((atlas.used[page] & mask) == mask, "atlas cell {:#x} not taken", cell);
+    atlas.used[page] &= ~mask;
+    atlas.visible[page] &= ~mask;
+    atlas.pinned[page] &= ~mask;
     for (std::uint8_t b = block; b < block + TileAtlasLevelBlocks(level); ++b) {
         atlas.owners[page][b] = {};
     }
@@ -203,8 +263,39 @@ void TileAtlasCellOwn(TileAtlasCell cell, Canvas canvas, TileKey key) noexcept {
     const TileAtlasPage page = TileAtlasCellPage(cell);
     const std::uint8_t block = TileAtlasCellBlock(cell);
     const std::uint8_t level = TileAtlasCellLevel(cell);
+    if (canvas == kCanvasInvalid) {
+        gAppState.atlas.pinned[page] |= BlockMask(block, level);
+    }
     for (std::uint8_t b = block; b < block + TileAtlasLevelBlocks(level); ++b) {
         gAppState.atlas.owners[page][b] = TileAtlasOwner{.key = key, .canvas = canvas, .level = level};
+    }
+}
+
+void TileAtlasVisibleClear() noexcept {
+    gAppState.atlas.visible.fill(0);
+}
+
+void TileAtlasCellMarkVisible(TileAtlasCell cell) noexcept {
+    if (cell == kTileAtlasCellInvalid) {
+        return;
+    }
+    gAppState.atlas.visible[TileAtlasCellPage(cell)] |=
+        BlockMask(TileAtlasCellBlock(cell), TileAtlasCellLevel(cell));
+}
+
+void TileAtlasCellSyncPinned(const TileState& tile) noexcept {
+    if (tile.cell == kTileAtlasCellInvalid) {
+        return;
+    }
+    const TileAtlasPage page = TileAtlasCellPage(tile.cell);
+    const std::uint64_t mask = BlockMask(TileAtlasCellBlock(tile.cell), TileAtlasCellLevel(tile.cell));
+    const bool pin = !HasAnyFlag(tile.flags, TileFlags::Loaded)
+                  || !(TilePersisted(tile.flags) || HasAnyFlag(tile.flags, TileFlags::Composite))
+                  || tile.transfer != TileTransfer::None;
+    if (pin) {
+        gAppState.atlas.pinned[page] |= mask;
+    } else {
+        gAppState.atlas.pinned[page] &= ~mask;
     }
 }
 

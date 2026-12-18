@@ -1,6 +1,7 @@
 #include "midori/stroke.hpp"
 
 #include "midori/app.hpp"
+#include "midori/graphics.hpp"
 #include "midori/history.hpp"
 #include "midori/layer.hpp"
 #include "midori/log.hpp"
@@ -52,10 +53,13 @@ constexpr int kStrokeSplineStepsMax = 64;
 // The Morton bits of the 32^2 blocks the texel rect [minX, maxX) x [minY, maxY) overlaps.
 [[nodiscard]] std::uint64_t TileBlocksMask(std::uint32_t minX, std::uint32_t minY, std::uint32_t maxX,
                                            std::uint32_t maxY) noexcept {
-    std::uint64_t mask = 0;
     if (minX >= maxX || minY >= maxY) {
-        return mask;
+        return 0;
     }
+    if (minX == 0 && minY == 0 && maxX == kTileSize && maxY == kTileSize) {
+        return ~std::uint64_t{0};
+    }
+    std::uint64_t mask = 0;
     for (std::uint32_t y = minY / kTileAtlasBlockSize; y <= (maxY - 1) / kTileAtlasBlockSize; ++y) {
         for (std::uint32_t x = minX / kTileAtlasBlockSize; x <= (maxX - 1) / kTileAtlasBlockSize; ++x) {
             mask |= std::uint64_t{1} << TileBlockIndex(x, y);
@@ -78,6 +82,7 @@ void StrokeMipsPrepare(Canvas canvasId, TileKey key) noexcept {
         TileState& tile = canvas.tiles[found->second];
         if (tile.cell != kTileAtlasCellInvalid) {
             tile.flags = (tile.flags | TileFlags::Modified) & ~TileFlags::CachedDisk;
+            TileAtlasCellSyncPinned(tile);
             ++tile.edits;
             continue;
         }
@@ -95,30 +100,77 @@ void StrokeMipsPrepare(Canvas canvasId, TileKey key) noexcept {
 
 // Paint from here on goes into the tile: it gets its cell and a backup of what it holds now. A tile the stroke created
 // is still clear, so the clear cell serves as its backup.
-void StrokeTileAttach(StrokeTile& tile, TileState& tileState, bool created) noexcept {
+void StrokeTileAttach(CanvasState& canvas, StrokeTile& tile, TileState& tileState, bool created) noexcept {
     ZoneScopedN("StrokeTileAttach");
-    tile.cell = tileState.cell;
     if (created) {
+        tile.cell = tileState.cell;
         tile.backupCell = kTileAtlasCellClear;
         tile.backedUp = true;
         ++tileState.edits;
         return;
     }
-    tile.backupCell = TileAtlasCellTake(TileKeyMip(tile.key), kCanvasInvalid, tile.key);
-    if (tile.backupCell == kTileAtlasCellInvalid) {
+    const TileAtlasCell backupCell = TileAtlasCellTake(TileKeyMip(tile.key), kCanvasInvalid, tile.key);
+    if (backupCell == kTileAtlasCellInvalid) {
+        // If a new atlas is being allocated asynchronously, leave tile.cell invalid so StrokeUpdate retries once ready.
+        if (GraphicsTileAtlasPending()) {
+            return;
+        }
+        tile.cell = tileState.cell;
         MIDORI_LOG_WARN("stroke: no atlas cell to back up tile {:#018x}, it stays unpainted", tile.key);
         return;
     }
+    tile.cell = tileState.cell;
+    tile.backupCell = backupCell;
     tileState.flags = (tileState.flags | TileFlags::Modified) & ~TileFlags::CachedDisk;
+    TileAtlasCellSyncPinned(tileState);
     ++tileState.edits;
+    if (TileKeyLayer(tile.key) != canvas.selection) {
+        LayerCompositesTouch(canvas, tile.key);
+    }
+}
+
+// Registers `index` (in `stroke.tiles`) in its 8x8 Morton chunk, appending a new chunk when needed.
+void StrokeTileChunkInsert(StrokeState& stroke, TileKey key, std::uint32_t index) noexcept {
+    const TileGridPos gridPos = TileKeyGridPos(key);
+    const std::uint64_t chunkKey = StrokeChunkKey(TileKeyLayer(key), gridPos);
+    const std::uint8_t slot =
+        TileBlockIndex(static_cast<std::uint32_t>(gridPos.x & 7), static_cast<std::uint32_t>(gridPos.y & 7));
+    for (std::size_t i = 0; i < stroke.tileChunkKeys.size(); ++i) {
+        if (stroke.tileChunkKeys[i] == chunkKey) {
+            stroke.tileChunks[i].present |= std::uint64_t{1} << slot;
+            stroke.tileChunks[i].indices[slot] = index;
+            return;
+        }
+    }
+    stroke.tileChunkKeys.push_back(chunkKey);
+    StrokeTileChunk chunk{};
+    chunk.present = std::uint64_t{1} << slot;
+    chunk.indices[slot] = index;
+    stroke.tileChunks.push_back(chunk);
 }
 
 // The tile of `layer` at `gridPos` takes in the texels [minX, maxX) x [minY, maxY): they are recomputed from the dabs
 // since `firstDab` from its backup. A missing tile is created when `create`.
 void TileTouch(StrokeState& stroke, Layer layer, TileGridPos gridPos, std::uint16_t minX, std::uint16_t minY,
                std::uint16_t maxX, std::uint16_t maxY, std::uint32_t firstDab, bool create) noexcept {
+    if (minX >= maxX || minY >= maxY) {
+        return;
+    }
     CanvasState& canvas = gAppState.canvases[stroke.canvas];
     const TileKey key = TileKeyMake(layer, 0, gridPos);
+    // Fast path: tile is already in this stroke and its pending dirty rect already covers [min, max).
+    std::uint32_t strokeIndex = StrokeTileFindIndex(stroke, key);
+    if (strokeIndex != kStrokeTileInvalid) {
+        StrokeTile& existing = stroke.tiles[strokeIndex];
+        if (existing.dirtyMinX <= minX && existing.dirtyMinY <= minY && existing.dirtyMaxX >= maxX
+            && existing.dirtyMaxY >= maxY) {
+            TileAtlasCellMarkVisible(existing.cell);
+            return;
+        }
+        if (existing.cell != kTileAtlasCellInvalid && existing.backupCell == kTileAtlasCellInvalid) {
+            return;
+        }
+    }
     auto found = canvas.tileIndices.find(key);
     const bool created = found == canvas.tileIndices.end();
     if (created) {
@@ -128,10 +180,10 @@ void TileTouch(StrokeState& stroke, Layer layer, TileGridPos gridPos, std::uint1
         }
         found = canvas.tileIndices.find(key);
     }
-    auto tile = std::ranges::find(stroke.tiles, key, &StrokeTile::key);
-    if (tile == stroke.tiles.end()) {
+    if (strokeIndex == kStrokeTileInvalid) {
         StrokeMipsPrepare(stroke.canvas, key);
         found = canvas.tileIndices.find(key);
+        strokeIndex = static_cast<std::uint32_t>(stroke.tiles.size());
         stroke.tiles.push_back(StrokeTile{
             .key = key,
             .touched = 0,
@@ -144,29 +196,36 @@ void TileTouch(StrokeState& stroke, Layer layer, TileGridPos gridPos, std::uint1
             .dirtyMaxY = 0,
             .backedUp = false,
         });
-        tile = std::prev(stroke.tiles.end());
+        StrokeTileChunkInsert(stroke, key, strokeIndex);
         // A tile not streamed in yet waits, see StrokeUpdate: the GPU recomputes every dab since firstDab
         // from its backup, so it joins late without losing any.
         TileState& tileState = canvas.tiles[found->second];
         if (tileState.cell != kTileAtlasCellInvalid) {
             // A dab can reach past the view; taking the backup cell must not evict the tile itself.
             tileState.visibleFrame = gAppState.frame;
-            StrokeTileAttach(*tile, tileState, created);
+            TileAtlasCellMarkVisible(tileState.cell);
+            StrokeTileAttach(canvas, stroke.tiles[strokeIndex], tileState, created);
         }
     }
+    StrokeTile& tile = stroke.tiles[strokeIndex];
     TileState& tileState = canvas.tiles[found->second];
     tileState.visibleFrame = gAppState.frame;
-    if (tile->cell != kTileAtlasCellInvalid && tile->backupCell == kTileAtlasCellInvalid) {
+    TileAtlasCellMarkVisible(tileState.cell);
+    if (tile.cell != kTileAtlasCellInvalid && tile.backupCell == kTileAtlasCellInvalid) {
         return;
     }
-    tile->dirtyMinX = std::min(tile->dirtyMinX, minX);
-    tile->dirtyMinY = std::min(tile->dirtyMinY, minY);
-    tile->dirtyMaxX = std::max(tile->dirtyMaxX, maxX);
-    tile->dirtyMaxY = std::max(tile->dirtyMaxY, maxY);
-    tile->touched |= TileBlocksMask(minX, minY, maxX, maxY);
-    if (tile->cell != kTileAtlasCellInvalid) {
+    tile.dirtyMinX = std::min(tile.dirtyMinX, minX);
+    tile.dirtyMinY = std::min(tile.dirtyMinY, minY);
+    tile.dirtyMaxX = std::max(tile.dirtyMaxX, maxX);
+    tile.dirtyMaxY = std::max(tile.dirtyMaxY, maxY);
+    if (tile.touched != ~std::uint64_t{0}) {
+        tile.touched |= TileBlocksMask(minX, minY, maxX, maxY);
+    }
+    if (tile.cell != kTileAtlasCellInvalid) {
         ++tileState.edits;
-        LayerCompositesTouch(canvas, key);
+        if (layer != canvas.selection) {
+            LayerCompositesTouch(canvas, key);
+        }
     }
     canvas.modified = true;
 }
@@ -473,8 +532,59 @@ void TransformTouch(StrokeState& stroke, const StrokeTransform& transform) noexc
     }
 }
 
+// Every tile of `layer` that intersects the triangle (ax, ay)-(bx, by)-(cx, cy) padded by 1.5 texels (in canvas units
+// from the stroke's origin tile) takes in its texels inside the triangle's padded AABB.
+void TriangleTouch(StrokeState& stroke, Layer layer, float ax, float ay, float bx, float by, float cx, float cy,
+                   std::uint32_t firstDab, bool create) noexcept {
+    constexpr float kPad = 1.5f;
+    const float minX = std::min({ax, bx, cx}) - kPad;
+    const float minY = std::min({ay, by, cy}) - kPad;
+    const float maxX = std::max({ax, bx, cx}) + kPad;
+    const float maxY = std::max({ay, by, cy}) + kPad;
+    const auto tileOf = [](float pos) {
+        return static_cast<TileAxis>(std::floor(pos / static_cast<float>(kTileSize)));
+    };
+    float area = ((bx - ax) * (cy - ay)) - ((by - ay) * (cx - ax));
+    if (area < 0.0f) {
+        std::swap(bx, cx);
+        std::swap(by, cy);
+        area = -area;
+    }
+    const bool useSat = area > 1e-4f;
+    // Inward edge normals for positively oriented triangle (A->B, B->C, C->A): N = (-dy, dx).
+    const float n0x = -(by - ay), n0y = bx - ax;
+    const float n1x = -(cy - by), n1y = cx - bx;
+    const float n2x = -(ay - cy), n2y = ax - cx;
+    const auto rectOutsideEdge = [](float ux, float uy, float nx, float ny, float rx0, float ry0, float rx1,
+                                    float ry1) noexcept {
+        const float px = nx >= 0.0f ? rx1 : rx0;
+        const float py = ny >= 0.0f ? ry1 : ry0;
+        return ((nx * (px - ux)) + (ny * (py - uy))) < 0.0f;
+    };
+    for (TileAxis y = tileOf(minY); y <= tileOf(maxY); ++y) {
+        for (TileAxis x = tileOf(minX); x <= tileOf(maxX); ++x) {
+            const TileAxis originX = x * kTileSize;
+            const TileAxis originY = y * kTileSize;
+            if (useSat) {
+                const float rx0 = static_cast<float>(originX) - kPad;
+                const float ry0 = static_cast<float>(originY) - kPad;
+                const float rx1 = static_cast<float>(originX + kTileSize) + kPad;
+                const float ry1 = static_cast<float>(originY + kTileSize) + kPad;
+                if (rectOutsideEdge(ax, ay, n0x, n0y, rx0, ry0, rx1, ry1)
+                    || rectOutsideEdge(bx, by, n1x, n1y, rx0, ry0, rx1, ry1)
+                    || rectOutsideEdge(cx, cy, n2x, n2y, rx0, ry0, rx1, ry1)) {
+                    continue;
+                }
+            }
+            TileTouch(stroke, layer, TileGridPos{.x = stroke.origin.x + x, .y = stroke.origin.y + y},
+                      TileTexel(std::floor(minX), originX), TileTexel(std::floor(minY), originY),
+                      TileTexel(std::ceil(maxX), originX), TileTexel(std::ceil(maxY), originY), firstDab, create);
+        }
+    }
+}
+
 // A lasso point is a dab, the polygon's next corner. Only the triangle between the last point, it and the first, where
-// the polygon closed before, changes: that box a texel wider is recomputed.
+// the polygon closed before, changes: the tiles that triangle reaches (a texel wider) are recomputed.
 void LassoAdd(StrokeState& stroke, StrokePoint point) noexcept {
     if (!stroke.symmetries.empty()) {
         ContoursTouch(stroke, 0);
@@ -501,9 +611,8 @@ void LassoAdd(StrokeState& stroke, StrokePoint point) noexcept {
     const StrokeDab& first = stroke.dabs.front();
     const StrokeDab& last = stroke.dabs[stroke.dabs.size() - 2];
     const StrokeDab& added = stroke.dabs.back();
-    BoxTouch(stroke, stroke.layer, std::min({first.x, last.x, added.x}) - 1.0f,
-             std::min({first.y, last.y, added.y}) - 1.0f, std::max({first.x, last.x, added.x}) + 1.0f,
-             std::max({first.y, last.y, added.y}) + 1.0f, 0, StrokeCreates(stroke.mode));
+    TriangleTouch(stroke, stroke.layer, first.x, first.y, last.x, last.y, added.x, added.y, 0,
+                  StrokeCreates(stroke.mode));
 }
 
 // Steps dabs along the straight segment from `stroke.last` to `point`.
@@ -626,6 +735,8 @@ void StrokeBegin(const StrokeBeginInfo& beginInfo) noexcept {
     stroke.blendMode = beginInfo.blendMode;
     stroke.shape = beginInfo.shape;
     stroke.transform = {};
+    stroke.transformApplied = {};
+    stroke.transformDirty = false;
     stroke.colorAdjust = {};
     stroke.ended = false;
     stroke.discard = false;
@@ -772,9 +883,12 @@ void StrokeTransformTo(const StrokeTransform& transform) noexcept {
     StrokeState& stroke = gAppState.stroke;
     MIDORI_ASSERT(stroke.canvas != kCanvasInvalid && !stroke.ended && stroke.shape == StrokeShape::Transform,
                   "no transform to move");
-    TransformTouch(stroke, stroke.transform);
+    if (stroke.transform == transform) {
+        return;
+    }
     stroke.transform = transform;
-    TransformTouch(stroke, stroke.transform);
+    stroke.transformDirty = true;
+    gAppState.canvases[stroke.canvas].modified = true;
 }
 
 void StrokeColorAdjustTo(const ColorAdjustParams& params) noexcept {
@@ -839,10 +953,24 @@ void StrokeUpdate() noexcept {
     if (stroke.canvas == kCanvasInvalid) {
         return;
     }
+    if (stroke.shape == StrokeShape::Transform && stroke.transformDirty) {
+        ZoneScopedN("StrokeTransformTouch");
+        if (stroke.transform != stroke.transformApplied) {
+            TransformTouch(stroke, stroke.transformApplied);
+            stroke.transformApplied = stroke.transform;
+            TransformTouch(stroke, stroke.transformApplied);
+        }
+        stroke.transformDirty = false;
+    }
     CanvasState& canvas = gAppState.canvases[stroke.canvas];
     bool waiting = false;
     for (StrokeTile& tile : stroke.tiles) {
         if (tile.cell != kTileAtlasCellInvalid) {
+            // A tile held from an earlier frame (e.g. transform waiting on a source tile or clipped stroke waiting on
+            // its selection mask) may have had its root composite cleared by RecordComposites before it was painted.
+            if (StrokeTilePending(tile) && TileKeyLayer(tile.key) != canvas.selection) {
+                LayerCompositesTouch(canvas, tile.key);
+            }
             continue;
         }
         const auto found = canvas.tileIndices.find(tile.key);
@@ -852,8 +980,9 @@ void StrokeUpdate() noexcept {
         TileState& tileState = canvas.tiles[found->second];
         // Wanted every update, so streaming loads it.
         tileState.visibleFrame = gAppState.frame;
+        TileAtlasCellMarkVisible(tileState.cell);
         if (tileState.cell != kTileAtlasCellInvalid) {
-            StrokeTileAttach(tile, tileState, false);
+            StrokeTileAttach(canvas, tile, tileState, false);
         } else {
             waiting = true;
         }
@@ -864,6 +993,7 @@ void StrokeUpdate() noexcept {
             if (const auto mask = canvas.tileIndices.find(TileKeyMake(canvas.selection, 0, TileKeyGridPos(tile.key)));
                 mask != canvas.tileIndices.end()) {
                 canvas.tiles[mask->second].visibleFrame = gAppState.frame;
+                TileAtlasCellMarkVisible(canvas.tiles[mask->second].cell);
             }
         }
     }
@@ -883,6 +1013,24 @@ void StrokeUpdate() noexcept {
     if (!stroke.discard) {
         HistoryPushStroke(stroke);
     }
+    // When a selection stroke leaves the selection empty (e.g. SelectionClear or Replace click), immediately delete
+    // fully-archived empty selection tiles instead of keeping them pinned in the tile pool.
+    if (stroke.layer == canvas.selection && SelectionEmpty(canvas.selectionBounds)) {
+        for (const StrokeTile& tile : stroke.tiles) {
+            if (tile.touched != ~std::uint64_t{0} || TileKeyLayer(tile.key) != canvas.selection) {
+                continue;
+            }
+            const Tile empty{
+                .canvas = stroke.canvas,
+                .mip = 0,
+                .layer = canvas.selection,
+                .gridPos = TileKeyGridPos(tile.key),
+            };
+            if (!TileDelete(empty)) {
+                MIDORI_LOG_WARN("stroke: empty selection tile {:#018x} not deleted", tile.key);
+            }
+        }
+    }
     StrokeRelease();
 }
 
@@ -897,6 +1045,8 @@ void StrokeRelease() noexcept {
     }
     stroke.dabs.clear();
     stroke.tiles.clear();
+    stroke.tileChunkKeys.clear();
+    stroke.tileChunks.clear();
     stroke.symmetries.clear();
     stroke.polygon.clear();
     stroke.canvas = kCanvasInvalid;

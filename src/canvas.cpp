@@ -600,6 +600,7 @@ void CanvasMarkSaved(CanvasState& canvas) noexcept {
         if (!HasAnyFlag(tile.flags, TileFlags::Composite)
             && !HasAnyFlag(canvas.layers[TileKeyLayer(tile.key)].flags, LayerFlags::Mask)) {
             tile.flags = (tile.flags | TileFlags::Saved) & ~TileFlags::Modified;
+            TileAtlasCellSyncPinned(tile);
         }
     }
     canvas.tileDeletes.clear();
@@ -671,6 +672,7 @@ void TileJobsFinish() noexcept {
             }
             if (tile) {
                 tile->transfer &= ~TileTransfer::Load;
+                TileAtlasCellSyncPinned(*tile);
             }
             slot.state = TileSlotState::Free;
         } else {
@@ -689,8 +691,11 @@ void TileJobsFinish() noexcept {
                     if (!TileDelete(empty)) {
                         MIDORI_LOG_WARN("empty tile {:#018x} not deleted", slot.key);
                     }
-                } else if (current && !job.empty) {
-                    tile->flags |= TileFlags::CachedDisk;
+                } else {
+                    if (current && !job.empty) {
+                        tile->flags |= TileFlags::CachedDisk;
+                    }
+                    TileAtlasCellSyncPinned(*tile);
                 }
             }
             slot.state = TileSlotState::Free;
@@ -707,6 +712,7 @@ void TileSlotsAdvance() noexcept {
         if (slot.state == TileSlotState::Gpu && slot.fence <= completed) {
             if (TileState* tile = TileFind(slot.canvas, slot.key)) {
                 tile->transfer &= ~TileTransfer::Load;
+                TileAtlasCellSyncPinned(*tile);
             }
             slot.state = TileSlotState::Free;
         }
@@ -754,6 +760,10 @@ void TileUploadsPlace() noexcept {
         }
         tile->cell = cell;
         tile->flags |= TileFlags::Loaded | TileFlags::Editable;
+        TileAtlasCellSyncPinned(*tile);
+        if (tile->visibleFrame == gAppState.frame) {
+            TileAtlasCellMarkVisible(cell);
+        }
         slot.cell = cell;
         slot.state = TileSlotState::Record;
     }
@@ -784,6 +794,7 @@ void TileCachesSchedule(CanvasState& canvas) noexcept {
             .state = TileSlotState::Record,
         };
         tile.transfer |= TileTransfer::Cache;
+        TileAtlasCellSyncPinned(tile);
         tile.cacheEdits = tile.edits;
     }
 }
@@ -822,6 +833,7 @@ void TileLoadsSchedule(CanvasState& canvas) noexcept {
             .state = TileSlotState::Job,
         };
         tile.transfer |= TileTransfer::Load;
+        TileAtlasCellSyncPinned(tile);
     }
 }
 
@@ -885,6 +897,7 @@ void TileMipsSchedule(CanvasState& canvas, std::uint32_t& budget) noexcept {
     }
     TileState& tile = canvas.tiles[found->second];
     tile.visibleFrame = gAppState.frame;
+    TileAtlasCellMarkVisible(tile.cell);
     if (tile.cell == kTileAtlasCellInvalid) {
         tile.cell = TileAtlasCellTake(0, canvas.id, key);
         if (tile.cell == kTileAtlasCellInvalid) {
@@ -918,6 +931,7 @@ bool CompositePrepare(CanvasState& canvas, Layer folder, TileKey gridPos, bool& 
                 TileState& tile = canvas.tiles[found->second];
                 if (HasAnyFlag(tile.flags, TileFlags::Loaded) && !HasAnyFlag(tile.flags, TileFlags::Dirty)) {
                     tile.visibleFrame = gAppState.frame;
+    TileAtlasCellMarkVisible(tile.cell);
                     content = true;
                     continue;
                 }
@@ -930,7 +944,11 @@ bool CompositePrepare(CanvasState& canvas, Layer folder, TileKey gridPos, bool& 
         }
         TileState& tile = canvas.tiles[found->second];
         tile.visibleFrame = gAppState.frame;
-        ready = ready && HasAnyFlag(tile.flags, TileFlags::Loaded) && !HasAnyFlag(tile.transfer, TileTransfer::Load);
+        TileAtlasCellMarkVisible(tile.cell);
+        // A newly created tile (TileNew) already has a cell and is cleared by RecordTileCreates before
+        // RecordComposites runs in the same submit, so it does not need to wait an extra frame.
+        ready = ready && (HasAnyFlag(tile.flags, TileFlags::Loaded) || tile.cell != kTileAtlasCellInvalid)
+             && !HasAnyFlag(tile.transfer, TileTransfer::Load);
         content = true;
     }
     const TileKey key = TileGridPosLayerKey(gridPos, folder);
@@ -956,16 +974,18 @@ void TileCompositesSchedule(CanvasState& canvas, std::uint32_t& budget) noexcept
     ZoneScopedN("TileCompositesSchedule");
     const Layer root = canvas.layersOrder.back();
     const StrokeState& stroke = gAppState.stroke;
-    std::ranges::stable_partition(canvas.compositeWants, [&](const CompositeWant& want) {
-        return stroke.canvas == canvas.id && std::ranges::any_of(stroke.tiles, [&](const StrokeTile& tile) {
-                   return TileGridPosKey(tile.key) == want.gridPos;
-               });
-    });
+    const auto isStrokeWant = [&](const CompositeWant& want) {
+        return stroke.canvas == canvas.id && stroke.layer != canvas.selection
+            && StrokeTileFindIndex(stroke, TileGridPosLayerKey(want.gridPos, stroke.layer)) != kStrokeTileInvalid;
+    };
+    const auto strokeEnd = std::ranges::stable_partition(canvas.compositeWants, isStrokeWant).begin();
     std::vector<TileKey> queue;
-    for (const CompositeWant& want : canvas.compositeWants) {
-        if (budget == 0) {
+    for (auto it = canvas.compositeWants.begin(); it != canvas.compositeWants.end(); ++it) {
+        const bool strokeTile = it < strokeEnd;
+        if (!strokeTile && budget == 0) {
             return;
         }
+        const CompositeWant& want = *it;
         const TileKey key = TileGridPosLayerKey(want.gridPos, root);
         if (std::ranges::contains(canvas.composites, key)) {
             continue;
@@ -986,10 +1006,13 @@ void TileCompositesSchedule(CanvasState& canvas, std::uint32_t& budget) noexcept
         if (!CompositePrepare(canvas, root, want.gridPos, ready, queue)) {
             continue;
         }
-        // Every position tried counts, ready or not: the tiles the tries want must fit the atlas. Zoomed far out, the
-        // positions shown would otherwise want more level-0 tiles than it holds, keep each other's from loading and
-        // never finish.
-        --budget;
+        // Every non-stroke position tried counts, ready or not: the tiles the tries want must fit the atlas. Zoomed far
+        // out, the positions shown would otherwise want more level-0 tiles than it holds, keep each other's from
+        // loading and never finish. Active stroke tiles are already resident and must composite together to avoid
+        // tile-boundary tearing during large transforms.
+        if (!strokeTile) {
+            --budget;
+        }
         if (ready && !queue.empty()) {
             canvas.composites.insert(canvas.composites.end(), queue.begin(), queue.end());
         }
@@ -1034,6 +1057,7 @@ void TileMergesSchedule(CanvasState& canvas, std::uint32_t& budget) noexcept {
                 continue;
             }
             canvas.tiles[found->second].visibleFrame = gAppState.frame;
+            TileAtlasCellMarkVisible(canvas.tiles[found->second].cell);
         } else {
             bool any = false;
             for (const Layer layer : {merge.lower, merge.upper}) {
@@ -1043,6 +1067,7 @@ void TileMergesSchedule(CanvasState& canvas, std::uint32_t& budget) noexcept {
                 }
                 TileState& tile = canvas.tiles[found->second];
                 tile.visibleFrame = gAppState.frame;
+    TileAtlasCellMarkVisible(tile.cell);
                 ready = ready && HasAnyFlag(tile.flags, TileFlags::Loaded)
                      && !HasAnyFlag(tile.transfer, TileTransfer::Load);
                 any = true;

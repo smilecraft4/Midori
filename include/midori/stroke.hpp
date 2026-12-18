@@ -262,11 +262,28 @@ struct StrokeTile {
     bool backedUp;
 };
 
+constexpr std::uint32_t kStrokeTileInvalid = std::numeric_limits<std::uint32_t>::max();
+
+// Sparse 8x8 Morton chunk indexing into StrokeState::tiles via TileBlockIndex(gx & 7, gy & 7).
+struct StrokeTileChunk {
+    std::uint64_t present{}; // bit i set: Morton slot i is present in StrokeState::tiles
+    std::array<std::uint32_t, kTileAtlasBlocks> indices{};
+};
+
+[[nodiscard]] constexpr std::uint64_t StrokeChunkKey(Layer layer, TileGridPos gridPos) noexcept {
+    constexpr std::uint64_t kAxisMask = (std::uint64_t{1} << 22) - 1;
+    const auto cx = static_cast<std::uint64_t>(gridPos.x >> 3) & kAxisMask;
+    const auto cy = static_cast<std::uint64_t>(gridPos.y >> 3) & kAxisMask;
+    return (std::uint64_t{layer} << 44) | (cy << 22) | cx;
+}
+
 // The GPU recomputes every dirty texel from its tile's backup and all the dabs, so no temporary layer is
 // needed, the opacity cap holds over existing paint and nothing accumulates in 8 bits.
 struct StrokeState {
     std::vector<StrokeDab> dabs;
     std::vector<StrokeTile> tiles;
+    std::vector<std::uint64_t> tileChunkKeys; // parallel to tileChunks: StrokeChunkKey(layer, gridPos)
+    std::vector<StrokeTileChunk> tileChunks;  // 8x8 Morton chunks for O(1) TileKey -> tiles[] lookup
     std::vector<RulerSymmetryTransform> symmetries; // active symmetry transforms captured at StrokeBegin
     std::vector<std::pair<double, double>> polygon; // primary contour vertices in canvas units when symmetries active
     BrushState brush;                             // as the stroke began
@@ -281,6 +298,7 @@ struct StrokeState {
     MdslDab fillInputs;                           // latest local peaks of packet axes for FillRect / FillLasso
     SelectionBounds selectionBefore;              // a stroke of the selection's mask, transform, or color adjust
     StrokeTransform transform;                    // Transform: where the pixels lifted from under selectionBefore go
+    StrokeTransform transformApplied;             // Transform: last transform touched on tiles (synced per render)
     ColorAdjustParams colorAdjust;                // ColorAdjust: live hue/saturation/contrast & levels parameters
     float toNextDab{};                            // canvas units along the path
     float smoothing{};                            // as StrokeBeginInfo's
@@ -299,6 +317,7 @@ struct StrokeState {
     std::uint32_t endFrame{}; // gAppState.frame when it ended
     bool ended{};             // the GPU records what is left, then StrokeUpdate frees the backups
     bool discard{};           // ended having put every tile back: freed without a history record
+    bool transformDirty{};    // Transform: `transform` changed since `transformApplied` was touched on tiles
 };
 
 // Whatever stamp() returns, a stamp stays within these, so a broken brush cannot touch every tile or place a stamp at
@@ -444,10 +463,24 @@ StrokeStamp StrokeStampAt(const MdslBrush& source, const BrushState& brush,
     return tile.backupCell != kTileAtlasCellInvalid && (!tile.backedUp || tile.dirtyMinX < tile.dirtyMaxX);
 }
 
+// Index into `stroke.tiles` for the level-0 tile `key`, or kStrokeTileInvalid when not in the stroke.
+[[nodiscard]] inline std::uint32_t StrokeTileFindIndex(const StrokeState& stroke, TileKey key) noexcept {
+    const TileGridPos gridPos = TileKeyGridPos(key);
+    const std::uint64_t chunkKey = StrokeChunkKey(TileKeyLayer(key), gridPos);
+    for (std::size_t i = 0; i < stroke.tileChunkKeys.size(); ++i) {
+        if (stroke.tileChunkKeys[i] == chunkKey) {
+            const std::uint8_t slot =
+                TileBlockIndex(static_cast<std::uint32_t>(gridPos.x & 7), static_cast<std::uint32_t>(gridPos.y & 7));
+            const StrokeTileChunk& chunk = stroke.tileChunks[i];
+            return ((chunk.present >> slot) & 1u) != 0 ? chunk.indices[slot] : kStrokeTileInvalid;
+        }
+    }
+    return kStrokeTileInvalid;
+}
+
 // The tile is in the stroke, or is a level 1-3 tile of one that is: those follow its paint, see RecordStroke.
 [[nodiscard]] inline bool StrokeHasTile(const StrokeState& stroke, Canvas canvas, TileKey key) noexcept {
-    return stroke.canvas == canvas
-        && std::ranges::find(stroke.tiles, TileKeyWithMip(key, 0), &StrokeTile::key) != stroke.tiles.end();
+    return stroke.canvas == canvas && StrokeTileFindIndex(stroke, TileKeyWithMip(key, 0)) != kStrokeTileInvalid;
 }
 
 // Edits the tiles of `layer` and deletes their level 1-3 tiles. Paint, Replace and Exclude create the tiles missing
