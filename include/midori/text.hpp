@@ -269,6 +269,8 @@ enum struct Text : std::uint16_t {
     TileLodBiasTip,
     VramBudget,
     VramBudgetTip,
+    TransparentWindow,
+    TransparentWindowTip,
     Smoothing,
     SmoothingTip,
     SmoothingTail,
@@ -622,6 +624,10 @@ constexpr std::array<TextInfo, std::to_underlying(Text::Count_)> kTexts = {{
     {.key = "vramBudgetTip",
      .english = "Maximum GPU memory used for tile and selection pools. Higher values allow larger canvases and "
                 "selections without evicting tiles to disk."},
+    {.key = "transparentWindow", .english = "Transparent window"},
+    {.key = "transparentWindowTip",
+     .english = "Blends the canvas background with the desktop through DirectComposition. Leaving it off lowers "
+                "display latency. Requires a restart."},
     {.key = "smoothing", .english = "Smoothing"},
     {.key = "smoothingTip",
      .english = "Smooths the stroke path with a Catmull-Rom spline: 0 draws straight segments, 1 fits the curve, "

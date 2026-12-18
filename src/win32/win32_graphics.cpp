@@ -1510,30 +1510,25 @@ void RecordTileDownloads() noexcept {
     TilePoolsTransition(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 }
 
-// Fills new tiles, then clears the windows' current back buffers and draws their resident tiles and the UI
-// in one command list, then presents them. Every window must be ready for a frame.
+// Fills new tiles, then clears the windows' current back buffers and draws their resident tiles and the UI,
+// submitting compute/tile work ahead of CPU UI layout so the GPU starts painting while ImGui builds its draw lists.
+// Every window must be ready for a frame.
 [[nodiscard]] Result<void> Submit(std::span<const Window> windows) noexcept {
     ZoneScopedN("GraphicsSubmit");
     ZoneValue(windows.size());
     GraphicsState& state = gGraphicsState;
 
-    // Cleared first so the app can ask for the next frame while building this one.
-    for (const Window window : windows) {
-        state.windows[window].needsFrame = false;
-        AppWindowFrame(window);
-    }
-
     const UINT frame = state.allocatorIndex;
     WaitForFence(state.allocatorFences[frame]);
+    state.allocators[frame]->Reset();
+
+    // Pass 1: record and kick off all compute/tile work immediately so the GPU runs it in parallel with AppWindowFrame.
     {
-        ZoneScopedN("GraphicsRecord");
-        state.allocators[frame]->Reset();
+        ZoneScopedN("GraphicsRecordCompute");
         state.list->Reset(state.allocators[frame], nullptr);
-        // The UI renderer binds its own pipeline but expects this heap, which holds its textures.
         state.list->SetDescriptorHeaps(1, &state.views);
         {
-            // GPU zones record timestamp queries into the list, so they must close before it does.
-            TracyD3D12NamedZone(state.gpuProfiler, gpuFrameZone, state.list, "GpuFrame", true);
+            TracyD3D12NamedZone(state.gpuProfiler, gpuComputeZone, state.list, "GpuCompute", true);
             RecordHistory();
             RecordTileCreates();
             RecordTileUploads();
@@ -1541,6 +1536,30 @@ void RecordTileDownloads() noexcept {
             RecordTileMips();
             RecordComposites();
             RecordTileDownloads();
+        }
+        state.list->Close();
+    }
+    {
+        ZoneScopedN("GraphicsExecuteCompute");
+        ID3D12CommandList* lists[] = {state.list};
+        state.queue->ExecuteCommandLists(1, lists);
+    }
+
+    // Cleared first so the app can ask for the next frame while building this one.
+    for (const Window window : windows) {
+        state.windows[window].needsFrame = false;
+        AppWindowFrame(window);
+    }
+
+    // Pass 2: record canvas draw, brush outline and UI on the same allocator (linear arena; valid after ExecuteCommandLists).
+    {
+        ZoneScopedN("GraphicsRecord");
+        state.list->Reset(state.allocators[frame], nullptr);
+        // The UI renderer binds its own pipeline but expects this heap, which holds its textures.
+        state.list->SetDescriptorHeaps(1, &state.views);
+        {
+            // GPU zones record timestamp queries into the list, so they must close before it does.
+            TracyD3D12NamedZone(state.gpuProfiler, gpuFrameZone, state.list, "GpuFrame", true);
             RecordTileAtlasDebug();
 
             std::array<D3D12_RESOURCE_BARRIER, kWindowMax> toTarget{};
@@ -1674,7 +1693,9 @@ void RecordTileDownloads() noexcept {
         ZoneValue(window);
         Win32SwapChain& slot = state.windows[window];
         slot.frameReady = false;
-        if (const HRESULT hr = slot.swapChain->Present(1, 0);
+        const UINT syncInterval = slot.tearing ? 0u : 1u;
+        const UINT presentFlags = slot.tearing ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+        if (const HRESULT hr = slot.swapChain->Present(syncInterval, presentFlags);
             hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
             LogHresult("IDXGISwapChain::Present", hr);
             MIDORI_LOG_ERROR("device removed reason: {:#010x}",
@@ -1794,6 +1815,11 @@ Result<void> GraphicsInit(GraphicsInitInfo initInfo) noexcept {
         const UINT factoryFlags = initInfo.debugLayer ? DXGI_CREATE_FACTORY_DEBUG : 0;
         if (const HRESULT hr = CreateDXGIFactory2(factoryFlags, IID_PPV_ARGS(&state.factory)); FAILED(hr)) {
             return fail("CreateDXGIFactory2", hr);
+        }
+        BOOL allowTearing = FALSE;
+        if (SUCCEEDED(state.factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allowTearing,
+                                                         sizeof(allowTearing)))) {
+            state.tearingSupported = allowTearing == TRUE;
         }
     }
     // The default adapter is the one the user's Windows graphics settings pick for this app, which
@@ -2229,12 +2255,6 @@ Result<void> GraphicsInit(GraphicsInitInfo initInfo) noexcept {
         state.historyOpsMapped = static_cast<HistoryGpuOp*>(mapped);
     }
 
-    {
-        ZoneScopedN("DCompositionCreateDevice2");
-        if (const HRESULT hr = DCompositionCreateDevice2(nullptr, IID_PPV_ARGS(&state.composition)); FAILED(hr)) {
-            return fail("DCompositionCreateDevice2", hr);
-        }
-    }
     return {};
 }
 
@@ -2370,26 +2390,67 @@ Result<void> GraphicsWindowInit(GraphicsWindowInitInfo initInfo) noexcept {
     slot.bufferWidth = std::max(slot.width, 1u);
     slot.bufferHeight = std::max(slot.height, 1u);
 
-    // Composition swap chains must stretch; buffers matching the client area make that 1:1.
-    const DXGI_SWAP_CHAIN_DESC1 desc{
-        .Width = slot.bufferWidth,
-        .Height = slot.bufferHeight,
-        .Format = kSwapChainFormat,
-        .SampleDesc = {.Count = 1},
-        .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
-        .BufferCount = kSwapChainBufferCount,
-        .Scaling = DXGI_SCALING_STRETCH,
-        .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
-        .AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED,
-        .Flags = kSwapChainFlags,
-    };
+    const bool transparent = gAppState.transparentWindowActive;
+    const bool tearing = !transparent && state.tearingSupported;
+    slot.transparent = transparent;
+    slot.tearing = tearing;
+    slot.swapChainFlags = kSwapChainFlags | (tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
+
     IDXGISwapChain1* swapChain1 = nullptr;
-    {
-        ZoneScopedN("CreateSwapChainForComposition");
-        if (const HRESULT hr = state.factory->CreateSwapChainForComposition(state.queue, &desc, nullptr, &swapChain1);
-            FAILED(hr)) {
-            return fail("IDXGIFactory2::CreateSwapChainForComposition", hr);
+    if (transparent) {
+        if (!state.composition) {
+            ZoneScopedN("DCompositionCreateDevice2");
+            if (const HRESULT hr = DCompositionCreateDevice2(nullptr, IID_PPV_ARGS(&state.composition)); FAILED(hr)) {
+                return fail("DCompositionCreateDevice2", hr);
+            }
         }
+        // Composition swap chains must stretch; buffers matching the client area make that 1:1.
+        const DXGI_SWAP_CHAIN_DESC1 desc{
+            .Width = slot.bufferWidth,
+            .Height = slot.bufferHeight,
+            .Format = kSwapChainFormat,
+            .SampleDesc = {.Count = 1},
+            .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            .BufferCount = kSwapChainBufferCount,
+            .Scaling = DXGI_SCALING_STRETCH,
+            .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            .AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED,
+            .Flags = slot.swapChainFlags,
+        };
+        {
+            ZoneScopedN("CreateSwapChainForComposition");
+            if (const HRESULT hr =
+                    state.factory->CreateSwapChainForComposition(state.queue, &desc, nullptr, &swapChain1);
+                FAILED(hr)) {
+                return fail("IDXGIFactory2::CreateSwapChainForComposition", hr);
+            }
+        }
+    } else {
+        // Opaque HWND swapchain: eligible for DWM Independent Flip and optional ALLOW_TEARING.
+        DXGI_SWAP_CHAIN_DESC1 desc{
+            .Width = slot.bufferWidth,
+            .Height = slot.bufferHeight,
+            .Format = kSwapChainFormat,
+            .SampleDesc = {.Count = 1},
+            .BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            .BufferCount = kSwapChainBufferCount,
+            .Scaling = DXGI_SCALING_NONE,
+            .SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            .AlphaMode = DXGI_ALPHA_MODE_IGNORE,
+            .Flags = slot.swapChainFlags,
+        };
+        {
+            ZoneScopedN("CreateSwapChainForHwnd");
+            HRESULT hr = state.factory->CreateSwapChainForHwnd(state.queue, hwnd, &desc, nullptr, nullptr, &swapChain1);
+            if (FAILED(hr)) {
+                desc.Scaling = DXGI_SCALING_STRETCH;
+                hr = state.factory->CreateSwapChainForHwnd(state.queue, hwnd, &desc, nullptr, nullptr, &swapChain1);
+            }
+            if (FAILED(hr)) {
+                return fail("IDXGIFactory2::CreateSwapChainForHwnd", hr);
+            }
+        }
+        state.factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
     }
     const HRESULT queried = swapChain1->QueryInterface(IID_PPV_ARGS(&slot.swapChain));
     swapChain1->Release();
@@ -2405,7 +2466,7 @@ Result<void> GraphicsWindowInit(GraphicsWindowInitInfo initInfo) noexcept {
         return std::unexpected(acquired.error());
     }
 
-    {
+    if (transparent) {
         ZoneScopedN("DCompositionBind");
         if (const HRESULT hr = state.composition->CreateTargetForHwnd(hwnd, TRUE, &slot.target); FAILED(hr)) {
             return fail("IDCompositionDesktopDevice::CreateTargetForHwnd", hr);
@@ -2905,6 +2966,16 @@ bool GraphicsAnyWindowReady() noexcept {
     return !anyVisible;
 }
 
+bool GraphicsAnyWindowPending() noexcept {
+    for (Window window = 0; window < kWindowMax; ++window) {
+        const Win32SwapChain& slot = gGraphicsState.windows[window];
+        if (slot.swapChain && slot.needsFrame && !slot.frameReady && slot.width > 0 && slot.height > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 Result<void> GraphicsWindowResize(Window window, UINT width, UINT height) noexcept {
     ZoneScopedN("GraphicsWindowResize");
     // WM_SIZE also arrives during CreateWindowExW, before GraphicsWindowInit.
@@ -2927,7 +2998,7 @@ Result<void> GraphicsWindowResize(Window window, UINT width, UINT height) noexce
             Release(buffer);
         }
         if (const HRESULT hr = slot.swapChain->ResizeBuffers(kSwapChainBufferCount, width, height, DXGI_FORMAT_UNKNOWN,
-                                                             kSwapChainFlags);
+                                                             slot.swapChainFlags);
             FAILED(hr)) {
             LogHresult("IDXGISwapChain::ResizeBuffers", hr);
             return std::unexpected(Error::GraphicsDeviceLost);

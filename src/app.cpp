@@ -5145,6 +5145,8 @@ Result<void> AppInit(AppInitInfo initInfo) noexcept {
         gAppState.canvasFilter = preferences->canvasFilter;
         gAppState.tileLodBias = preferences->tileLodBias;
         gAppState.vramBudgetMb = preferences->vramBudgetMb;
+        gAppState.transparentWindow = preferences->transparentWindow;
+        gAppState.transparentWindowActive = preferences->transparentWindow;
         gAppState.zoomDefault = preferences->zoomDefault;
         gAppState.zoomMin = preferences->zoomMin;
         gAppState.zoomMax = preferences->zoomMax;
@@ -5600,6 +5602,7 @@ void AppTerminate() noexcept {
         .recentColors = gAppState.tools.recentColors,
         .colorSlot = gAppState.tools.colorSlot,
         .reopenFiles = gAppState.reopenFiles,
+        .transparentWindow = gAppState.transparentWindow,
     };
     if (const auto res = PreferencesSave(preferences); !res) {
         MIDORI_LOG_ERROR("PreferencesSave failed: {}", ErrorMessage(res.error()));

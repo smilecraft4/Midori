@@ -34,7 +34,8 @@ struct Preferences {
                                     Color::Srgb{.r = 1.0f, .g = 1.0f, .b = 1.0f, .a = 1.0f}}; // ToolsState::colors
     std::vector<Color::Srgb> recentColors;
     std::uint32_t colorSlot{};
-    bool reopenFiles{true}; // launched without files, opens `openFiles`
+    bool reopenFiles{true};        // launched without files, opens `openFiles`
+    bool transparentWindow{false}; // DirectComposition alpha window (restart required)
 };
 
 // The defaults while there is no file yet. A file that is not JSON is set aside as preferences.json.bad, so the next

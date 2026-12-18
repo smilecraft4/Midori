@@ -47,7 +47,7 @@ struct GraphicsInitInfo {
 };
 
 constexpr UINT kGraphicsFramesInFlight = 2;
-constexpr UINT kSwapChainBufferCount = 2; // latency is bounded by the frame waitable, not the count
+constexpr UINT kSwapChainBufferCount = 3; // triple-buffered to absorb spikes; latency is bounded by MaxFrameLatency(1)
 // SRVs for UI textures. A context holds its font atlas, plus the replaced one while the atlas grows.
 constexpr UINT kUiTextureMax = 4 * kWindowMax;
 
@@ -66,6 +66,9 @@ struct Win32SwapChain {
     UINT bufferHeight;
     UINT width;       // the client area, 0 while minimized
     UINT height;
+    UINT swapChainFlags;
+    bool transparent; // true: DirectComposition alpha swapchain; false: opaque HWND swapchain
+    bool tearing;     // true: DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING active on this swapchain
     bool needsFrame;  // content changed since the last present
     bool frameReady;  // `frameWait` was consumed and no frame presented since
 };
@@ -141,6 +144,7 @@ struct GraphicsState {
     SelectionAtlas selectionAtlasDebugAtlas; // the selection atlas `selectionAtlasDebug` shows
     bool tileAtlasDebugRequested;            // a UI frame shows `tileAtlasDebug`; the next record refreshes it
     bool selectionAtlasDebugRequested;       // a UI frame shows `selectionAtlasDebug`; the next record refreshes it
+    bool tearingSupported;                   // DXGI_FEATURE_PRESENT_ALLOW_TEARING supported by adapter/OS
     // Per canvas view: its page table did not fit last time it was drawn, which was logged once.
     std::array<bool, kCanvasViewMax> pageTableOverflow;
 };
@@ -153,6 +157,8 @@ struct GraphicsState {
 void GraphicsWindowFrameAcquired(Window window) noexcept;
 // True when at least one visible window is ready to submit a frame (or no visible window exists).
 [[nodiscard]] bool GraphicsAnyWindowReady() noexcept;
+// True when at least one visible window has a frame requested and is waiting for its swapchain waitable.
+[[nodiscard]] bool GraphicsAnyWindowPending() noexcept;
 // Call on every WM_SIZE, in pixels. Presents right away: inside the modal size loop the message loop
 // does not run.
 [[nodiscard]] Result<void> GraphicsWindowResize(Window window, UINT width, UINT height) noexcept;

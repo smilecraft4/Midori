@@ -99,11 +99,14 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE /*hPrevInstance
         } else {
             FrameMarkStart(kUpdateFrame);
         }
+        MSG msg{};
+        if (PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE)) {
+            FrameMark;
+        }
         bool quit = false;
         {
             ZoneScopedN("MainMessages");
             [[maybe_unused]] std::uint32_t handled = 0; // only read by ZoneValue
-            MSG msg{};
             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
                 if (msg.message == WM_QUIT) {
                     exitCode = static_cast<int>(msg.wParam);
@@ -121,14 +124,18 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE /*hPrevInstance
             break;
         }
 
-        if (const auto res = AppUpdate(); !res) {
-            MIDORI_LOG_ERROR("AppUpdate failed: {}", ErrorMessage(res.error()));
+        const bool renderReady = GraphicsAnyWindowReady();
+        const bool shouldUpdate = renderReady || wait == WAIT_TIMEOUT || !GraphicsAnyWindowPending();
+        if (shouldUpdate) {
+            if (const auto res = AppUpdate(); !res) {
+                MIDORI_LOG_ERROR("AppUpdate failed: {}", ErrorMessage(res.error()));
+            }
         }
         if (!renderStarted) {
             FrameMarkEnd(kUpdateFrame);
         }
 
-        if (renderStarted || GraphicsAnyWindowReady()) {
+        if (renderStarted || renderReady || GraphicsAnyWindowReady()) {
             if (!renderStarted) {
                 FrameMarkStart(kRenderFrame);
             }

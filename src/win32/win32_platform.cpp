@@ -57,6 +57,7 @@ PlatformState gPlatformState{};
 namespace {
 
 constexpr wchar_t kWindowClassName[] = L"MidoriWindow";
+constexpr UINT_PTR kSizeMoveTimerId = 1;
 
 // From <tpcshrd.h>: turn off the pen gestures that would delay or swallow strokes.
 constexpr UINT kWmTabletQuerySystemGestureStatus = 0x02CC;
@@ -889,9 +890,46 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     }
 
     switch (message) {
+        case WM_ENTERSIZEMOVE: {
+            slot.resizingInProgress = true;
+            slot.pendingWidth = slot.state.width;
+            slot.pendingHeight = slot.state.height;
+            SetTimer(hwnd, kSizeMoveTimerId, USER_TIMER_MINIMUM, nullptr);
+            return 0;
+        }
+        case WM_EXITSIZEMOVE: {
+            KillTimer(hwnd, kSizeMoveTimerId);
+            slot.resizingInProgress = false;
+            if (slot.pendingWidth != slot.state.width || slot.pendingHeight != slot.state.height) {
+                slot.state.width = slot.pendingWidth;
+                slot.state.height = slot.pendingHeight;
+                if (const auto res = GraphicsWindowResize(window, static_cast<UINT>(slot.state.width),
+                                                          static_cast<UINT>(slot.state.height));
+                    !res) {
+                    MIDORI_LOG_ERROR("GraphicsWindowResize failed: {}", ErrorMessage(res.error()));
+                }
+                DispatchResize(window);
+            }
+            return 0;
+        }
+        case WM_TIMER: {
+            if (wParam == kSizeMoveTimerId) {
+                if (GraphicsAnyWindowReady()) {
+                    if (const auto res = AppUpdate(); !res) {
+                        MIDORI_LOG_ERROR("AppUpdate failed: {}", ErrorMessage(res.error()));
+                    }
+                    AppRender();
+                    if (const auto res = GraphicsUpdate(); !res) {
+                        MIDORI_LOG_ERROR("GraphicsUpdate failed: {}", ErrorMessage(res.error()));
+                    }
+                }
+                return 0;
+            }
+            break;
+        }
         case WM_SIZE: {
-            slot.state.width = LOWORD(lParam);
-            slot.state.height = HIWORD(lParam);
+            const int width = static_cast<int>(LOWORD(lParam));
+            const int height = static_cast<int>(HIWORD(lParam));
             if (wParam == SIZE_MINIMIZED) {
                 slot.state.displayMode = WindowDisplayMode::Minimized;
             } else if (wParam == SIZE_MAXIMIZED) {
@@ -899,7 +937,19 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             } else if (wParam == SIZE_RESTORED && slot.state.displayMode != WindowDisplayMode::Fullscreened) {
                 slot.state.displayMode = WindowDisplayMode::Normal;
             }
-            if (const auto res = GraphicsWindowResize(window, LOWORD(lParam), HIWORD(lParam)); !res) {
+            if (slot.resizingInProgress && width > 0 && height > 0) {
+                // Defer WaitIdle + ResizeBuffers until WM_EXITSIZEMOVE so dragging a border does not stall the GPU.
+                slot.pendingWidth = width;
+                slot.pendingHeight = height;
+                return 0;
+            }
+            slot.state.width = width;
+            slot.state.height = height;
+            slot.pendingWidth = width;
+            slot.pendingHeight = height;
+            if (const auto res =
+                    GraphicsWindowResize(window, static_cast<UINT>(width), static_cast<UINT>(height));
+                !res) {
                 MIDORI_LOG_ERROR("GraphicsWindowResize failed: {}", ErrorMessage(res.error()));
             }
             DispatchResize(window);
@@ -964,6 +1014,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             DispatchClose(window);
             return 0;
         case WM_DESTROY: {
+            if (slot.resizingInProgress) {
+                KillTimer(hwnd, kSizeMoveTimerId);
+                slot.resizingInProgress = false;
+            }
             DispatchDestroy(window);
             WintabClose(window);
             if (const auto res = GraphicsWindowTerminate(window); !res) {
@@ -1060,11 +1114,13 @@ Result<Window> WindowCreate(WindowCreateInfo createInfo) noexcept {
     wchar_t title[256];
     Utf8ToWide(createInfo.title, title);
 
-    // Created hidden at the default place; the DPI of the monitor it lands on then sizes it. No
-    // redirection bitmap: DirectComposition shows the swap chain, alpha included.
+    // Created hidden at the default place; the DPI of the monitor it lands on then sizes it. Only transparent
+    // DirectComposition windows need WS_EX_NOREDIRECTIONBITMAP; opaque HWND swapchains stay eligible for
+    // DWM Independent Flip.
     Win32Window& slot = gPlatformState.windows[window];
     slot.state = WindowState{.id = window, .displayMode = WindowDisplayMode::Hidden};
-    HWND hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, MAKEINTATOM(gPlatformState.windowClass), title,
+    const DWORD exStyle = gAppState.transparentWindowActive ? WS_EX_NOREDIRECTIONBITMAP : 0;
+    HWND hwnd = CreateWindowExW(exStyle, MAKEINTATOM(gPlatformState.windowClass), title,
                                 kWindowedStyle, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, nullptr,
                                 nullptr, gPlatformState.hInstance, &window);
     if (!hwnd) {

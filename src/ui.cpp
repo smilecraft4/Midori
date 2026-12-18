@@ -3004,6 +3004,8 @@ void SettingsWindow(Window window) noexcept {
     ImGui::SetItemTooltip("%s", TextGet(Text::TagZoneShownTip));
     ImGui::Checkbox(TextLabel(Text::ExportZoneFramesShown), &gUiState.preferences.exportZoneFramesShown);
     ImGui::SetItemTooltip("%s", TextGet(Text::ExportZoneFramesShownTip));
+    ImGui::Checkbox(TextLabel(Text::TransparentWindow), &gAppState.transparentWindow);
+    ImGui::SetItemTooltip("%s", TextGet(Text::TransparentWindowTip));
     ImGui::SeparatorText(TextGet(Text::SettingsFiles));
     ImGui::Checkbox(TextLabel(Text::ReopenFiles), &gAppState.reopenFiles);
     ImGui::End();

@@ -367,6 +367,8 @@ struct AppState {
     float tileLodBias{0.0f};                           // added to log2(1 / zoom) when picking a view's tile level
     std::uint32_t vramBudgetMb{kVramBudgetDefaultMb};  // user VRAM budget for color + selection tile pools
     std::uint32_t gpuVramMb{};                         // detected dedicated GPU VRAM in MiB (0 if unknown)
+    bool transparentWindow{false};                     // preference: DirectComposition alpha window (restart required)
+    bool transparentWindowActive{false};               // active mode captured at startup
     float zoomDefault{1.0f};                           // the zoom a new or reset view takes
     float zoomMin{kViewportZoomMin};                   // the settings' limits of every view
     float zoomMax{kViewportZoomMax};

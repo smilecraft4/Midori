@@ -36,7 +36,10 @@ struct Win32Window {
     DWORD tabletButtons;   // button bits of the last tablet packet, to detect press and release
     wchar_t highSurrogate; // first half of a UTF-16 pair from WM_CHAR, 0 when none is pending
     WindowCursor cursor;   // answered to WM_SETCURSOR over the client area
+    int pendingWidth;      // deferred WM_SIZE target while in modal size/move loop
+    int pendingHeight;
     bool tabletProximity;  // pen in range: mouse messages it generates are ignored
+    bool resizingInProgress;
 };
 
 // Wintab32.dll entry points, loaded at PlatformInit. All null when no tablet driver is installed.

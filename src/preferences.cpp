@@ -615,6 +615,7 @@ Result<Preferences> PreferencesLoad() noexcept {
     int vramBudgetMb = static_cast<int>(preferences.vramBudgetMb);
     Read(root, "vramBudgetMb", vramBudgetMb, static_cast<int>(kVramBudgetMinMb), static_cast<int>(kVramBudgetMaxMb));
     preferences.vramBudgetMb = static_cast<std::uint32_t>(vramBudgetMb);
+    Read(root, "transparentWindow", preferences.transparentWindow);
     Read(root, "zoomDefault", preferences.zoomDefault, kViewportZoomMin, kViewportZoomMax);
     Read(root, "zoomMin", preferences.zoomMin, kViewportZoomMin, kViewportZoomMax);
     Read(root, "zoomMax", preferences.zoomMax, kViewportZoomMin, kViewportZoomMax);
@@ -731,6 +732,7 @@ Result<void> PreferencesSave(const Preferences& preferences) noexcept {
         {"canvasFilter", kCanvasFilterNames[std::to_underlying(preferences.canvasFilter)]},
         {"tileLodBias", preferences.tileLodBias},
         {"vramBudgetMb", preferences.vramBudgetMb},
+        {"transparentWindow", preferences.transparentWindow},
         {"zoomDefault", preferences.zoomDefault},
         {"zoomMin", preferences.zoomMin},
         {"zoomMax", preferences.zoomMax},
