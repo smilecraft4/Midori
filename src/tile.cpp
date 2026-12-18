@@ -527,8 +527,14 @@ TileMip TileDrawnLevel(const CanvasState& canvas, TileKey key, TileMip viewLevel
 }
 
 bool TileDrawn(const CanvasState& canvas, const TileState& tile, TileMip viewLevel) noexcept {
-    return HasAnyFlag(tile.flags, TileFlags::Loaded)
-        && TileKeyMip(tile.key) == TileDrawnLevel(canvas, tile.key, viewLevel);
+    if (!HasAnyFlag(tile.flags, TileFlags::Loaded)) {
+        return false;
+    }
+    const TileMip mip = TileKeyMip(tile.key);
+    if (mip == viewLevel) {
+        return true;
+    }
+    return mip == TileDrawnLevel(canvas, tile.key, viewLevel);
 }
 
 Result<void> TileDelete(Tile tile) noexcept {

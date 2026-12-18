@@ -568,6 +568,32 @@ struct ViewPoint {
 // Starts a frame: the windows' layouts are laid out, the root folder tiles any shown view overlaps get the new frame as
 // `visibleFrame`, and the grid positions there where a layer has a tile become the canvas's composite wants. Layer
 // tiles are wanted by the composites that need them. A rotated view marks the tiles of its bounding box.
+struct VisibleCellSlot {
+    TileKey gridPos{};
+    std::uint32_t gen{};
+    std::uint8_t mipMask{}; // bit m: root mip m is Loaded at gridPos
+    std::uint8_t flags{};   // bit 0: hasRoot0, bit 1: root0Dirty, bit 2: root0Evicted, bit 3: hasShownChild
+};
+
+constexpr std::uint8_t kVisibleHasRoot0 = 1u << 0;
+constexpr std::uint8_t kVisibleRoot0Dirty = 1u << 1;
+constexpr std::uint8_t kVisibleRoot0Evicted = 1u << 2;
+constexpr std::uint8_t kVisibleHasShownChild = 1u << 3;
+
+[[nodiscard]] TileMip DrawnLevelFromMask(std::uint8_t mipMask, TileMip viewLevel) noexcept {
+    for (int distance = 0; distance < kTileMipMax; ++distance) {
+        const int lower = static_cast<int>(viewLevel) - distance;
+        if (lower >= 0 && (mipMask & (1u << lower)) != 0) {
+            return static_cast<TileMip>(lower);
+        }
+        const int upper = static_cast<int>(viewLevel) + distance;
+        if (upper < kTileMipMax && (mipMask & (1u << upper)) != 0) {
+            return static_cast<TileMip>(upper);
+        }
+    }
+    return kTileMipMax;
+}
+
 void TilesMarkVisible() noexcept {
     ZoneScopedN("TilesMarkVisible");
     const std::uint32_t frame = ++gAppState.frame;
@@ -578,6 +604,57 @@ void TilesMarkVisible() noexcept {
     for (CanvasState& canvas : gAppState.canvases) {
         canvas.compositeWants.clear();
     }
+
+    // Generation-stamped scratch table (reused across frames, zero per-frame allocations or clears) so we
+    // resolve drawn fallback mips and deduplicate dirty/missing composite wants without touching tileIndices.
+    static std::vector<VisibleCellSlot> cellSlots(4096);
+    static std::vector<std::uint32_t> touchedSlots;
+    static std::vector<std::uint32_t> fallbackRootTiles;
+    static std::uint32_t cellGen = 0;
+
+    const auto hashGridPos = [](TileKey gridPos, std::size_t mask) noexcept -> std::size_t {
+        return static_cast<std::size_t>((gridPos * 0x9E3779B97F4A7C15ull) >> 32) & mask;
+    };
+    const auto cellGetOrInsert = [&](TileKey gridPos) noexcept -> VisibleCellSlot& {
+        if ((touchedSlots.size() + 1) * 2 >= cellSlots.size()) {
+            const std::size_t newSize = cellSlots.size() * 2;
+            const std::size_t newMask = newSize - 1;
+            std::vector<VisibleCellSlot> next(newSize);
+            for (std::uint32_t& slotIdx : touchedSlots) {
+                const VisibleCellSlot& oldSlot = cellSlots[slotIdx];
+                std::size_t idx = hashGridPos(oldSlot.gridPos, newMask);
+                while (next[idx].gen == cellGen) {
+                    idx = (idx + 1) & newMask;
+                }
+                next[idx] = oldSlot;
+                slotIdx = static_cast<std::uint32_t>(idx);
+            }
+            cellSlots.swap(next);
+        }
+        const std::size_t mask = cellSlots.size() - 1;
+        std::size_t idx = hashGridPos(gridPos, mask);
+        while (cellSlots[idx].gen == cellGen && cellSlots[idx].gridPos != gridPos) {
+            idx = (idx + 1) & mask;
+        }
+        VisibleCellSlot& slot = cellSlots[idx];
+        if (slot.gen != cellGen) {
+            slot = VisibleCellSlot{.gridPos = gridPos, .gen = cellGen, .mipMask = 0, .flags = 0};
+            touchedSlots.push_back(static_cast<std::uint32_t>(idx));
+        }
+        return slot;
+    };
+    const auto cellFind = [&](TileKey gridPos) noexcept -> const VisibleCellSlot* {
+        const std::size_t mask = cellSlots.size() - 1;
+        std::size_t idx = hashGridPos(gridPos, mask);
+        while (cellSlots[idx].gen == cellGen) {
+            if (cellSlots[idx].gridPos == gridPos) {
+                return &cellSlots[idx];
+            }
+            idx = (idx + 1) & mask;
+        }
+        return nullptr;
+    };
+
     for (const CanvasViewState& view : gAppState.canvasViews) {
         if (view.id == kCanvasViewInvalid || view.rect.width <= 0 || view.rect.height <= 0) {
             continue;
@@ -608,49 +685,110 @@ void TilesMarkVisible() noexcept {
         };
         const TileGridPos min{.x = tileOf(minX), .y = tileOf(minY)};
         const TileGridPos max{.x = tileOf(maxX), .y = tileOf(maxY)};
-        // The view's level, and the level drawn meanwhile, see TileDrawnLevel. Where the view's level is missing,
-        // level 0 too: loading it builds the level.
+
         CanvasState& canvas = gAppState.canvases[view.canvas];
         const TileMip level = TileLevelForZoom(view.viewport.zoomX, gAppState.tileLodBias);
         const Layer root = canvas.layersOrder.back();
-        for (TileState& tile : canvas.tiles) {
+        const bool hasSelection = canvas.selection != kLayerInvalid && !SelectionEmpty(canvas.selectionBounds);
+
+        // Precompute visibility once per layer instead of walking parent chains on every tile.
+        std::bitset<kLayerMax> layerShown{};
+        for (const Layer layer : canvas.layersOrder) {
+            if (layer != root && LayerShown(canvas, layer)) {
+                layerShown.set(layer);
+            }
+        }
+
+        touchedSlots.clear();
+        fallbackRootTiles.clear();
+        if (++cellGen == 0) {
+            for (VisibleCellSlot& slot : cellSlots) {
+                slot.gen = 0;
+            }
+            cellGen = 1;
+        }
+
+        const std::uint32_t tileCount = static_cast<std::uint32_t>(canvas.tiles.size());
+        for (std::uint32_t i = 0; i < tileCount; ++i) {
+            TileState& tile = canvas.tiles[i];
             const TileGridPos gridPos = TileKeyGridPos(tile.key);
             if (gridPos.x < min.x || gridPos.x > max.x || gridPos.y < min.y || gridPos.y > max.y) {
                 continue;
             }
             const TileMip mip = TileKeyMip(tile.key);
             const Layer layer = TileKeyLayer(tile.key);
-            if (layer == canvas.selection && mip == 0 && !SelectionEmpty(canvas.selectionBounds)) {
+            if (hasSelection && layer == canvas.selection && mip == 0) {
                 tile.visibleFrame = frame;
                 TileAtlasCellMarkVisible(tile.cell);
             }
             if (layer != root) {
-                if (mip == 0 && !HasAnyFlag(tile.flags, TileFlags::Composite) && LayerShown(canvas, layer)) {
-                    canvas.compositeWants.push_back(CompositeWant{.gridPos = TileGridPosKey(tile.key), .level = level});
+                if (mip == 0 && !HasAnyFlag(tile.flags, TileFlags::Composite) && layerShown.test(layer)) {
+                    cellGetOrInsert(TileGridPosKey(tile.key)).flags |= kVisibleHasShownChild;
                 }
                 continue;
             }
-            // Composited again where its layers changed, or deleted where none is left.
-            if (mip == 0) {
-                canvas.compositeWants.push_back(CompositeWant{.gridPos = TileGridPosKey(tile.key), .level = level});
+            VisibleCellSlot& cell = cellGetOrInsert(TileGridPosKey(tile.key));
+            const bool loaded = HasAnyFlag(tile.flags, TileFlags::Loaded);
+            if (loaded) {
+                cell.mipMask |= static_cast<std::uint8_t>(1u << mip);
             }
-            if (mip == level || TileDrawn(canvas, tile, level)) {
+            if (mip == 0) {
+                cell.flags |= kVisibleHasRoot0;
+                if (HasAnyFlag(tile.flags, TileFlags::Dirty)) {
+                    cell.flags |= kVisibleRoot0Dirty;
+                }
+                if (tile.cell == kTileAtlasCellInvalid) {
+                    cell.flags |= kVisibleRoot0Evicted;
+                }
+            }
+            if (mip == level) {
                 tile.visibleFrame = frame;
                 TileAtlasCellMarkVisible(tile.cell);
-            } else if (mip == 0) {
-                const auto found = canvas.tileIndices.find(TileKeyWithMip(tile.key, level));
-                if (found == canvas.tileIndices.end()
-                    || (!HasAnyFlag(canvas.tiles[found->second].flags, TileFlags::Loaded)
-                        && HasAnyFlag(tile.flags, TileFlags::Loaded))) {
-                    tile.visibleFrame = frame;
+            } else if (loaded) {
+                fallbackRootTiles.push_back(i);
+            }
+        }
+
+        // Resolve fallback root mips from the bitmask (zero hash-map lookups).
+        const std::uint8_t levelBit = static_cast<std::uint8_t>(1u << level);
+        for (const std::uint32_t tileIdx : fallbackRootTiles) {
+            TileState& tile = canvas.tiles[tileIdx];
+            const VisibleCellSlot* cell = cellFind(TileGridPosKey(tile.key));
+            if (!cell) {
+                continue;
+            }
+            const TileMip mip = TileKeyMip(tile.key);
+            const bool levelLoaded = (cell->mipMask & levelBit) != 0;
+            if ((!levelLoaded && mip == 0) || mip == DrawnLevelFromMask(cell->mipMask, level)) {
+                tile.visibleFrame = frame;
                 TileAtlasCellMarkVisible(tile.cell);
-                }
+            }
+        }
+
+        // Only emit compositeWants for grid positions that actually need compositing (dirty, evicted without
+        // the view's mip level loaded, or missing a root tile while a shown child layer has tiles there).
+        for (const std::uint32_t slotIdx : touchedSlots) {
+            const VisibleCellSlot& cell = cellSlots[slotIdx];
+            bool needsComposite = false;
+            if ((cell.flags & kVisibleHasRoot0) != 0) {
+                const bool dirty = (cell.flags & kVisibleRoot0Dirty) != 0;
+                const bool evicted = (cell.flags & kVisibleRoot0Evicted) != 0;
+                const bool levelShown = level != 0 && (cell.mipMask & levelBit) != 0;
+                needsComposite = dirty || (evicted && !levelShown);
+            } else {
+                needsComposite = (cell.flags & kVisibleHasShownChild) != 0;
+            }
+            if (needsComposite) {
+                canvas.compositeWants.push_back(CompositeWant{.gridPos = cell.gridPos, .level = level});
             }
         }
     }
-    // One want per grid position, at the finest level shown.
+    // One want per grid position, at the finest level shown (only non-trivial when multiple views share a canvas).
     for (CanvasState& canvas : gAppState.canvases) {
         std::vector<CompositeWant>& wants = canvas.compositeWants;
+        if (wants.size() <= 1) {
+            continue;
+        }
         std::ranges::sort(wants, [](const CompositeWant& a, const CompositeWant& b) {
             return a.gridPos < b.gridPos || (a.gridPos == b.gridPos && a.level < b.level);
         });

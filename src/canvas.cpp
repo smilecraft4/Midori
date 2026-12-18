@@ -973,14 +973,21 @@ bool CompositePrepare(CanvasState& canvas, Layer folder, TileKey gridPos, bool& 
 // at level 0, or at a level whose tile is not loaded. The stroke's positions go first, so painting shows every frame.
 // Up to `budget` positions per update, shared by every canvas.
 void TileCompositesSchedule(CanvasState& canvas, std::uint32_t& budget) noexcept {
+    if (canvas.compositeWants.empty()) {
+        return;
+    }
     ZoneScopedN("TileCompositesSchedule");
     const Layer root = canvas.layersOrder.back();
     const StrokeState& stroke = gAppState.stroke;
-    const auto isStrokeWant = [&](const CompositeWant& want) {
-        return stroke.canvas == canvas.id && stroke.layer != canvas.selection
-            && StrokeTileFindIndex(stroke, TileGridPosLayerKey(want.gridPos, stroke.layer)) != kStrokeTileInvalid;
-    };
-    const auto strokeEnd = std::ranges::stable_partition(canvas.compositeWants, isStrokeWant).begin();
+    const bool hasActiveStroke =
+        stroke.canvas == canvas.id && stroke.layer != canvas.selection && !stroke.tiles.empty();
+    auto strokeEnd = canvas.compositeWants.begin();
+    if (hasActiveStroke) {
+        const auto isStrokeWant = [&](const CompositeWant& want) {
+            return StrokeTileFindIndex(stroke, TileGridPosLayerKey(want.gridPos, stroke.layer)) != kStrokeTileInvalid;
+        };
+        strokeEnd = std::ranges::stable_partition(canvas.compositeWants, isStrokeWant).begin();
+    }
     std::vector<TileKey> queue;
     for (auto it = canvas.compositeWants.begin(); it != canvas.compositeWants.end(); ++it) {
         const bool strokeTile = it < strokeEnd;

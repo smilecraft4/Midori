@@ -607,21 +607,26 @@ void PageTableFill(const CanvasState& canvas, const CanvasViewConstants& constan
     const Layer root = canvas.layersOrder.back();
     const std::size_t regionCount = std::size_t{constants.regionWidth} * constants.regionHeight;
     for (const TileState& tile : canvas.tiles) {
-        const Layer layer = TileKeyLayer(tile.key);
-        const bool drawn = layer == root && TileDrawn(canvas, tile, level);
-        const bool selected = constants.selection != 0 && layer == canvas.selection && TileKeyMip(tile.key) == 0
-                           && HasAnyFlag(tile.flags, TileFlags::Loaded);
-        if (!drawn && !selected) {
+        if (!HasAnyFlag(tile.flags, TileFlags::Loaded)) {
             continue;
         }
-        const std::size_t first = drawn ? 0 : regionCount;
+        const Layer layer = TileKeyLayer(tile.key);
+        const bool isRoot = layer == root;
+        const bool isSel = constants.selection != 0 && layer == canvas.selection && TileKeyMip(tile.key) == 0;
+        if (!isRoot && !isSel) {
+            continue;
+        }
         const TileGridPos gridPos = TileKeyGridPos(tile.key);
         const std::int64_t x = std::int64_t{gridPos.x} - origin.x - constants.regionOrigin.x;
         const std::int64_t y = std::int64_t{gridPos.y} - origin.y - constants.regionOrigin.y;
-        if (x >= 0 && y >= 0 && x < constants.regionWidth && y < constants.regionHeight) {
-            table[first + (static_cast<std::size_t>(y) * constants.regionWidth) + static_cast<std::size_t>(x)] =
-                tile.cell;
+        if (x < 0 || y < 0 || x >= constants.regionWidth || y >= constants.regionHeight) {
+            continue;
         }
+        if (isRoot && !TileDrawn(canvas, tile, level)) {
+            continue;
+        }
+        const std::size_t first = isRoot ? 0 : regionCount;
+        table[first + (static_cast<std::size_t>(y) * constants.regionWidth) + static_cast<std::size_t>(x)] = tile.cell;
     }
 }
 
