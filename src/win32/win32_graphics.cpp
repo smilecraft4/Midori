@@ -448,10 +448,10 @@ void TilePoolsTransition(D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES aft
             if ((busy & (std::uint64_t{1} << slice)) != 0) {
                 continue;
             }
-            for (UINT mip = 0; mip < kTileMipMax; ++mip) {
-                const UINT sub = D3D12CalcSubresource(mip, slice, 0, kTileMipMax, kTileAtlasPages);
-                barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(pool, before, after, sub));
-            }
+            // Only mip 0 is ever bound/copied (kTilePoolSrvDesc/kTilePoolUavDesc use MipLevels=1/MipSlice=0);
+            // mips 1..3 remain in COMMON and match when ALL_SUBRESOURCES transitions from COMMON next frame.
+            barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(
+                pool, before, after, TilePoolSubresource(static_cast<TileAtlasPage>(slice))));
         }
     }
     for (std::size_t a = 0; a < state.selectionPools.size(); ++a) {
@@ -478,6 +478,21 @@ void TilePoolsTransition(D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES aft
     if (!barriers.empty()) {
         state.list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
     }
+}
+
+// Transitions all non-busy tile pools to `target` only when the tracked state differs; emits a single global UAV
+// barrier between consecutive UNORDERED_ACCESS compute passes to avoid redundant PSR <-> UAV ping-pong.
+void TilePoolsEnsureState(D3D12_RESOURCE_STATES target) noexcept {
+    GraphicsState& state = gGraphicsState;
+    if (state.tilePoolsState == target) {
+        if (target == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+            const D3D12_RESOURCE_BARRIER uav = CD3DX12_RESOURCE_BARRIER::UAV(nullptr);
+            state.list->ResourceBarrier(1, &uav);
+        }
+        return;
+    }
+    TilePoolsTransition(state.tilePoolsState, target);
+    state.tilePoolsState = target;
 }
 
 // Background prefetch of the next tile atlas's VRAM resource (ID3D12Device::CreateCommittedResource is free-threaded).
@@ -734,10 +749,9 @@ void RecordHistory() noexcept {
                                                   state.historyStore->GetGPUVirtualAddress());
     state.list->SetComputeRootDescriptorTable(kHistoryTilePoolRootParameter, ViewGpu(kTilePoolFirstUav));
     state.list->SetComputeRootDescriptorTable(kHistorySelectionPoolRootParameter, ViewGpu(kSelectionPoolFirstUav));
-    TilePoolsTransition(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    TilePoolsEnsureState(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     constexpr UINT kGroups = kTileAtlasBlockSize / kHistoryGroupSize;
     state.list->Dispatch(kGroups, kGroups, static_cast<UINT>(ops.size()));
-    TilePoolsTransition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     ops.clear();
 }
 
@@ -756,7 +770,7 @@ void RecordTileCreates() noexcept {
     const UINT clear = TilePoolSubresource(kTileAtlasPageClear);
     ID3D12Resource* clearSelPool = state.selectionPools[SelectionPageAtlas(kSelectionPageClear)];
     const UINT clearSel = SelectionPageSlice(kSelectionPageClear);
-    TilePoolsTransition(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    TilePoolsEnsureState(D3D12_RESOURCE_STATE_COPY_DEST);
     const std::array toSource = {
         CD3DX12_RESOURCE_BARRIER::Transition(clearPool, D3D12_RESOURCE_STATE_COPY_DEST,
                                              D3D12_RESOURCE_STATE_COPY_SOURCE, clear),
@@ -798,7 +812,6 @@ void RecordTileCreates() noexcept {
                                              D3D12_RESOURCE_STATE_COPY_DEST, clearSel),
     };
     state.list->ResourceBarrier(static_cast<UINT>(fromSource.size()), fromSource.data());
-    TilePoolsTransition(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 }
 
 void StrokeDispatch(const StrokeConstants& constants, UINT width, UINT height) noexcept {
@@ -1014,7 +1027,7 @@ void RecordStroke() noexcept {
     state.list->SetComputeRootDescriptorTable(kStrokeBrushTexturesRootParameter,
                                               ViewGpu(kBrushTextureFirstView + (shader * kMdslTexturesMax)));
     state.list->SetComputeRootDescriptorTable(kStrokeSelectionPoolRootParameter, ViewGpu(kSelectionPoolFirstUav));
-    TilePoolsTransition(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    TilePoolsEnsureState(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
     const Color::Srgb color = stroke.color;
     StrokeConstants constants{
@@ -1155,8 +1168,6 @@ void RecordStroke() noexcept {
             tile.dirtyMaxY = 0;
         }
     }
-
-    TilePoolsTransition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 }
 
 // Copies the requested atlas's cells at mip 0 into the debug atlas when a UI frame asked for it, before the UI
@@ -1171,53 +1182,46 @@ void RecordTileAtlasDebug() noexcept {
     ZoneScopedN("RecordTileAtlasDebug");
     TracyD3D12NamedZone(state.gpuProfiler, gpuAtlasDebugZone, state.list, "GpuTileAtlasDebug", true);
 
+    TilePoolsEnsureState(D3D12_RESOURCE_STATE_COPY_SOURCE);
     if (doColor) {
         TracyD3D12NamedZone(state.gpuProfiler, gpuAtlasDebugColorZone, state.list, "GpuTileAtlasDebugColor", true);
         ID3D12Resource* pool = state.tilePools[state.tileAtlasDebugAtlas];
-        const std::array toCopy = {
-            CD3DX12_RESOURCE_BARRIER::Transition(pool, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                                 D3D12_RESOURCE_STATE_COPY_SOURCE),
-            CD3DX12_RESOURCE_BARRIER::Transition(state.tileAtlasDebug, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                                 D3D12_RESOURCE_STATE_COPY_DEST),
-        };
-        state.list->ResourceBarrier(static_cast<UINT>(toCopy.size()), toCopy.data());
+        const D3D12_RESOURCE_BARRIER toCopy = CD3DX12_RESOURCE_BARRIER::Transition(
+            state.tileAtlasDebug, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        state.list->ResourceBarrier(1, &toCopy);
+        const std::uint64_t busy = state.tilePoolCopyBusy[state.tileAtlasDebugAtlas];
         const CD3DX12_TEXTURE_COPY_LOCATION dst(state.tileAtlasDebug, 0);
         for (TileAtlasPage slice = 0; slice < kTileAtlasPages; ++slice) {
+            if ((busy & (std::uint64_t{1} << slice)) != 0) {
+                continue;
+            }
             const CD3DX12_TEXTURE_COPY_LOCATION src(pool, TilePoolSubresource(slice));
             state.list->CopyTextureRegion(&dst, (slice % kTileAtlasDebugColumns) * kTileTexels,
                                           (slice / kTileAtlasDebugColumns) * kTileTexels, 0, &src, nullptr);
         }
-        const std::array toShader = {
-            CD3DX12_RESOURCE_BARRIER::Transition(pool, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-            CD3DX12_RESOURCE_BARRIER::Transition(state.tileAtlasDebug, D3D12_RESOURCE_STATE_COPY_DEST,
-                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-        };
-        state.list->ResourceBarrier(static_cast<UINT>(toShader.size()), toShader.data());
+        const D3D12_RESOURCE_BARRIER toShader = CD3DX12_RESOURCE_BARRIER::Transition(
+            state.tileAtlasDebug, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        state.list->ResourceBarrier(1, &toShader);
     }
     if (doSelection) {
         TracyD3D12NamedZone(state.gpuProfiler, gpuAtlasDebugSelZone, state.list, "GpuTileAtlasDebugSelection", true);
         ID3D12Resource* pool = state.selectionPools[state.selectionAtlasDebugAtlas];
-        const std::array toCopy = {
-            CD3DX12_RESOURCE_BARRIER::Transition(pool, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                                 D3D12_RESOURCE_STATE_COPY_SOURCE),
-            CD3DX12_RESOURCE_BARRIER::Transition(state.selectionAtlasDebug, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                                 D3D12_RESOURCE_STATE_COPY_DEST),
-        };
-        state.list->ResourceBarrier(static_cast<UINT>(toCopy.size()), toCopy.data());
+        const D3D12_RESOURCE_BARRIER toCopy = CD3DX12_RESOURCE_BARRIER::Transition(
+            state.selectionAtlasDebug, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        state.list->ResourceBarrier(1, &toCopy);
+        const auto& busyChunks = state.selPoolCopyBusy[state.selectionAtlasDebugAtlas];
         const CD3DX12_TEXTURE_COPY_LOCATION dst(state.selectionAtlasDebug, 0);
         for (SelectionPage slice = 0; slice < kSelectionAtlasPages; ++slice) {
+            if ((busyChunks[slice / kSelectionChunkBits] & (std::uint64_t{1} << (slice % kSelectionChunkBits))) != 0) {
+                continue;
+            }
             const CD3DX12_TEXTURE_COPY_LOCATION src(pool, slice);
             state.list->CopyTextureRegion(&dst, (slice % kSelectionAtlasDebugColumns) * kTileTexels,
                                           (slice / kSelectionAtlasDebugColumns) * kTileTexels, 0, &src, nullptr);
         }
-        const std::array toShader = {
-            CD3DX12_RESOURCE_BARRIER::Transition(pool, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-            CD3DX12_RESOURCE_BARRIER::Transition(state.selectionAtlasDebug, D3D12_RESOURCE_STATE_COPY_DEST,
-                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-        };
-        state.list->ResourceBarrier(static_cast<UINT>(toShader.size()), toShader.data());
+        const D3D12_RESOURCE_BARRIER toShader = CD3DX12_RESOURCE_BARRIER::Transition(
+            state.selectionAtlasDebug, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        state.list->ResourceBarrier(1, &toShader);
     }
 }
 
@@ -1349,7 +1353,7 @@ void RecordTileUploads() noexcept {
     }
     ZoneScopedN("RecordTileUploads");
     TracyD3D12NamedZone(state.gpuProfiler, gpuUploadsZone, state.list, "GpuTileUploads", true);
-    TilePoolsTransition(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    TilePoolsEnsureState(D3D12_RESOURCE_STATE_COPY_DEST);
     const TileTransferSlot slotCount = gAppState.transfers.count;
     for (TileTransferSlot i = 0; i < slotCount; ++i) {
         TileSlot& slot = slots[i];
@@ -1361,7 +1365,6 @@ void RecordTileUploads() noexcept {
         slot.fence = state.fenceValue + 1;
         slot.copyQueue = false;
     }
-    TilePoolsTransition(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 }
 
 // Fills the new level 1-3 tiles of each queued level-0 tile, after uploads and the stroke so the source is current.
@@ -1376,7 +1379,7 @@ void RecordTileMips() noexcept {
     state.list->SetComputeRootSignature(state.mipRootSignature);
     state.list->SetPipelineState(state.mipPipeline);
     state.list->SetComputeRootDescriptorTable(kTileMipTilePoolRootParameter, ViewGpu(kTilePoolFirstUav));
-    TilePoolsTransition(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    TilePoolsEnsureState(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     for (CanvasState& canvas : gAppState.canvases) {
         for (const TileKey key : canvas.mipBuilds) {
             const auto source = canvas.tileIndices.find(key);
@@ -1413,7 +1416,6 @@ void RecordTileMips() noexcept {
         }
         canvas.mipBuilds.clear();
     }
-    TilePoolsTransition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 }
 
 // Each queued folder tile from its shown children's level-0 tiles, bottom first, after everything that edits them, its
@@ -1435,7 +1437,7 @@ void RecordComposites() noexcept {
                                                  state.compositeSources->GetGPUVirtualAddress()
                                                      + (frameSources * sizeof(CompositeGpuSource)));
     state.list->SetComputeRootDescriptorTable(kCompositeTilePoolRootParameter, ViewGpu(kTilePoolFirstUav));
-    TilePoolsTransition(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    TilePoolsEnsureState(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
     struct RootComposite {
         Canvas canvas;
@@ -1592,7 +1594,6 @@ void RecordComposites() noexcept {
             }
         }
     }
-    TilePoolsTransition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 }
 
 // After the stroke and the mips, so a download holds what was recorded so far.
@@ -1604,7 +1605,7 @@ void RecordTileDownloads() noexcept {
     }
     ZoneScopedN("RecordTileDownloads");
     TracyD3D12NamedZone(state.gpuProfiler, gpuDownloadsZone, state.list, "GpuTileDownloads", true);
-    TilePoolsTransition(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    TilePoolsEnsureState(D3D12_RESOURCE_STATE_COPY_SOURCE);
     const TileTransferSlot slotCount = gAppState.transfers.count;
     for (TileTransferSlot i = 0; i < slotCount; ++i) {
         TileSlot& slot = slots[i];
@@ -1615,7 +1616,6 @@ void RecordTileDownloads() noexcept {
         slot.state = TileSlotState::Gpu;
         slot.fence = state.fenceValue + 1;
     }
-    TilePoolsTransition(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 }
 
 // Fills new tiles, then clears the windows' current back buffers and draws their resident tiles and the UI,
@@ -1641,7 +1641,6 @@ void RecordTileDownloads() noexcept {
         state.list->SetDescriptorHeaps(1, &state.views);
         {
             TracyD3D12NamedZone(state.gpuProfiler, gpuComputeZone, state.list, "GpuCompute", true);
-            TilePoolsTransition(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             RecordHistory();
             RecordTileCreates();
             RecordTileUploads();
@@ -1674,6 +1673,7 @@ void RecordTileDownloads() noexcept {
             // GPU zones record timestamp queries into the list, so they must close before it does.
             TracyD3D12NamedZone(state.gpuProfiler, gpuFrameZone, state.list, "GpuFrame", true);
             RecordTileAtlasDebug();
+            TilePoolsEnsureState(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
             std::array<D3D12_RESOURCE_BARRIER, kWindowMax> toTarget{};
             std::array<D3D12_RESOURCE_BARRIER, kWindowMax> toPresent{};
@@ -1790,7 +1790,7 @@ void RecordTileDownloads() noexcept {
                 }
             }
             state.list->ResourceBarrier(count, toPresent.data());
-            TilePoolsTransition(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+            TilePoolsEnsureState(D3D12_RESOURCE_STATE_COMMON);
             TileUploadsCopyBusyClear();
         }
         state.list->Close();
@@ -2144,7 +2144,7 @@ Result<void> GraphicsInit(GraphicsInitInfo initInfo) noexcept {
         upload->Unmap(0, nullptr);
 
         state.list->Reset(state.allocators[0], nullptr);
-        TilePoolsTransition(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        TilePoolsEnsureState(D3D12_RESOURCE_STATE_COPY_DEST);
         const CD3DX12_TEXTURE_COPY_LOCATION dst = TilePoolLocation(kTileAtlasCellClear);
         const CD3DX12_TEXTURE_COPY_LOCATION src(upload, footprint);
         state.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
@@ -2154,7 +2154,7 @@ Result<void> GraphicsInit(GraphicsInitInfo initInfo) noexcept {
         const CD3DX12_TEXTURE_COPY_LOCATION selSolidDst = TilePoolLocation(kSelectionCellSolid);
         const CD3DX12_TEXTURE_COPY_LOCATION selSolidSrc(upload, selSolidFootprint);
         state.list->CopyTextureRegion(&selSolidDst, 0, 0, 0, &selSolidSrc, nullptr);
-        TilePoolsTransition(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+        TilePoolsEnsureState(D3D12_RESOURCE_STATE_COMMON);
         state.list->Close();
         ID3D12CommandList* lists[] = {state.list};
         state.queue->ExecuteCommandLists(1, lists);
@@ -3059,18 +3059,17 @@ Result<void> GraphicsTilesDownload(std::span<const TileAtlasCell> cells, std::sp
     {
         // GPU zones record timestamp queries into the list, so they must close before it does.
         TracyD3D12NamedZone(state.gpuProfiler, gpuSaveZone, state.list, "GpuTilesDownload", true);
-        TilePoolsTransition(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         RecordHistory();
         RecordTileCreates();
         RecordTileUploads();
         RecordStroke();
         RecordTileMips();
         RecordComposites();
-        TilePoolsTransition(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        TilePoolsEnsureState(D3D12_RESOURCE_STATE_COPY_SOURCE);
         for (std::size_t i = 0; i < cells.size(); ++i) {
             TileCopyFromCell(cells[i], *readback, i * TileBytes(kTilePixelFormat));
         }
-        TilePoolsTransition(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        TilePoolsEnsureState(D3D12_RESOURCE_STATE_COMMON);
     }
     ListExecuteAndWait();
 

@@ -137,6 +137,7 @@ struct GraphicsState {
     std::array<std::uint64_t, kTileAtlasMax> tilePoolCopyBusy;
     std::array<std::array<std::uint64_t, kSelectionAtlasChunks>, kSelectionAtlasMax> selPoolCopyBusy;
     std::vector<D3D12_RESOURCE_BARRIER> tilePoolBarriers;
+    D3D12_RESOURCE_STATES tilePoolsState; // current DIRECT state of non-busy tile pool slices (COMMON between submits)
     ID3D12Resource* tileAtlasDebug;      // Texture2D of one color atlas's cells, created on first use
     ID3D12Resource* selectionAtlasDebug; // Texture2D of one R8 selection atlas's slices, created on first use
     ID3D12Resource* tileUploads;    // upload heap, kTileTransferSlots tiles
