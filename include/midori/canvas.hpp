@@ -139,7 +139,7 @@ enum struct TileFlags : std::uint8_t {
     Editable = 1 << 1,   // Loaded at mip 0
     Dirty = 1 << 2,      // Composite: what it is composited from changed since
     Modified = 1 << 3,   // differs from the saved version
-    CachedRam = 1 << 4,  // the current version is in the RAM cache
+    MipsLoaded = 1 << 4, // mip 0 root tile: all mip 1..3 tiles are currently Loaded in VRAM
     CachedDisk = 1 << 5, // the current version is in the disk cache
     Saved = 1 << 6,      // some version is in the canvas file
     Composite = 1 << 7,  // a folder's: never saved, cached or loaded; evicted, it is Dirty and composited again
@@ -306,6 +306,7 @@ struct TileAtlasState {
     std::array<std::unique_ptr<TileAtlasOwnersBlock>, kTileAtlasMax> owners{};
     TileAtlas count{};       // atlases created by the graphics backend, [0, count)
     TileAtlas limit{16};     // runtime cap from VRAM budget, [2, kTileAtlasMax]
+    TileAtlasPage evictCursor{kTileAtlasPageClear + 1}; // rotating clock hand for bounded-sample eviction
 };
 
 [[nodiscard]] inline TileAtlasOwner& TileAtlasOwnerAt(TileAtlasState& atlas, TileAtlasPage page,

@@ -120,13 +120,7 @@ namespace {
     if (TileKeyMip(tile.key) != 0) {
         return 3;
     }
-    for (TileMip mip = 1; mip < kTileMipMax; ++mip) {
-        const auto found = canvas.tileIndices.find(TileKeyWithMip(tile.key, mip));
-        if (found == canvas.tileIndices.end() || !HasAnyFlag(canvas.tiles[found->second].flags, TileFlags::Loaded)) {
-            return 2;
-        }
-    }
-    return 1;
+    return HasAnyFlag(tile.flags, TileFlags::MipsLoaded) ? 1u : 2u;
 }
 
 // The eviction score of an aligned run (newest `visibleFrame` for Pass 1, highest `TileVisibleEvictTier` for Pass 2),
@@ -177,10 +171,21 @@ namespace {
     const std::uint32_t pageEnd = TileAtlasPageEnd();
 
     const auto scanPass = [&](bool allowVisible) {
+        constexpr std::uint32_t kEvictSampleMax = 16;
+        const std::uint32_t usablePages = pageEnd > (kTileAtlasPageClear + 1) ? pageEnd - (kTileAtlasPageClear + 1) : 0;
+        if (usablePages == 0) {
+            return;
+        }
+        const std::uint32_t startOffset =
+            (atlas.evictCursor > kTileAtlasPageClear && atlas.evictCursor < pageEnd)
+                ? static_cast<std::uint32_t>(atlas.evictCursor - (kTileAtlasPageClear + 1))
+                : 0u;
         std::uint32_t bestScore = (!allowVisible && gAppState.frame > 0)
                                     ? gAppState.frame
                                     : std::numeric_limits<std::uint32_t>::max();
-        for (std::uint32_t page = kTileAtlasPageClear + 1; page < pageEnd && bestScore > 0; ++page) {
+        std::uint32_t sampled = 0;
+        for (std::uint32_t step = 0; step < usablePages && bestScore > 0 && sampled < kEvictSampleMax; ++step) {
+            const std::uint32_t page = (kTileAtlasPageClear + 1) + ((startOffset + step) % usablePages);
             const std::uint64_t blocked = allowVisible ? atlas.pinned[page] : (atlas.visible[page] | atlas.pinned[page]);
             std::uint64_t runs = FreeRuns(blocked, level);
             while (runs != 0) {
@@ -196,6 +201,9 @@ namespace {
                         break;
                     }
                 }
+                if (bestPage != kTileAtlasPageMax && ++sampled >= kEvictSampleMax) {
+                    break;
+                }
             }
         }
     };
@@ -208,6 +216,8 @@ namespace {
     if (bestPage == kTileAtlasPageMax) {
         return kTileAtlasCellInvalid;
     }
+    atlas.evictCursor = static_cast<TileAtlasPage>(
+        (bestPage + 1 < pageEnd) ? (bestPage + 1) : (kTileAtlasPageClear + 1));
     const auto page = static_cast<TileAtlasPage>(bestPage);
     for (unsigned b = bestOrigin; b < unsigned{bestOrigin} + blocks;) {
         if (((atlas.used[page] >> b) & 1) == 0) {
@@ -218,8 +228,16 @@ namespace {
         TileState* tile = TileOwnerResolve(evictOwner);
         MIDORI_ASSERT(tile && TileEvictable(evictOwner.canvas, *tile, evictedVisible),
                       "atlas page {} block {} became unevictable", page, b);
+        const Canvas evictedCanvas = evictOwner.canvas;
+        const TileKey evictedKey = tile->key;
         b += TileAtlasLevelBlocks(evictOwner.level);
         TileEvict(*tile);
+        if (TileKeyMip(evictedKey) != 0) {
+            CanvasState& cs = gAppState.canvases[evictedCanvas];
+            if (const auto mip0 = cs.tileIndices.find(TileKeyWithMip(evictedKey, 0)); mip0 != cs.tileIndices.end()) {
+                cs.tiles[mip0->second].flags &= ~TileFlags::MipsLoaded;
+            }
+        }
     }
     return TileAtlasCellPlace(page, bestOrigin, level, owner);
 }
@@ -559,6 +577,10 @@ TileState& TileInsert(CanvasState& canvas, TileKey key, TileAtlasCell cell) noex
 
 void TileMipsDelete(Canvas canvas, TileKey key) noexcept {
     ZoneScopedN("TileMipsDelete");
+    CanvasState& canvasState = gAppState.canvases[canvas];
+    if (const auto mip0 = canvasState.tileIndices.find(TileKeyWithMip(key, 0)); mip0 != canvasState.tileIndices.end()) {
+        canvasState.tiles[mip0->second].flags &= ~TileFlags::MipsLoaded;
+    }
     const auto layer = static_cast<Layer>(key >> kTileLayerBitOffset);
     for (TileMip mip = 1; mip < kTileMipMax; ++mip) {
         if (!TileDelete(Tile{.canvas = canvas, .mip = mip, .layer = layer, .gridPos = TileKeyGridPos(key)})) {

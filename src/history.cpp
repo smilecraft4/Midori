@@ -420,7 +420,7 @@ void HistoryUpdate(Canvas canvas) noexcept {
             TileAtlasCellOwn(entry.cell, kCanvasInvalid, entry.key);
             TileAtlasCellOwn(tile.cell, canvas, entry.key);
             tile.flags = (tile.flags | TileFlags::Loaded | TileFlags::Editable | TileFlags::Modified)
-                       & ~(TileFlags::CachedRam | TileFlags::CachedDisk);
+                       & ~TileFlags::CachedDisk;
             TileAtlasCellSyncPinned(tile);
             ++tile.edits;
             LayerCompositesTouch(state, entry.key);
@@ -449,7 +449,7 @@ void HistoryUpdate(Canvas canvas) noexcept {
         if (i + 1 < blocks.size() && blocks[i + 1].key == blocks[i].key) {
             continue;
         }
-        tile.flags = (tile.flags | TileFlags::Modified) & ~(TileFlags::CachedRam | TileFlags::CachedDisk);
+        tile.flags = (tile.flags | TileFlags::Modified) & ~TileFlags::CachedDisk;
         TileAtlasCellSyncPinned(tile);
         ++tile.edits;
         std::erase(state.mipBuilds, blocks[i].key);

@@ -1223,6 +1223,7 @@ void RecordTileAtlasDebug() noexcept {
             state.selectionAtlasDebug, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         state.list->ResourceBarrier(1, &toShader);
     }
+    TilePoolsEnsureState(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 }
 
 // Outside Submit: waits for the GPU so the current allocator is free, and opens the list on it.
@@ -1388,13 +1389,19 @@ void RecordTileMips() noexcept {
                 continue;
             }
             const TileAtlasCell srcCell = canvas.tiles[source->second].cell;
+            bool allMipsLoaded = true;
             for (TileMip mip = 1; mip < kTileMipMax; ++mip) {
                 const auto found = canvas.tileIndices.find(TileKeyWithMip(key, mip));
                 if (found == canvas.tileIndices.end()) {
+                    allMipsLoaded = false;
                     continue;
                 }
                 TileState& tile = canvas.tiles[found->second];
-                if (HasAnyFlag(tile.flags, TileFlags::Loaded) || tile.cell == kTileAtlasCellInvalid) {
+                if (HasAnyFlag(tile.flags, TileFlags::Loaded)) {
+                    continue;
+                }
+                if (tile.cell == kTileAtlasCellInvalid) {
+                    allMipsLoaded = false;
                     continue;
                 }
                 const std::uint32_t size = TileLevelSize(mip);
@@ -1412,6 +1419,9 @@ void RecordTileMips() noexcept {
                 state.list->Dispatch(groups, groups, 1);
                 tile.flags |= TileFlags::Loaded;
                 TileAtlasCellSyncPinned(tile);
+            }
+            if (allMipsLoaded) {
+                canvas.tiles[source->second].flags |= TileFlags::MipsLoaded;
             }
         }
         canvas.mipBuilds.clear();
@@ -1648,6 +1658,9 @@ void RecordTileDownloads() noexcept {
             RecordTileMips();
             RecordComposites();
             RecordTileDownloads();
+            // Return pools to COMMON at the end of Pass 1 so Pass 2's pixel shaders use implicit
+            // COMMON -> PIXEL_SHADER_RESOURCE promotion and automatic decay with zero tile-pool barriers.
+            TilePoolsEnsureState(D3D12_RESOURCE_STATE_COMMON);
         }
         state.list->Close();
     }
@@ -1673,7 +1686,6 @@ void RecordTileDownloads() noexcept {
             // GPU zones record timestamp queries into the list, so they must close before it does.
             TracyD3D12NamedZone(state.gpuProfiler, gpuFrameZone, state.list, "GpuFrame", true);
             RecordTileAtlasDebug();
-            TilePoolsEnsureState(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
             std::array<D3D12_RESOURCE_BARRIER, kWindowMax> toTarget{};
             std::array<D3D12_RESOURCE_BARRIER, kWindowMax> toPresent{};

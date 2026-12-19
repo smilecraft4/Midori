@@ -1043,6 +1043,7 @@ void TileMipsSchedule(CanvasState& canvas, std::uint32_t& budget) noexcept {
                    || !HasAnyFlag(canvas.tiles[found->second].flags, TileFlags::Loaded);
         }
         if (!missing) {
+            canvas.tiles[i].flags |= TileFlags::MipsLoaded;
             continue;
         }
         // Queued first, so taking the cells cannot evict the source.
