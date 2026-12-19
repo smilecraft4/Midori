@@ -108,9 +108,10 @@ enum struct FontScript : std::uint8_t {
 
 // The process's memory as the system counts it, in bytes.
 struct PlatformMemory {
-    std::uint64_t privateBytes; // committed for this process alone
-    std::uint64_t workingSet;   // in physical memory
+    std::uint64_t privateBytes;  // committed for this process alone
+    std::uint64_t workingSet;    // in physical memory
     std::uint64_t peakWorkingSet;
+    std::uint64_t totalPhysical; // total system physical RAM, 0 when unknown
 };
 
 [[nodiscard]] PlatformMemory PlatformMemoryGet() noexcept;

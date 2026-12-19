@@ -156,10 +156,16 @@ enum struct TileTransfer : std::uint8_t {
 template<>
 inline constexpr bool kEnumFlags<TileTransfer> = true;
 
-// User-configurable VRAM budget for tile pools (color + selection), in MiB.
+// User-configurable memory budgets for the 3-tier tile cache (VRAM -> RAM -> Disk), in MiB.
 constexpr std::uint32_t kVramBudgetMinMb = 256;
 constexpr std::uint32_t kVramBudgetMaxMb = 6144;
 constexpr std::uint32_t kVramBudgetDefaultMb = 1024;
+constexpr std::uint32_t kRamCacheBudgetMinMb = 0;
+constexpr std::uint32_t kRamCacheBudgetMaxMb = 16384;
+constexpr std::uint32_t kRamCacheBudgetDefaultMb = 512;
+constexpr std::uint32_t kDiskCacheBudgetMinMb = 0;
+constexpr std::uint32_t kDiskCacheBudgetMaxMb = 16384;
+constexpr std::uint32_t kDiskCacheBudgetDefaultMb = 4096;
 
 // The color tile pool every canvas shares: up to kTileAtlasMax atlases of kTileAtlasPages pages, created as needed up
 // to `atlas.limit` (from the VRAM budget). A page is one 256^2 RGBA8 slice with 4 mips (~21.3 MiB/atlas). Mirrored in
@@ -640,5 +646,7 @@ struct CanvasViewState {
 
 [[nodiscard]] Result<CanvasView> CanvasViewCreate(CanvasViewCreateInfo createInfo) noexcept;
 [[nodiscard]] Result<void> CanvasViewDestroy(CanvasView canvasView) noexcept;
+// Total size on disk (in bytes) of all open canvases' temporary tile cache files.
+[[nodiscard]] std::uint64_t CanvasCacheDiskBytes() noexcept;
 
 } // namespace Midori

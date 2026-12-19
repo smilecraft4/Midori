@@ -1788,14 +1788,22 @@ Result<void> PlatformClipboardSetImage(Window window, const PlatformImage& image
 
 PlatformMemory PlatformMemoryGet() noexcept {
     PROCESS_MEMORY_COUNTERS_EX counters{.cb = sizeof(PROCESS_MEMORY_COUNTERS_EX)};
-    if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
-                              sizeof(counters))) {
-        return {};
+    std::uint64_t privateBytes = 0;
+    std::uint64_t workingSet = 0;
+    std::uint64_t peakWorkingSet = 0;
+    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
+                             sizeof(counters))) {
+        privateBytes = counters.PrivateUsage;
+        workingSet = counters.WorkingSetSize;
+        peakWorkingSet = counters.PeakWorkingSetSize;
     }
+    MEMORYSTATUSEX status{.dwLength = sizeof(MEMORYSTATUSEX)};
+    const std::uint64_t totalPhysical = GlobalMemoryStatusEx(&status) ? status.ullTotalPhys : 0;
     return PlatformMemory{
-        .privateBytes = counters.PrivateUsage,
-        .workingSet = counters.WorkingSetSize,
-        .peakWorkingSet = counters.PeakWorkingSetSize,
+        .privateBytes = privateBytes,
+        .workingSet = workingSet,
+        .peakWorkingSet = peakWorkingSet,
+        .totalPhysical = totalPhysical,
     };
 }
 

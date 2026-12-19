@@ -1712,6 +1712,21 @@ void CanvasCacheClear() noexcept {
     }
 }
 
+std::uint64_t CanvasCacheDiskBytes() noexcept {
+    std::uint64_t total = 0;
+    std::error_code ec;
+    for (const CanvasState& canvas : gAppState.canvases) {
+        if (canvas.id == kCanvasInvalid || !canvas.cache.env) {
+            continue;
+        }
+        const std::uint64_t sz = std::filesystem::file_size(EnvPath(canvas.cache.env), ec);
+        if (!ec) {
+            total += sz;
+        }
+    }
+    return total;
+}
+
 Result<void> CanvasTilesGet(const CanvasState& canvas, std::span<const TileKey> keys,
                             std::span<std::byte> pixels) noexcept {
     ZoneScopedN("CanvasTilesGet");

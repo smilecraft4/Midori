@@ -6223,6 +6223,8 @@ Result<void> AppInit(AppInitInfo initInfo) noexcept {
         gAppState.canvasFilter = preferences->canvasFilter;
         gAppState.tileLodBias = preferences->tileLodBias;
         gAppState.vramBudgetMb = preferences->vramBudgetMb;
+        gAppState.ramCacheBudgetMb = preferences->ramCacheBudgetMb;
+        gAppState.diskCacheBudgetMb = preferences->diskCacheBudgetMb;
         gAppState.transparentWindow = preferences->transparentWindow;
         gAppState.transparentWindowActive = preferences->transparentWindow;
         gAppState.zoomDefault = preferences->zoomDefault;
@@ -6260,6 +6262,9 @@ Result<void> AppInit(AppInitInfo initInfo) noexcept {
         (std::uint64_t{1} << kSelectionPageClear) | (std::uint64_t{1} << kSelectionPageSolid);
     if (const std::uint64_t localBudget = GraphicsMemoryGet().localBudget; localBudget > 0) {
         gAppState.gpuVramMb = static_cast<std::uint32_t>(localBudget / (1024ull * 1024ull));
+    }
+    if (const std::uint64_t totalPhys = PlatformMemoryGet().totalPhysical; totalPhys > 0) {
+        gAppState.systemRamMb = static_cast<std::uint32_t>(totalPhys / (1024ull * 1024ull));
     }
     AppVramBudgetApply();
     // Largest first, so pop_back gives the smallest.
@@ -6679,6 +6684,8 @@ void AppTerminate() noexcept {
         .canvasFilter = gAppState.canvasFilter,
         .tileLodBias = gAppState.tileLodBias,
         .vramBudgetMb = gAppState.vramBudgetMb,
+        .ramCacheBudgetMb = gAppState.ramCacheBudgetMb,
+        .diskCacheBudgetMb = gAppState.diskCacheBudgetMb,
         .zoomDefault = gAppState.zoomDefault,
         .zoomMin = gAppState.zoomMin,
         .zoomMax = gAppState.zoomMax,

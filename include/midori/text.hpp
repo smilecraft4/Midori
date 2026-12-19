@@ -620,10 +620,10 @@ constexpr std::array<TextInfo, std::to_underlying(Text::Count_)> kTexts = {{
     {.key = "tileLodBiasTip",
      .english = "Shifts the mip level chosen for a view's zoom: negative keeps finer tiles when zoomed out, positive "
                 "picks coarser tiles sooner."},
-    {.key = "vramBudget", .english = "VRAM budget (MB)"},
+    {.key = "vramBudget", .english = "Tile cache budget"},
     {.key = "vramBudgetTip",
-     .english = "Maximum GPU memory used for tile and selection pools. Higher values allow larger canvases and "
-                "selections without evicting tiles to disk."},
+     .english = "Drag dividers to configure the 3-tier tile cache (VRAM -> RAM -> Disk). Higher VRAM keeps more "
+                "tiles live on the GPU; RAM and Disk hold evicted tiles for fast reload."},
     {.key = "transparentWindow", .english = "Transparent window"},
     {.key = "transparentWindowTip",
      .english = "Blends the canvas background with the desktop through DirectComposition. Leaving it off lowers "
