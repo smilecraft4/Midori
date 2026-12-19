@@ -2460,9 +2460,12 @@ void StatisticsWindow(Window window) noexcept {
         row("Disk cache (QOI)", "%.1f / %u MiB (file %.1f MiB)", mib(cacheStats.qoiBytes), app.diskCacheBudgetMb,
             mib(cacheStats.diskBytes));
         const HistoryPoolState& pool = app.historyPool;
-        const auto slotsUsed = static_cast<std::uint32_t>(kHistorySlotsMax - pool.freeSlots.size());
-        row("History slots", "%u of %u (%.1f MiB)", slotsUsed, kHistorySlotsMax,
-            mib(std::uint64_t{slotsUsed} * kHistoryBlockBytes));
+        const auto slotsUsed =
+            pool.slotCapacity >= pool.freeSlots.size()
+                ? pool.slotCapacity - static_cast<std::uint32_t>(pool.freeSlots.size())
+                : 0u;
+        row("History slots", "%u of %u (%.1f MiB VRAM, %.1f MiB Disk QOI)", slotsUsed, pool.slotCapacity,
+            mib(std::uint64_t{slotsUsed} * kHistoryBlockBytes), mib(pool.diskQoiBytes));
         row("History ops", "%d waiting, %llu records pushed", static_cast<int>(pool.ops.size()),
             static_cast<unsigned long long>(pool.sequence));
         ImGui::EndTable();
@@ -3311,6 +3314,41 @@ void SettingsWindow(Window window) noexcept {
     };
     if (MemoryTierBar("TileCacheBudget", tileTiers, "Evict", TextGet(Text::VramBudgetTip))) {
         AppVramBudgetApply();
+    }
+    ImGui::TextUnformatted(TextGet(Text::HistoryBudget));
+    const std::uint32_t histVramMaxMb = gAppState.gpuVramMb >= kHistoryVramBudgetMinMb
+                                          ? std::min<std::uint32_t>(kHistoryVramBudgetMaxMb, gAppState.gpuVramMb / 2u)
+                                          : kHistoryVramBudgetMaxMb;
+    const std::uint32_t histSlotsUsed =
+        gAppState.historyPool.slotCapacity >= gAppState.historyPool.freeSlots.size()
+            ? gAppState.historyPool.slotCapacity - static_cast<std::uint32_t>(gAppState.historyPool.freeSlots.size())
+            : 0u;
+    const float histVramUsedMb =
+        static_cast<float>(static_cast<double>(histSlotsUsed) * kHistoryBlockBytes / (1024.0 * 1024.0));
+    const float histDiskUsedMb =
+        static_cast<float>(static_cast<double>(gAppState.historyPool.diskQoiBytes) / (1024.0 * 1024.0));
+    std::array<MemoryTier, 2> historyTiers = {
+        MemoryTier{
+            .name = "VRAM",
+            .valueMb = &gAppState.historyVramBudgetMb,
+            .minMb = kHistoryVramBudgetMinMb,
+            .maxMb = std::max(kHistoryVramBudgetMinMb, histVramMaxMb),
+            .stepMb = 32u,
+            .usedMb = histVramUsedMb,
+            .color = IM_COL32(95, 128, 28, 255),
+        },
+        MemoryTier{
+            .name = "Disk (QOI)",
+            .valueMb = &gAppState.historyDiskBudgetMb,
+            .minMb = kHistoryDiskBudgetMinMb,
+            .maxMb = kHistoryDiskBudgetMaxMb,
+            .stepMb = 128u,
+            .usedMb = histDiskUsedMb,
+            .color = IM_COL32(36, 78, 92, 255),
+        },
+    };
+    if (MemoryTierBar("HistoryBudget", historyTiers, "Drop", TextGet(Text::HistoryBudgetTip))) {
+        HistoryBudgetApply();
     }
     int transferSlots = static_cast<int>(gAppState.tileTransferSlots);
     if (ImGui::SliderInt(TextLabel(Text::TileTransferSlots), &transferSlots,

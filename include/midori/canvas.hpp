@@ -428,6 +428,7 @@ struct HistoryRecord {
     std::uint32_t firstOrder;
     std::uint32_t orderBeforeCount;
     std::uint32_t orderAfterCount;
+    std::uint32_t diskBytes; // 0: blocks live in VRAM; >0: QOI-compressed blob size in historyPool.diskCache
     bool selection;
 };
 

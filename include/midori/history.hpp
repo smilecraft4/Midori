@@ -2,6 +2,7 @@
 
 #include "midori/canvas.hpp"
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -10,8 +11,15 @@ namespace Midori {
 struct StrokeState;
 
 // Slots of the history store, a GPU buffer of 32^2 RGBA8 blocks without mips that every canvas shares.
-constexpr std::uint32_t kHistorySlotsMax = 16384; // 64 MiB
 constexpr std::uint32_t kHistoryBlockBytes = kTileAtlasBlockSize * kTileAtlasBlockSize * 4;
+constexpr std::uint32_t kHistorySlotsPerMb = (1024u * 1024u) / kHistoryBlockBytes; // 256 slots per MiB
+constexpr std::uint32_t kHistoryVramBudgetMinMb = 32;
+constexpr std::uint32_t kHistoryVramBudgetMaxMb = 1024;
+constexpr std::uint32_t kHistoryVramBudgetDefaultMb = 64;
+constexpr std::uint32_t kHistoryDiskBudgetMinMb = 0;
+constexpr std::uint32_t kHistoryDiskBudgetMaxMb = 8192;
+constexpr std::uint32_t kHistoryDiskBudgetDefaultMb = 512;
+constexpr std::uint32_t kHistorySlotInvalid = std::numeric_limits<std::uint32_t>::max();
 
 // One block copy between a level-0 cell and a slot.
 struct HistoryOp {
@@ -26,9 +34,20 @@ struct HistoryOp {
 // recorded, so no slot is in two ops of one dispatch.
 struct HistoryPoolState {
     std::vector<std::uint32_t> freeSlots;
-    std::vector<HistoryOp> ops; // at most kHistorySlotsMax, sorted by cell for TileEvictable
+    std::vector<HistoryOp> ops; // at most `slotCapacity`, sorted by cell for TileEvictable
+    CanvasFile diskCache;       // temp mmap libmdbx DB holding QOI-compressed spilled history records
+    std::uint64_t diskQoiBytes{}; // live compressed QOI bytes stored in `diskCache`
     std::uint64_t sequence{};   // records pushed so far
+    std::uint32_t slotCapacity{}; // active GPU historyStore capacity in 4 KiB slots
 };
+
+// Initializes/applies `gAppState.historyVramBudgetMb` and `historyDiskBudgetMb` (resizing the GPU store and spilling
+// or dropping oldest records when shrinking).
+void HistoryBudgetApply() noexcept;
+// Frees all history records belonging to `canvas` (returning VRAM slots and deleting spilled disk entries).
+void HistoryCanvasClear(CanvasState& canvas) noexcept;
+// Closes and deletes the temporary history disk cache file on shutdown.
+void HistoryPoolShutdown() noexcept;
 
 // Archives the blocks the stroke touched in the tiles it backed up, and notes the tiles it created, as one record of
 // its canvas after dropping what could be redone. The oldest records of any canvas go while the store has too few

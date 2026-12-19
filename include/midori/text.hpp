@@ -269,6 +269,8 @@ enum struct Text : std::uint16_t {
     TileLodBiasTip,
     VramBudget,
     VramBudgetTip,
+    HistoryBudget,
+    HistoryBudgetTip,
     TransparentWindow,
     TransparentWindowTip,
     TileTransferSlots,
@@ -626,6 +628,10 @@ constexpr std::array<TextInfo, std::to_underlying(Text::Count_)> kTexts = {{
     {.key = "vramBudgetTip",
      .english = "Drag dividers to configure the tile cache (VRAM -> QOI disk cache). Higher VRAM keeps more tiles "
                 "live on the GPU; evicted tiles are QOI-compressed into the memory-mapped disk cache."},
+    {.key = "historyBudget", .english = "Undo / Redo budget"},
+    {.key = "historyBudgetTip",
+     .english = "Drag dividers to configure undo/redo history (VRAM -> QOI disk cache). Recent steps stay live on "
+                "the GPU; older steps are QOI-compressed to disk before being dropped."},
     {.key = "transparentWindow", .english = "Transparent window"},
     {.key = "transparentWindowTip",
      .english = "Blends the canvas background with the desktop through DirectComposition. Leaving it off lowers "

@@ -388,6 +388,8 @@ struct AppState {
     float tileLodBias{0.0f};                           // added to log2(1 / zoom) when picking a view's tile level
     std::uint32_t vramBudgetMb{kVramBudgetDefaultMb};           // user VRAM budget for color + selection tile pools
     std::uint32_t diskCacheBudgetMb{kDiskCacheBudgetDefaultMb}; // user QOI disk cache budget (MiB)
+    std::uint32_t historyVramBudgetMb{kHistoryVramBudgetDefaultMb}; // user VRAM budget for undo/redo history store (MiB)
+    std::uint32_t historyDiskBudgetMb{kHistoryDiskBudgetDefaultMb}; // user QOI disk spill budget for undo/redo (MiB)
     TileTransferSlot tileTransferSlots{kTileTransferSlotsDefault}; // preference: transfer ring slots (restart required)
     std::uint32_t gpuVramMb{};                                  // detected dedicated GPU VRAM in MiB (0 if unknown)
     std::uint32_t systemRamMb{};                                // detected system physical RAM in MiB (0 if unknown)

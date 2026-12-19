@@ -6250,6 +6250,8 @@ Result<void> AppInit(AppInitInfo initInfo) noexcept {
         gAppState.tileLodBias = preferences->tileLodBias;
         gAppState.vramBudgetMb = preferences->vramBudgetMb;
         gAppState.diskCacheBudgetMb = preferences->diskCacheBudgetMb;
+        gAppState.historyVramBudgetMb = preferences->historyVramBudgetMb;
+        gAppState.historyDiskBudgetMb = preferences->historyDiskBudgetMb;
         gAppState.tileTransferSlots = preferences->tileTransferSlots;
         gAppState.transfers.count = preferences->tileTransferSlots;
         gAppState.transparentWindow = preferences->transparentWindow;
@@ -6297,11 +6299,7 @@ Result<void> AppInit(AppInitInfo initInfo) noexcept {
         return res;
     }
     AppVramBudgetApply();
-    // Largest first, so pop_back gives the smallest.
-    gAppState.historyPool.freeSlots.reserve(kHistorySlotsMax);
-    for (std::uint32_t slot = kHistorySlotsMax; slot > 0; --slot) {
-        gAppState.historyPool.freeSlots.push_back(slot - 1);
-    }
+    HistoryBudgetApply();
     JobsInit(JobsInitInfo{.execute = CanvasJobExecute, .readerCount = 0});
 
     CacheLeftoversRemove();
@@ -6681,6 +6679,8 @@ void AppTerminate() noexcept {
         .tileLodBias = gAppState.tileLodBias,
         .vramBudgetMb = gAppState.vramBudgetMb,
         .diskCacheBudgetMb = gAppState.diskCacheBudgetMb,
+        .historyVramBudgetMb = gAppState.historyVramBudgetMb,
+        .historyDiskBudgetMb = gAppState.historyDiskBudgetMb,
         .tileTransferSlots = gAppState.tileTransferSlots,
         .zoomDefault = gAppState.zoomDefault,
         .zoomMin = gAppState.zoomMin,
@@ -6706,6 +6706,7 @@ void AppTerminate() noexcept {
             CanvasDestroy(canvas.id);
         }
     }
+    HistoryPoolShutdown();
     JobsTerminate();
 }
 

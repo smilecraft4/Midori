@@ -1816,15 +1816,8 @@ void CanvasDestroy(Canvas canvas) noexcept {
             TileAtlasCellFree(tile.cell);
         }
     }
-    for (const HistoryTile& tile : state.history.tiles) {
-        if (tile.cell != kTileAtlasCellInvalid) {
-            TileAtlasCellFree(tile.cell);
-        }
-    }
     // Ops still waiting on its cells write them before anything that takes them again, see HistoryPoolState.
-    for (const HistoryBlock& block : state.history.blocks) {
-        gAppState.historyPool.freeSlots.push_back(block.slot);
-    }
+    HistoryCanvasClear(state);
     gCacheQoiBytes[canvas].store(0, std::memory_order_relaxed);
     CanvasFileClose(state.file);
     CacheClose(state.cache);
@@ -1866,6 +1859,8 @@ bool CanvasTilesStream() noexcept {
         if (!plotConfigured) {
             TracyPlotConfig("Tile VRAM", tracy::PlotFormatType::Memory, false, true, 0);
             TracyPlotConfig("Tile Disk (QOI)", tracy::PlotFormatType::Memory, false, true, 0);
+            TracyPlotConfig("History VRAM", tracy::PlotFormatType::Memory, false, true, 0);
+            TracyPlotConfig("History Disk (QOI)", tracy::PlotFormatType::Memory, false, true, 0);
             plotConfigured = true;
         }
         std::uint64_t vramBlocks = 0;
@@ -1884,6 +1879,13 @@ bool CanvasTilesStream() noexcept {
             static_cast<std::int64_t>((vramBlocks * kColorBlockBytes) + (selPages * kSelectionPageBytes));
         TracyPlot("Tile VRAM", vramBytes);
         TracyPlot("Tile Disk (QOI)", static_cast<std::int64_t>(CacheQoiBytesTotal()));
+        const HistoryPoolState& hpool = gAppState.historyPool;
+        const std::uint64_t histSlotsUsed =
+            hpool.slotCapacity >= hpool.freeSlots.size()
+                ? static_cast<std::uint64_t>(hpool.slotCapacity - hpool.freeSlots.size())
+                : 0ull;
+        TracyPlot("History VRAM", static_cast<std::int64_t>(histSlotsUsed * kHistoryBlockBytes));
+        TracyPlot("History Disk (QOI)", static_cast<std::int64_t>(hpool.diskQoiBytes));
     }
     return mipBudget == 0 || compositeBudget == 0 || mergeBudget == 0;
 }

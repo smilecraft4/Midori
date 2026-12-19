@@ -113,5 +113,13 @@ constexpr SelectionPage kSelectionAtlasDebugRows =
 // First records pending new tiles, uploads, the stroke and level builds so far.
 [[nodiscard]] Result<void> GraphicsTilesDownload(std::span<const TileAtlasCell> cells,
                                                  std::span<std::byte> pixels) noexcept;
+// Resizes the GPU history store and ops buffers to `slotCapacity` 4 KiB slots (waits for GPU, copies live prefix).
+[[nodiscard]] bool GraphicsHistoryResize(std::uint32_t slotCapacity) noexcept;
+// Waits for GPU (flushing pending history ops first), then downloads `slots` (4 KiB each) into `pixels`.
+[[nodiscard]] bool GraphicsHistoryDownload(std::span<const std::uint32_t> slots,
+                                           std::span<std::byte> pixels) noexcept;
+// Waits for GPU, then uploads `pixels` (4 KiB per slot) into `slots` of the GPU history store.
+[[nodiscard]] bool GraphicsHistoryUpload(std::span<const std::uint32_t> slots,
+                                         std::span<const std::byte> pixels) noexcept;
 
 } // namespace Midori

@@ -2,6 +2,7 @@
 
 #include "midori/base.hpp"
 #include "midori/canvas.hpp"
+#include "midori/history.hpp"
 #include "midori/platform.hpp"
 #include "midori/tile.hpp"
 #include "midori/tool.hpp"
@@ -25,6 +26,8 @@ struct Preferences {
     float tileLodBias{0.0f};                        // within [kTileLodBiasMin, kTileLodBiasMax]
     std::uint32_t vramBudgetMb{kVramBudgetDefaultMb};           // within [kVramBudgetMinMb, kVramBudgetMaxMb]
     std::uint32_t diskCacheBudgetMb{kDiskCacheBudgetDefaultMb}; // within [kDiskCacheBudgetMinMb, kDiskCacheBudgetMaxMb]
+    std::uint32_t historyVramBudgetMb{kHistoryVramBudgetDefaultMb}; // within [kHistoryVramBudgetMinMb, kHistoryVramBudgetMaxMb]
+    std::uint32_t historyDiskBudgetMb{kHistoryDiskBudgetDefaultMb}; // within [kHistoryDiskBudgetMinMb, kHistoryDiskBudgetMaxMb]
     TileTransferSlot tileTransferSlots{kTileTransferSlotsDefault}; // within [kTileTransferSlotsMin, kTileTransferSlotsMax]
     float zoomDefault{1.0f};                        // within [kViewportZoomMin, kViewportZoomMax]
     float zoomMin{kViewportZoomMin};                // within [kViewportZoomMin, kViewportZoomMax], zoomMin <= zoomMax

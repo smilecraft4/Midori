@@ -619,6 +619,14 @@ Result<Preferences> PreferencesLoad() noexcept {
     Read(root, "diskCacheBudgetMb", diskCacheBudgetMb, static_cast<int>(kDiskCacheBudgetMinMb),
          static_cast<int>(kDiskCacheBudgetMaxMb));
     preferences.diskCacheBudgetMb = static_cast<std::uint32_t>(diskCacheBudgetMb);
+    int historyVramBudgetMb = static_cast<int>(preferences.historyVramBudgetMb);
+    Read(root, "historyVramBudgetMb", historyVramBudgetMb, static_cast<int>(kHistoryVramBudgetMinMb),
+         static_cast<int>(kHistoryVramBudgetMaxMb));
+    preferences.historyVramBudgetMb = static_cast<std::uint32_t>(historyVramBudgetMb);
+    int historyDiskBudgetMb = static_cast<int>(preferences.historyDiskBudgetMb);
+    Read(root, "historyDiskBudgetMb", historyDiskBudgetMb, static_cast<int>(kHistoryDiskBudgetMinMb),
+         static_cast<int>(kHistoryDiskBudgetMaxMb));
+    preferences.historyDiskBudgetMb = static_cast<std::uint32_t>(historyDiskBudgetMb);
     int tileTransferSlots = static_cast<int>(preferences.tileTransferSlots);
     Read(root, "tileTransferSlots", tileTransferSlots, static_cast<int>(kTileTransferSlotsMin),
          static_cast<int>(kTileTransferSlotsMax));
@@ -741,6 +749,8 @@ Result<void> PreferencesSave(const Preferences& preferences) noexcept {
         {"tileLodBias", preferences.tileLodBias},
         {"vramBudgetMb", preferences.vramBudgetMb},
         {"diskCacheBudgetMb", preferences.diskCacheBudgetMb},
+        {"historyVramBudgetMb", preferences.historyVramBudgetMb},
+        {"historyDiskBudgetMb", preferences.historyDiskBudgetMb},
         {"tileTransferSlots", preferences.tileTransferSlots},
         {"transparentWindow", preferences.transparentWindow},
         {"zoomDefault", preferences.zoomDefault},

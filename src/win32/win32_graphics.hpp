@@ -119,9 +119,10 @@ struct GraphicsState {
     CompositeGpuSource* compositeSourcesMapped;
     ID3D12RootSignature* historyRootSignature;   // embedded in history.cs.hlsl
     ID3D12PipelineState* historyPipeline;
-    ID3D12Resource* historyStore;                // default heap, kHistorySlotsMax blocks
-    ID3D12Resource* historyOps;                  // upload heap, kHistorySlotsMax ops per frame in flight
+    ID3D12Resource* historyStore;                // default heap, `historySlotCapacity` blocks
+    ID3D12Resource* historyOps;                  // upload heap, `historySlotCapacity` ops per frame in flight
     HistoryGpuOp* historyOpsMapped;
+    std::uint32_t historySlotCapacity;           // current GPU historyStore capacity in 4 KiB slots
     ID3D12Resource* strokeDabs;                  // upload heap, kStrokeDabMax dabs per frame in flight
     StrokeDab* strokeDabsMapped;
     ID3D12Resource* strokeBrush;                 // upload heap, one Brush cbuffer per frame in flight
