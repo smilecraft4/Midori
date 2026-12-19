@@ -5,6 +5,43 @@ All notable changes to Midori are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-19
+
+### Added
+
+- Settings & Memory UI
+  - Interactive LOD-style `MemoryTierBar` widget in Settings > Display for configuring the Tile Cache VRAM / Disk
+    (QOI) budget with live per-tier usage bars.
+  - Configurable `tileTransferSlots` setting (`16`–`256`, default `128`, restart required) in Settings > Display to
+    tune concurrent GPU tile upload/download slots.
+  - Clean Tracy memory plots (`Tile VRAM` and `Tile Disk (QOI)`) and `-ExePath` support in `scripts/run_perf.ps1`.
+  - Timeout diagnostics in `debug.benchmark` logging upload slot states, atlas occupancy, and pending composite counts.
+
+### Changed
+
+- Tile Streaming & Action-First Architecture
+  - Replaced visibility-first eviction with an Action-First tile architecture: active actions (strokes, selections,
+    color adjustments, levels, layer composites/merges, history) take VRAM priority over passive visible tiles while
+    protecting the active composite working set (`compositeActivePositions`) and building zoomed-out mips
+    (`TileMipsSchedule`) before root mip-0 eviction.
+  - Replaced full-atlas eviction scans with a rotating clock-hand cursor (`evictCursor`), bounded candidate sampling,
+    and a 1-bit `TileFlags::MipsLoaded` flag (eliminating hash-map lookups during eviction).
+  - Simplified tile caching to 2 tiers (`VRAM` ↔ `Disk (QOI)` via OS-page-cached `mmap` libmdbx with 16 KiB pages)
+    and added a single-`memcpy` fast path in `TileDecode` for contiguous mip levels.
+- D3D12 Async Copy Queue & Barrier Optimization
+  - Moved full-slice tile uploads (`mip 0` color and selection tiles) onto a dedicated asynchronous D3D12 `COPY`
+    queue with deferred residency (`TileFlags::Loaded` set on `copyFence` completion), allowing `GpuFrame` and UI
+    rendering on `DIRECT` to overlap PCIe DMA uploads without stalling.
+  - Added lazy tile-pool state tracking (`TilePoolsEnsureState`) to coalesce consecutive compute UAV passes with
+    single global UAV barriers, limited busy-atlas barriers to mip 0, and relied on D3D12 implicit
+    `COMMON → PIXEL_SHADER_RESOURCE → COMMON` promotion/decay to eliminate tile-pool barriers in `GraphicsRecord`.
+
+### Fixed
+
+- Fixed a circular VRAM deadlock in `CompositePrepare` where un-ready composite shells allocated and pinned atlas
+  cells before their child sources finished streaming in.
+- Fixed `kBenchEditPaste` in `debug.benchmark` leaving transform mode open and blocking subsequent stages.
+
 ## [0.3.1] - 2026-12-19
 
 ### Added
