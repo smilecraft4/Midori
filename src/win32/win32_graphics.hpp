@@ -18,6 +18,7 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <vector>
 
 #include "midori/graphics.hpp" // IWYU pragma: export
 #include "midori/mdsl.hpp"
@@ -131,6 +132,11 @@ struct GraphicsState {
     std::array<ID3D12Resource*, kTileAtlasMax> tilePools;
     // Dedicated R8_UNORM mip-0-only selection atlases (256 slices = 16 MiB each).
     std::array<ID3D12Resource*, kSelectionAtlasMax> selectionPools;
+    // Slices currently being written by async COPY queue uploads; skipped by DIRECT TilePoolsTransition so both
+    // queues run in parallel without subresource state hazards.
+    std::array<std::uint64_t, kTileAtlasMax> tilePoolCopyBusy;
+    std::array<std::array<std::uint64_t, kSelectionAtlasChunks>, kSelectionAtlasMax> selPoolCopyBusy;
+    std::vector<D3D12_RESOURCE_BARRIER> tilePoolBarriers;
     ID3D12Resource* tileAtlasDebug;      // Texture2D of one color atlas's cells, created on first use
     ID3D12Resource* selectionAtlasDebug; // Texture2D of one R8 selection atlas's slices, created on first use
     ID3D12Resource* tileUploads;    // upload heap, kTileTransferSlots tiles

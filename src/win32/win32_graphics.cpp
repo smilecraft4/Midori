@@ -395,22 +395,88 @@ void ReleaseWindow(Win32SwapChain& slot) noexcept {
     return D3D12_BOX{.left = x, .top = y, .front = 0, .right = x + size, .bottom = y + size, .back = 1};
 }
 
-// Every created color and selection atlas, whole.
+// Populates `tilePoolCopyBusy` / `selPoolCopyBusy` with slices currently being written by async COPY queue uploads
+// so `TilePoolsTransition` skips those slices and leaves them in COMMON for the COPY engine.
+void TileUploadsCopyBusyRefresh() noexcept {
+    GraphicsState& state = gGraphicsState;
+    state.tilePoolCopyBusy.fill(0);
+    for (auto& chunks : state.selPoolCopyBusy) {
+        chunks.fill(0);
+    }
+    const TileTransferSlot slotCount = gAppState.transfers.count;
+    for (TileTransferSlot i = 0; i < slotCount; ++i) {
+        const TileSlot& slot = gAppState.transfers.uploads[i];
+        if (slot.state != TileSlotState::Gpu || !slot.copyQueue || slot.cell == kTileAtlasCellInvalid) {
+            continue;
+        }
+        if (TileAtlasCellIsSelection(slot.cell)) {
+            const SelectionPage page = SelectionCellPage(slot.cell);
+            const SelectionAtlas atlas = SelectionPageAtlas(page);
+            const SelectionPage slice = SelectionPageSlice(page);
+            state.selPoolCopyBusy[atlas][slice / kSelectionChunkBits] |=
+                std::uint64_t{1} << (slice % kSelectionChunkBits);
+        } else {
+            const TileAtlasPage page = TileAtlasCellPage(slot.cell);
+            state.tilePoolCopyBusy[TileAtlasPageAtlas(page)] |= std::uint64_t{1} << TileAtlasPageSlice(page);
+        }
+    }
+}
+
+void TileUploadsCopyBusyClear() noexcept {
+    gGraphicsState.tilePoolCopyBusy.fill(0);
+    for (auto& chunks : gGraphicsState.selPoolCopyBusy) {
+        chunks.fill(0);
+    }
+}
+
+// Every created color and selection atlas, skipping slices currently being written on the async COPY queue.
 void TilePoolsTransition(D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) noexcept {
-    std::array<D3D12_RESOURCE_BARRIER, std::size_t{kTileAtlasMax} + kSelectionAtlasMax> barriers{};
-    UINT count = 0;
-    for (ID3D12Resource* pool : gGraphicsState.tilePools) {
-        if (pool) {
-            barriers[count++] = CD3DX12_RESOURCE_BARRIER::Transition(pool, before, after);
+    GraphicsState& state = gGraphicsState;
+    auto& barriers = state.tilePoolBarriers;
+    barriers.clear();
+    for (std::size_t a = 0; a < state.tilePools.size(); ++a) {
+        ID3D12Resource* pool = state.tilePools[a];
+        if (!pool) {
+            continue;
+        }
+        const std::uint64_t busy = state.tilePoolCopyBusy[a];
+        if (busy == 0) {
+            barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(pool, before, after));
+            continue;
+        }
+        for (UINT slice = 0; slice < kTileAtlasPages; ++slice) {
+            if ((busy & (std::uint64_t{1} << slice)) != 0) {
+                continue;
+            }
+            for (UINT mip = 0; mip < kTileMipMax; ++mip) {
+                const UINT sub = D3D12CalcSubresource(mip, slice, 0, kTileMipMax, kTileAtlasPages);
+                barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(pool, before, after, sub));
+            }
         }
     }
-    for (ID3D12Resource* pool : gGraphicsState.selectionPools) {
-        if (pool) {
-            barriers[count++] = CD3DX12_RESOURCE_BARRIER::Transition(pool, before, after);
+    for (std::size_t a = 0; a < state.selectionPools.size(); ++a) {
+        ID3D12Resource* pool = state.selectionPools[a];
+        if (!pool) {
+            continue;
+        }
+        const auto& busyChunks = state.selPoolCopyBusy[a];
+        const bool anyBusy = (busyChunks[0] | busyChunks[1] | busyChunks[2] | busyChunks[3]) != 0;
+        if (!anyBusy) {
+            barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(pool, before, after));
+            continue;
+        }
+        for (UINT c = 0; c < kSelectionAtlasChunks; ++c) {
+            std::uint64_t freeMask = ~busyChunks[c];
+            while (freeMask != 0) {
+                const auto bit = static_cast<UINT>(std::countr_zero(freeMask));
+                freeMask &= freeMask - 1;
+                const UINT slice = (c * kSelectionChunkBits) + bit;
+                barriers.push_back(CD3DX12_RESOURCE_BARRIER::Transition(pool, before, after, slice));
+            }
         }
     }
-    if (count > 0) {
-        gGraphicsState.list->ResourceBarrier(count, barriers.data());
+    if (!barriers.empty()) {
+        state.list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
     }
 }
 
@@ -1232,13 +1298,17 @@ void TileCopyFromCell(TileAtlasCell cell, ID3D12Resource* buffer, std::size_t of
     gGraphicsState.list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
 }
 
-// Runs pending tile uploads on the dedicated COPY queue (implicit COMMON -> COPY_DEST promotion & decay back to
-// COMMON). Syncs with the DIRECT queue on the GPU via copyFence so DIRECT waits only when uploads were submitted.
+// Runs pending full-slice tile uploads (mip-0 color and selection tiles) asynchronously on the dedicated COPY queue
+// (implicit COMMON -> COPY_DEST promotion & decay back to COMMON). DIRECT never waits on copyFence: tiles stay
+// unloaded until copyFence completes, and TilePoolsTransition skips busy slices so DIRECT renders in parallel.
 void SubmitTileUploadsCopy(UINT frame) noexcept {
     GraphicsState& state = gGraphicsState;
     auto& slots = gAppState.transfers.uploads;
-    if (!state.copyQueue
-        || std::ranges::none_of(slots, [](const TileSlot& slot) { return slot.state == TileSlotState::Record; })) {
+    const auto isAsyncFullSlice = [](const TileSlot& slot) noexcept {
+        return slot.state == TileSlotState::Record
+            && (TileAtlasCellIsSelection(slot.cell) || TileAtlasCellLevel(slot.cell) == 0);
+    };
+    if (!state.copyQueue || std::ranges::none_of(slots, isAsyncFullSlice)) {
         return;
     }
     ZoneScopedN("SubmitTileUploadsCopy");
@@ -1250,23 +1320,24 @@ void SubmitTileUploadsCopy(UINT frame) noexcept {
         const TileTransferSlot slotCount = gAppState.transfers.count;
         for (TileTransferSlot i = 0; i < slotCount; ++i) {
             TileSlot& slot = slots[i];
-            if (slot.state != TileSlotState::Record) {
+            if (!isAsyncFullSlice(slot)) {
                 continue;
             }
             TileCopyToCell(state.tileUploads, std::size_t{i} * kTileSlotBytes, slot.cell, state.copyList);
             slot.state = TileSlotState::Gpu;
-            slot.fence = state.fenceValue + 1;
+            slot.fence = state.copyFenceValue + 1;
+            slot.copyQueue = true;
         }
     }
     state.copyList->Close();
     if (state.fenceValue > 0) {
+        // Ensure any previous DIRECT frame that may have read an evicted slice finishes before COPY overwrites it.
         state.copyQueue->Wait(state.fence, state.fenceValue);
     }
     ID3D12CommandList* lists[] = {state.copyList};
     state.copyQueue->ExecuteCommandLists(1, lists);
     state.copyQueue->Signal(state.copyFence, ++state.copyFenceValue);
     state.copyAllocatorFences[frame] = state.copyFenceValue;
-    state.queue->Wait(state.copyFence, state.copyFenceValue);
 }
 
 // The slots' copies signal with the submit that records them; nothing signals in between.
@@ -1288,6 +1359,7 @@ void RecordTileUploads() noexcept {
         TileCopyToCell(state.tileUploads, std::size_t{i} * kTileSlotBytes, slot.cell);
         slot.state = TileSlotState::Gpu;
         slot.fence = state.fenceValue + 1;
+        slot.copyQueue = false;
     }
     TilePoolsTransition(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 }
@@ -1555,8 +1627,9 @@ void RecordTileDownloads() noexcept {
     GraphicsState& state = gGraphicsState;
 
     const UINT frame = state.allocatorIndex;
-    // Kick off pending tile uploads on the dedicated COPY engine immediately.
+    // Kick off pending full-slice tile uploads asynchronously on the dedicated COPY engine.
     SubmitTileUploadsCopy(frame);
+    TileUploadsCopyBusyRefresh();
 
     WaitForFence(state.allocatorFences[frame]);
     state.allocators[frame]->Reset();
@@ -1718,6 +1791,7 @@ void RecordTileDownloads() noexcept {
             }
             state.list->ResourceBarrier(count, toPresent.data());
             TilePoolsTransition(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+            TileUploadsCopyBusyClear();
         }
         state.list->Close();
     }
@@ -2671,6 +2745,11 @@ std::byte* GraphicsTileDownloadMemory(TileTransferSlot slot) noexcept {
 
 std::uint64_t GraphicsCompletedFence() noexcept {
     return gGraphicsState.fence->GetCompletedValue();
+}
+
+std::uint64_t GraphicsCopyCompletedFence() noexcept {
+    return gGraphicsState.copyFence ? gGraphicsState.copyFence->GetCompletedValue()
+                                    : gGraphicsState.fence->GetCompletedValue();
 }
 
 void GraphicsBrushCompile(std::uint32_t brush, std::string hlsl) noexcept {

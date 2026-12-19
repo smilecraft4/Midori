@@ -106,6 +106,8 @@ constexpr SelectionPage kSelectionAtlasDebugRows =
 [[nodiscard]] std::byte* GraphicsTileDownloadMemory(TileTransferSlot slot) noexcept;
 // The GPU is done with everything recorded before a fence value up to this one.
 [[nodiscard]] std::uint64_t GraphicsCompletedFence() noexcept;
+// The async COPY queue is done with tile uploads up to this fence value (falls back to DIRECT fence if no COPY queue).
+[[nodiscard]] std::uint64_t GraphicsCopyCompletedFence() noexcept;
 
 // Waits for the GPU. A TileBytes stride per cell, each tile TileLevelBytes of its level, both in the atlas's RGBA8.
 // First records pending new tiles, uploads, the stroke and level builds so far.

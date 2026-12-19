@@ -197,6 +197,7 @@ struct TileSlot {
     TileAtlasCell cell;
     Canvas canvas;
     TileSlotState state;
+    bool copyQueue; // true: `fence` is on copyFence (async COPY engine); false: on DIRECT `fence`
 };
 
 struct TileTransfersState {

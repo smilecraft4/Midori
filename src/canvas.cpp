@@ -741,14 +741,17 @@ void TileJobsFinish() noexcept {
     }
 }
 
-// Uploads are done once the GPU passes their fence; downloads then go to the writer.
+// Uploads become Loaded once their GPU fence (COPY or DIRECT) passes; downloads then go to the writer.
 void TileSlotsAdvance() noexcept {
     ZoneScopedN("TileSlotsAdvance");
     TileTransfersState& transfers = gAppState.transfers;
     const std::uint64_t completed = GraphicsCompletedFence();
+    const std::uint64_t copyCompleted = GraphicsCopyCompletedFence();
     for (TileSlot& slot : transfers.uploads) {
-        if (slot.state == TileSlotState::Gpu && slot.fence <= completed) {
+        const std::uint64_t doneFence = slot.copyQueue ? copyCompleted : completed;
+        if (slot.state == TileSlotState::Gpu && slot.fence <= doneFence) {
             if (TileState* tile = TileFind(slot.canvas, slot.key)) {
+                tile->flags |= TileFlags::Loaded | TileFlags::Editable;
                 tile->transfer &= ~TileTransfer::Load;
                 TileAtlasCellSyncPinned(*tile);
             }
@@ -825,7 +828,8 @@ void TileUploadsPlace() noexcept {
             continue;
         }
         tile->cell = cell;
-        tile->flags |= TileFlags::Loaded | TileFlags::Editable;
+        // Deferred residency: keep tile !Loaded until TileSlotsAdvance observes the async COPY (or DIRECT) fence
+        // complete, so DIRECT renders in parallel with COPY without ever sampling an in-flight upload slice.
         TileAtlasCellSyncPinned(*tile);
         if (tile->visibleFrame == gAppState.frame) {
             TileAtlasCellMarkVisible(cell);
@@ -1995,7 +1999,7 @@ Result<void> CanvasTilesGet(const CanvasState& canvas, std::span<const TileKey> 
             continue;
         }
         const TileState& tile = canvas.tiles[found->second];
-        if (tile.cell != kTileAtlasCellInvalid) {
+        if (tile.cell != kTileAtlasCellInvalid && HasAnyFlag(tile.flags, TileFlags::Loaded)) {
             cells.push_back(tile.cell);
             downloaded.push_back(i);
         } else if (HasAnyFlag(tile.flags, TileFlags::CachedDisk)) {

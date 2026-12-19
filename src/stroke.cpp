@@ -228,7 +228,7 @@ void TileTouch(StrokeState& stroke, Layer layer, TileGridPos gridPos, std::uint1
         // A tile not streamed in yet waits, see StrokeUpdate: the GPU recomputes every dab since firstDab
         // from its backup, so it joins late without losing any.
         TileState& tileState = canvas.tiles[found->second];
-        if (tileState.cell != kTileAtlasCellInvalid) {
+        if (tileState.cell != kTileAtlasCellInvalid && (created || HasAnyFlag(tileState.flags, TileFlags::Loaded))) {
             // A dab can reach past the view; taking the backup cell must not evict the tile itself.
             tileState.visibleFrame = gAppState.frame;
             TileAtlasCellMarkVisible(tileState.cell);
@@ -1376,7 +1376,7 @@ void StrokeUpdate() noexcept {
         // Wanted every update, so streaming loads it.
         tileState.visibleFrame = gAppState.frame;
         TileAtlasCellMarkVisible(tileState.cell);
-        if (tileState.cell != kTileAtlasCellInvalid) {
+        if (tileState.cell != kTileAtlasCellInvalid && HasAnyFlag(tileState.flags, TileFlags::Loaded)) {
             StrokeTileAttach(canvas, tile, tileState, false);
         } else {
             waiting = true;
