@@ -82,12 +82,17 @@ struct GraphicsState {
     std::array<Win32SwapChain, kWindowMax> windows;
     std::array<ID3D12CommandAllocator*, kGraphicsFramesInFlight> allocators;
     std::array<std::uint64_t, kGraphicsFramesInFlight> allocatorFences; // fence value of each allocator's last use
+    std::array<ID3D12CommandAllocator*, kGraphicsFramesInFlight> copyAllocators;
+    std::array<std::uint64_t, kGraphicsFramesInFlight> copyAllocatorFences;
     IDXGIFactory7* factory;
     IDXGIAdapter3* adapter; // the device's, for its memory; null when not found
     ID3D12Device* device;
     ID3D12CommandQueue* queue;
     ID3D12GraphicsCommandList* list; // closed between submits
     ID3D12Fence* fence;
+    ID3D12CommandQueue* copyQueue; // dedicated COPY engine for async tile uploads
+    ID3D12GraphicsCommandList* copyList;
+    ID3D12Fence* copyFence;
     ID3D12DescriptorHeap* rtvs;
     ID3D12RootSignature* tileRootSignature;      // embedded in tile.vs.hlsl
     ID3D12PipelineState* tilePipeline;
@@ -133,8 +138,10 @@ struct GraphicsState {
     std::byte* tileUploadsMapped;
     std::byte* tileDownloadsMapped;
     IDCompositionDesktopDevice* composition;
-    TracyD3D12Ctx gpuProfiler; // timestamp queries on `queue`, collected after each submit
-    std::uint64_t fenceValue;  // last value signaled on `queue`
+    TracyD3D12Ctx gpuProfiler;  // timestamp queries on `queue`, collected after each submit
+    TracyD3D12Ctx copyProfiler; // timestamp queries on `copyQueue`, collected after each submit
+    std::uint64_t fenceValue;   // last value signaled on `queue`
+    std::uint64_t copyFenceValue; // last value signaled on `copyQueue`
     std::uint64_t strokeBrushRetiredFence;
     UINT rtvIncrement;
     UINT viewIncrement;

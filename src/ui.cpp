@@ -2450,13 +2450,15 @@ void StatisticsWindow(Window window) noexcept {
         }
         row("Selection atlases", "%d of %d (%d / %d tiles)", static_cast<int>(selAtlas.count),
             static_cast<int>(selAtlas.limit), selPages, static_cast<int>(selAtlas.count) * kSelectionAtlasPages);
+        const CanvasCacheStats cacheStats = CanvasCacheStatsGet();
         if (app.gpuVramMb > 0) {
-            row("Tile cache budget", "VRAM %u / %u MiB, RAM %u MiB, Disk %u MiB", app.vramBudgetMb, app.gpuVramMb,
-                app.ramCacheBudgetMb, app.diskCacheBudgetMb);
-        } else {
-            row("Tile cache budget", "VRAM %u MiB, RAM %u MiB, Disk %u MiB", app.vramBudgetMb, app.ramCacheBudgetMb,
+            row("Tile cache budget", "VRAM %u / %u MiB, Disk (QOI) %u MiB", app.vramBudgetMb, app.gpuVramMb,
                 app.diskCacheBudgetMb);
+        } else {
+            row("Tile cache budget", "VRAM %u MiB, Disk (QOI) %u MiB", app.vramBudgetMb, app.diskCacheBudgetMb);
         }
+        row("Disk cache (QOI)", "%.1f / %u MiB (file %.1f MiB)", mib(cacheStats.qoiBytes), app.diskCacheBudgetMb,
+            mib(cacheStats.diskBytes));
         const HistoryPoolState& pool = app.historyPool;
         const auto slotsUsed = static_cast<std::uint32_t>(kHistorySlotsMax - pool.freeSlots.size());
         row("History slots", "%u of %u (%.1f MiB)", slotsUsed, kHistorySlotsMax,
@@ -2499,7 +2501,7 @@ void StatisticsWindow(Window window) noexcept {
         row("Tiles", "%d (by level %d, %d, %d, %d)", static_cast<int>(canvas.tiles.size()), levels[0], levels[1],
             levels[2], levels[3]);
         row("Loaded", "%d, %d in transfer, %d evictable", loaded, moving, evictable);
-        row("Modified", "%d, %d in the disk cache, %d saved", modified, cachedDisk, saved);
+        row("Modified", "%d, %d in cache, %d saved", modified, cachedDisk, saved);
         row("Composites", "%d, %d dirty", composite, dirty);
         row("Queues", "%d creates, %d mip builds, %d composites", static_cast<int>(canvas.creates.size()),
             static_cast<int>(canvas.mipBuilds.size()), static_cast<int>(canvas.composites.size()));
@@ -2705,7 +2707,7 @@ void TileAtlasWindow(Window window) noexcept {
                 std::ranges::count_if(slots, [](const TileSlot& slot) { return slot.state != TileSlotState::Free; }));
         };
         ImGui::Text("%d uploads, %d downloads in flight of %d", busy(gAppState.transfers.uploads),
-                    busy(gAppState.transfers.downloads), static_cast<int>(kTileTransferSlots));
+                    busy(gAppState.transfers.downloads), static_cast<int>(gAppState.transfers.count));
         int& atlas = gUiState.tileAtlasIndex[window];
         ImGui::SliderInt("Atlas###atlas", &atlas, 0, atlasCount - 1, "%d", ImGuiSliderFlags_AlwaysClamp);
         atlas = std::clamp(atlas, 0, atlasCount - 1);
@@ -3068,15 +3070,13 @@ bool MemoryTierBar(const char* id, std::span<MemoryTier> tiers, const char* over
     }
     ImGui::PushID(id);
     const float availW = std::max(ImGui::GetContentRegionAvail().x, 180.0f);
-    constexpr float kMarkerH = 14.0f;
-    constexpr float kBarH = 38.0f;
-    constexpr float kLabelH = 15.0f;
+    constexpr float kBarH = 42.0f;
     constexpr float kEvictW = 46.0f;
     constexpr float kMinSegW = 38.0f;
     constexpr float kDividerHitW = 10.0f;
 
     const ImVec2 origin = ImGui::GetCursorScreenPos();
-    const ImVec2 barMin(origin.x, origin.y + kMarkerH);
+    const ImVec2 barMin = origin;
     const ImVec2 barMax(origin.x + availW, barMin.y + kBarH);
     const float tiersW = std::max(availW - kEvictW, kMinSegW * static_cast<float>(tiers.size()));
 
@@ -3164,10 +3164,21 @@ bool MemoryTierBar(const char* id, std::span<MemoryTier> tiers, const char* over
         const ImU32 fill = disabled ? IM_COL32(42, 42, 46, 255) : tiers[i].color;
         draw->AddRectFilled(p0, p1, fill);
 
-        // Subtle brighter usage fill inside each tier.
-        if (!disabled && tiers[i].usedMb > 0.0f) {
-            const float frac = std::clamp(tiers[i].usedMb / static_cast<float>(*tiers[i].valueMb), 0.0f, 1.0f);
-            draw->AddRectFilled(p0, ImVec2(p0.x + ((p1.x - p0.x) * frac), p1.y), IM_COL32(255, 255, 255, 24));
+        // Per-tier usage progress bar pinned along the bottom of the segment.
+        if (!disabled) {
+            constexpr float kProgH = 4.0f;
+            const float padX = 2.0f;
+            const float trackX0 = p0.x + padX;
+            const float trackX1 = std::max(trackX0, p1.x - padX);
+            const float trackY1 = p1.y - 2.0f;
+            const float trackY0 = trackY1 - kProgH;
+            draw->AddRectFilled(ImVec2(trackX0, trackY0), ImVec2(trackX1, trackY1), IM_COL32(0, 0, 0, 90));
+            if (tiers[i].usedMb > 0.0f) {
+                const float frac = std::clamp(tiers[i].usedMb / static_cast<float>(*tiers[i].valueMb), 0.0f, 1.0f);
+                const float fillW = std::max((trackX1 - trackX0) * frac, 2.0f);
+                draw->AddRectFilled(ImVec2(trackX0, trackY0), ImVec2(std::min(trackX0 + fillW, trackX1), trackY1),
+                                    IM_COL32(58, 178, 232, 255));
+            }
         }
 
         draw->PushClipRect(ImVec2(p0.x + 3.0f, p0.y + 2.0f), ImVec2(p1.x - 3.0f, p1.y - 2.0f), true);
@@ -3205,48 +3216,9 @@ bool MemoryTierBar(const char* id, std::span<MemoryTier> tiers, const char* over
                       hot ? IM_COL32(120, 200, 255, 255) : IM_COL32(20, 20, 24, 255), hot ? 2.0f : 1.0f);
     }
 
-    // Live usage marker (Unity-style cyan badge + vertical hairline + label underneath).
-    float totalUsedMb = 0.0f;
-    float markerX = barMin.x;
-    bool placed = false;
-    for (std::size_t i = 0; i < n; ++i) {
-        totalUsedMb += tiers[i].usedMb;
-    }
-    float rem = totalUsedMb;
-    for (std::size_t i = 0; i < n; ++i) {
-        const float cap = static_cast<float>(*tiers[i].valueMb);
-        if (cap <= 0.0f) {
-            continue;
-        }
-        if (rem <= cap) {
-            markerX = xEdge[i] + ((xEdge[i + 1] - xEdge[i]) * (rem / cap));
-            placed = true;
-            break;
-        }
-        rem -= cap;
-    }
-    if (!placed) {
-        markerX = xEdge[n];
-    }
-    markerX = std::clamp(markerX, barMin.x + 1.0f, barMax.x - 1.0f);
-
-    draw->AddLine(ImVec2(markerX, barMin.y), ImVec2(markerX, barMax.y + 2.0f), IM_COL32(18, 22, 26, 230), 1.5f);
-    // Small cyan badge above the hairline.
-    draw->AddRectFilled(ImVec2(markerX - 6.0f, origin.y + 1.0f), ImVec2(markerX + 6.0f, origin.y + 10.0f),
-                        IM_COL32(105, 210, 250, 255), 2.0f);
-    draw->AddTriangleFilled(ImVec2(markerX - 3.5f, origin.y + 10.0f), ImVec2(markerX + 3.5f, origin.y + 10.0f),
-                            ImVec2(markerX, origin.y + kMarkerH), IM_COL32(105, 210, 250, 255));
-
-    std::array<char, 32> usedBuf{};
-    FormatMemoryMb(usedBuf, totalUsedMb > 0.5f ? totalUsedMb : 0.0f);
-    const char* usedText = totalUsedMb > 0.5f ? usedBuf.data() : "0 MB";
-    const ImVec2 textSz = ImGui::CalcTextSize(usedText);
-    const float labelX = std::clamp(markerX - (textSz.x * 0.5f), barMin.x, barMax.x - textSz.x);
-    draw->AddText(ImVec2(labelX, barMax.y + 2.0f), IM_COL32(195, 205, 215, 255), usedText);
-
     // Reserve full widget bounds so ImGui layout advances cleanly.
     ImGui::SetCursorScreenPos(origin);
-    ImGui::Dummy(ImVec2(availW, kMarkerH + kBarH + kLabelH));
+    ImGui::Dummy(ImVec2(availW, kBarH));
 
     // Detailed tooltip when hovering the bar or dragging a divider.
     if (hoveredTier >= 0 || activeDivider >= 0) {
@@ -3313,13 +3285,11 @@ void SettingsWindow(Window window) noexcept {
     const std::uint32_t vramMaxMb = gAppState.gpuVramMb >= kVramBudgetMinMb
                                       ? std::min<std::uint32_t>(kVramBudgetMaxMb, gAppState.gpuVramMb)
                                       : kVramBudgetMaxMb;
-    const std::uint32_t ramMaxMb = gAppState.systemRamMb >= 512u
-                                     ? std::min<std::uint32_t>(kRamCacheBudgetMaxMb, gAppState.systemRamMb)
-                                     : kRamCacheBudgetMaxMb;
     const float vramUsedMb = (static_cast<float>(gAppState.atlas.count) * (64.0f / 3.0f))
                            + (static_cast<float>(gAppState.selectionAtlas.count) * 16.0f);
-    const float diskUsedMb = static_cast<float>(CanvasCacheDiskBytes()) / (1024.0f * 1024.0f);
-    std::array<MemoryTier, 3> tileTiers = {
+    const CanvasCacheStats cacheStats = CanvasCacheStatsGet();
+    const float qoiUsedMb = static_cast<float>(cacheStats.qoiBytes) / (1024.0f * 1024.0f);
+    std::array<MemoryTier, 2> tileTiers = {
         MemoryTier{
             .name = "VRAM",
             .valueMb = &gAppState.vramBudgetMb,
@@ -3330,27 +3300,25 @@ void SettingsWindow(Window window) noexcept {
             .color = IM_COL32(95, 128, 28, 255),
         },
         MemoryTier{
-            .name = "RAM",
-            .valueMb = &gAppState.ramCacheBudgetMb,
-            .minMb = kRamCacheBudgetMinMb,
-            .maxMb = ramMaxMb,
-            .stepMb = 64u,
-            .usedMb = 0.0f,
-            .color = IM_COL32(48, 66, 86, 255),
-        },
-        MemoryTier{
-            .name = "Disk",
+            .name = "Disk (QOI)",
             .valueMb = &gAppState.diskCacheBudgetMb,
             .minMb = kDiskCacheBudgetMinMb,
             .maxMb = kDiskCacheBudgetMaxMb,
             .stepMb = 128u,
-            .usedMb = diskUsedMb,
+            .usedMb = qoiUsedMb,
             .color = IM_COL32(36, 78, 92, 255),
         },
     };
     if (MemoryTierBar("TileCacheBudget", tileTiers, "Evict", TextGet(Text::VramBudgetTip))) {
         AppVramBudgetApply();
     }
+    int transferSlots = static_cast<int>(gAppState.tileTransferSlots);
+    if (ImGui::SliderInt(TextLabel(Text::TileTransferSlots), &transferSlots,
+                         static_cast<int>(kTileTransferSlotsMin), static_cast<int>(kTileTransferSlotsMax), "%d",
+                         ImGuiSliderFlags_AlwaysClamp)) {
+        gAppState.tileTransferSlots = static_cast<TileTransferSlot>(transferSlots);
+    }
+    ImGui::SetItemTooltip("%s", TextGet(Text::TileTransferSlotsTip));
     // In percent, as the view panel shows the zoom.
     constexpr ImGuiSliderFlags kZoomFlags = ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp;
     float zoomDefault = gAppState.zoomDefault * 100.0f;

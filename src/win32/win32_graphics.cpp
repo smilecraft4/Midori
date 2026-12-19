@@ -291,9 +291,17 @@ void WaitForFence(std::uint64_t value) noexcept {
     }
 }
 
+void WaitForCopyFence(std::uint64_t value) noexcept {
+    if (gGraphicsState.copyFence && gGraphicsState.copyFence->GetCompletedValue() < value) {
+        ZoneScopedN("GraphicsWaitForCopyFence");
+        gGraphicsState.copyFence->SetEventOnCompletion(value, nullptr);
+    }
+}
+
 void WaitIdle() noexcept {
     ZoneScopedN("WaitIdle");
     WaitForFence(gGraphicsState.fenceValue);
+    WaitForCopyFence(gGraphicsState.copyFenceValue);
 }
 
 [[nodiscard]] Result<void> AcquireBuffers(Window window) noexcept {
@@ -425,12 +433,10 @@ TilePoolPrefetchState gTilePoolPrefetch{};
     ID3D12Resource* resource = nullptr;
     // Skip the driver's synchronous 22 MB VRAM zero-fill when supported; every cell is overwritten before being read.
     HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &desc,
-                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
-                                                 IID_PPV_ARGS(&resource));
+                                                 D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resource));
     if (FAILED(hr)) {
         hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
-                                             IID_PPV_ARGS(&resource));
+                                             D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resource));
     }
     if (FAILED(hr)) {
         LogHresult("ID3D12Device::CreateCommittedResource", hr);
@@ -492,12 +498,10 @@ SelectionPoolPrefetchState gSelectionPoolPrefetch{};
                                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     ID3D12Resource* resource = nullptr;
     HRESULT hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_CREATE_NOT_ZEROED, &desc,
-                                                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
-                                                 IID_PPV_ARGS(&resource));
+                                                 D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resource));
     if (FAILED(hr)) {
         hr = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
-                                             IID_PPV_ARGS(&resource));
+                                             D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&resource));
     }
     if (FAILED(hr)) {
         LogHresult("ID3D12Device::CreateCommittedResource(selection)", hr);
@@ -998,7 +1002,6 @@ void RecordStroke() noexcept {
                       && !SelectionEmpty(strokeCanvas.selectionBounds);
     std::vector<bool> held(stroke.tiles.size());
     bool painted = false;
-    std::int64_t dispatchedTiles = 0;
     if (stroke.shape == StrokeShape::Transform) {
         painted = RecordTransform(held, frameDabs);
     } else if (stroke.shape == StrokeShape::ColorAdjust) {
@@ -1025,7 +1028,6 @@ void RecordStroke() noexcept {
                 }
             }
             painted = true;
-            ++dispatchedTiles;
             // Relative like the dabs.
             const TileGridPos gridPos = TileKeyGridPos(tile.key);
             const bool isSel = TileAtlasCellIsSelection(tile.cell);
@@ -1041,17 +1043,6 @@ void RecordStroke() noexcept {
             StrokeDispatch(constants, tile.dirtyMaxX - tile.dirtyMinX, tile.dirtyMaxY - tile.dirtyMinY);
         }
     }
-    if (stroke.shape == StrokeShape::Transform || stroke.shape == StrokeShape::ColorAdjust) {
-        for (std::size_t i = 0; i < stroke.tiles.size(); ++i) {
-            const StrokeTile& tile = stroke.tiles[i];
-            if (tile.backupCell != kTileAtlasCellInvalid && tile.dirtyMinX < tile.dirtyMaxX && !held[i]) {
-                ++dispatchedTiles;
-            }
-        }
-    }
-    TracyPlot("Stroke Dirty Tiles", dispatchedTiles);
-    TracyPlot("Stroke Dabs", static_cast<std::int64_t>(stroke.dabs.size()));
-
     // The stroke's loaded level 1-3 tiles follow its dirty texels, widened to whole 2^k blocks so each texel averages a
     // full box of level 0, as a whole build would; missing or loading ones are built after the stroke. After every
     // stroke dispatch: one barrier for all.
@@ -1225,12 +1216,13 @@ void ListExecuteAndWait() noexcept {
     };
 }
 
-void TileCopyToCell(ID3D12Resource* buffer, std::size_t offset, TileAtlasCell cell) noexcept {
+void TileCopyToCell(ID3D12Resource* buffer, std::size_t offset, TileAtlasCell cell,
+                    ID3D12GraphicsCommandList* cmdList = nullptr) noexcept {
     const CD3DX12_TEXTURE_COPY_LOCATION dst = TilePoolLocation(cell);
     const CD3DX12_TEXTURE_COPY_LOCATION src(buffer, TileBufferFootprint(offset, cell));
     const UINT x = TileAtlasCellIsSelection(cell) ? 0u : TileAtlasCellX(cell);
     const UINT y = TileAtlasCellIsSelection(cell) ? 0u : TileAtlasCellY(cell);
-    gGraphicsState.list->CopyTextureRegion(&dst, x, y, 0, &src, nullptr);
+    (cmdList ? cmdList : gGraphicsState.list)->CopyTextureRegion(&dst, x, y, 0, &src, nullptr);
 }
 
 void TileCopyFromCell(TileAtlasCell cell, ID3D12Resource* buffer, std::size_t offset) noexcept {
@@ -1238,6 +1230,43 @@ void TileCopyFromCell(TileAtlasCell cell, ID3D12Resource* buffer, std::size_t of
     const CD3DX12_TEXTURE_COPY_LOCATION src = TilePoolLocation(cell);
     const D3D12_BOX box = TileCellBox(cell);
     gGraphicsState.list->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+}
+
+// Runs pending tile uploads on the dedicated COPY queue (implicit COMMON -> COPY_DEST promotion & decay back to
+// COMMON). Syncs with the DIRECT queue on the GPU via copyFence so DIRECT waits only when uploads were submitted.
+void SubmitTileUploadsCopy(UINT frame) noexcept {
+    GraphicsState& state = gGraphicsState;
+    auto& slots = gAppState.transfers.uploads;
+    if (!state.copyQueue
+        || std::ranges::none_of(slots, [](const TileSlot& slot) { return slot.state == TileSlotState::Record; })) {
+        return;
+    }
+    ZoneScopedN("SubmitTileUploadsCopy");
+    WaitForCopyFence(state.copyAllocatorFences[frame]);
+    state.copyAllocators[frame]->Reset();
+    state.copyList->Reset(state.copyAllocators[frame], nullptr);
+    {
+        TracyD3D12NamedZone(state.copyProfiler, copyUploadsZone, state.copyList, "GpuTileUploadsCopy", true);
+        const TileTransferSlot slotCount = gAppState.transfers.count;
+        for (TileTransferSlot i = 0; i < slotCount; ++i) {
+            TileSlot& slot = slots[i];
+            if (slot.state != TileSlotState::Record) {
+                continue;
+            }
+            TileCopyToCell(state.tileUploads, std::size_t{i} * kTileSlotBytes, slot.cell, state.copyList);
+            slot.state = TileSlotState::Gpu;
+            slot.fence = state.fenceValue + 1;
+        }
+    }
+    state.copyList->Close();
+    if (state.fenceValue > 0) {
+        state.copyQueue->Wait(state.fence, state.fenceValue);
+    }
+    ID3D12CommandList* lists[] = {state.copyList};
+    state.copyQueue->ExecuteCommandLists(1, lists);
+    state.copyQueue->Signal(state.copyFence, ++state.copyFenceValue);
+    state.copyAllocatorFences[frame] = state.copyFenceValue;
+    state.queue->Wait(state.copyFence, state.copyFenceValue);
 }
 
 // The slots' copies signal with the submit that records them; nothing signals in between.
@@ -1250,7 +1279,8 @@ void RecordTileUploads() noexcept {
     ZoneScopedN("RecordTileUploads");
     TracyD3D12NamedZone(state.gpuProfiler, gpuUploadsZone, state.list, "GpuTileUploads", true);
     TilePoolsTransition(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-    for (TileTransferSlot i = 0; i < kTileTransferSlots; ++i) {
+    const TileTransferSlot slotCount = gAppState.transfers.count;
+    for (TileTransferSlot i = 0; i < slotCount; ++i) {
         TileSlot& slot = slots[i];
         if (slot.state != TileSlotState::Record) {
             continue;
@@ -1503,7 +1533,8 @@ void RecordTileDownloads() noexcept {
     ZoneScopedN("RecordTileDownloads");
     TracyD3D12NamedZone(state.gpuProfiler, gpuDownloadsZone, state.list, "GpuTileDownloads", true);
     TilePoolsTransition(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    for (TileTransferSlot i = 0; i < kTileTransferSlots; ++i) {
+    const TileTransferSlot slotCount = gAppState.transfers.count;
+    for (TileTransferSlot i = 0; i < slotCount; ++i) {
         TileSlot& slot = slots[i];
         if (slot.state != TileSlotState::Record) {
             continue;
@@ -1524,6 +1555,9 @@ void RecordTileDownloads() noexcept {
     GraphicsState& state = gGraphicsState;
 
     const UINT frame = state.allocatorIndex;
+    // Kick off pending tile uploads on the dedicated COPY engine immediately.
+    SubmitTileUploadsCopy(frame);
+
     WaitForFence(state.allocatorFences[frame]);
     state.allocators[frame]->Reset();
 
@@ -1534,6 +1568,7 @@ void RecordTileDownloads() noexcept {
         state.list->SetDescriptorHeaps(1, &state.views);
         {
             TracyD3D12NamedZone(state.gpuProfiler, gpuComputeZone, state.list, "GpuCompute", true);
+            TilePoolsTransition(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             RecordHistory();
             RecordTileCreates();
             RecordTileUploads();
@@ -1682,6 +1717,7 @@ void RecordTileDownloads() noexcept {
                 }
             }
             state.list->ResourceBarrier(count, toPresent.data());
+            TilePoolsTransition(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         }
         state.list->Close();
     }
@@ -1716,6 +1752,9 @@ void RecordTileDownloads() noexcept {
         // Reads back the timestamps of earlier frames the GPU has finished; never waits.
         ZoneScopedN("GpuProfilerCollect");
         TracyD3D12Collect(state.gpuProfiler);
+        if (state.copyProfiler) {
+            TracyD3D12Collect(state.copyProfiler);
+        }
     }
     return result;
 }
@@ -1875,6 +1914,38 @@ Result<void> GraphicsInit(GraphicsInitInfo initInfo) noexcept {
         return fail("ID3D12Device::CreateFence", hr);
     }
 
+    // Dedicated COPY queue for async tile uploads.
+    const D3D12_COMMAND_QUEUE_DESC copyQueueDesc{.Type = D3D12_COMMAND_LIST_TYPE_COPY};
+    if (const HRESULT hr = state.device->CreateCommandQueue(&copyQueueDesc, IID_PPV_ARGS(&state.copyQueue));
+        FAILED(hr)) {
+        return fail("ID3D12Device::CreateCommandQueue(COPY)", hr);
+    }
+    for (ID3D12CommandAllocator*& allocator : state.copyAllocators) {
+        if (const HRESULT hr =
+                state.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(&allocator));
+            FAILED(hr)) {
+            return fail("ID3D12Device::CreateCommandAllocator(COPY)", hr);
+        }
+    }
+    if (const HRESULT hr = state.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, state.copyAllocators[0],
+                                                           nullptr, IID_PPV_ARGS(&state.copyList));
+        FAILED(hr)) {
+        return fail("ID3D12Device::CreateCommandList(COPY)", hr);
+    }
+    state.copyList->Close();
+    if (const HRESULT hr = state.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&state.copyFence));
+        FAILED(hr)) {
+        return fail("ID3D12Device::CreateFence(COPY)", hr);
+    }
+    {
+        ZoneScopedN("TracyD3D12CopyContext");
+        state.copyProfiler = TracyD3D12Context(state.device, state.copyQueue);
+        if (state.copyProfiler) {
+            [[maybe_unused]] constexpr std::string_view kCopyName = "Copy queue";
+            TracyD3D12ContextName(state.copyProfiler, kCopyName.data(), static_cast<std::uint16_t>(kCopyName.size()));
+        }
+    }
+
     const D3D12_DESCRIPTOR_HEAP_DESC rtvDesc{
         .Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
         .NumDescriptors = kWindowMax * kSwapChainBufferCount,
@@ -1999,7 +2070,7 @@ Result<void> GraphicsInit(GraphicsInitInfo initInfo) noexcept {
         upload->Unmap(0, nullptr);
 
         state.list->Reset(state.allocators[0], nullptr);
-        TilePoolsTransition(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        TilePoolsTransition(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
         const CD3DX12_TEXTURE_COPY_LOCATION dst = TilePoolLocation(kTileAtlasCellClear);
         const CD3DX12_TEXTURE_COPY_LOCATION src(upload, footprint);
         state.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
@@ -2009,7 +2080,7 @@ Result<void> GraphicsInit(GraphicsInitInfo initInfo) noexcept {
         const CD3DX12_TEXTURE_COPY_LOCATION selSolidDst = TilePoolLocation(kSelectionCellSolid);
         const CD3DX12_TEXTURE_COPY_LOCATION selSolidSrc(upload, selSolidFootprint);
         state.list->CopyTextureRegion(&selSolidDst, 0, 0, 0, &selSolidSrc, nullptr);
-        TilePoolsTransition(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        TilePoolsTransition(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
         state.list->Close();
         ID3D12CommandList* lists[] = {state.list};
         state.queue->ExecuteCommandLists(1, lists);
@@ -2017,32 +2088,6 @@ Result<void> GraphicsInit(GraphicsInitInfo initInfo) noexcept {
         state.allocatorFences[0] = state.fenceValue;
         WaitIdle();
         upload->Release();
-    }
-
-    {
-        // Mapped for their whole life: an upload heap is write-only for the CPU, a readback heap is read only after
-        // the fence of the copy that wrote it.
-        ZoneScopedN("CreateTileTransferSlots");
-        const auto uploads = TileBufferCreate(D3D12_HEAP_TYPE_UPLOAD, std::size_t{kTileTransferSlots} * kTileSlotBytes);
-        const auto downloads =
-            TileBufferCreate(D3D12_HEAP_TYPE_READBACK, std::size_t{kTileTransferSlots} * kTileSlotBytes);
-        state.tileUploads = uploads.value_or(nullptr);
-        state.tileDownloads = downloads.value_or(nullptr);
-        if (!uploads || !downloads) {
-            GraphicsTerminate();
-            return std::unexpected(Error::GraphicsInitFailed);
-        }
-        void* mapped = nullptr;
-        const D3D12_RANGE noRead{.Begin = 0, .End = 0};
-        if (const HRESULT hr = state.tileUploads->Map(0, &noRead, &mapped); FAILED(hr)) {
-            return fail("ID3D12Resource::Map", hr);
-        }
-        state.tileUploadsMapped = static_cast<std::byte*>(mapped);
-        const D3D12_RANGE all{.Begin = 0, .End = std::size_t{kTileTransferSlots} * kTileSlotBytes};
-        if (const HRESULT hr = state.tileDownloads->Map(0, &all, &mapped); FAILED(hr)) {
-            return fail("ID3D12Resource::Map", hr);
-        }
-        state.tileDownloadsMapped = static_cast<std::byte*>(mapped);
     }
 
     {
@@ -2295,6 +2340,10 @@ void GraphicsTerminate() noexcept {
         ReleaseWindow(slot);
     }
     // Drains its pending queries, so after WaitIdle and before the queue goes.
+    if (state.copyProfiler) {
+        TracyD3D12Destroy(state.copyProfiler);
+        state.copyProfiler = nullptr;
+    }
     if (state.gpuProfiler) {
         TracyD3D12Destroy(state.gpuProfiler);
         state.gpuProfiler = nullptr;
@@ -2360,6 +2409,12 @@ void GraphicsTerminate() noexcept {
     Release(state.tilePipeline);
     Release(state.tileRootSignature);
     Release(state.rtvs);
+    Release(state.copyFence);
+    Release(state.copyList);
+    for (ID3D12CommandAllocator*& allocator : state.copyAllocators) {
+        Release(allocator);
+    }
+    Release(state.copyQueue);
     Release(state.fence);
     Release(state.list);
     for (ID3D12CommandAllocator*& allocator : state.allocators) {
@@ -2570,13 +2625,47 @@ void GraphicsWindowRequestFrame(Window window) noexcept {
     }
 }
 
+Result<void> GraphicsTileTransfersInit(TileTransferSlot slots) noexcept {
+    ZoneScopedN("GraphicsTileTransfersInit");
+    GraphicsState& state = gGraphicsState;
+    const TileTransferSlot count = std::clamp(slots, kTileTransferSlotsMin, kTileTransferSlotsMax);
+    const std::size_t bytes = std::size_t{count} * kTileSlotBytes;
+    const auto uploads = TileBufferCreate(D3D12_HEAP_TYPE_UPLOAD, bytes);
+    const auto downloads = TileBufferCreate(D3D12_HEAP_TYPE_READBACK, bytes);
+    if (!uploads || !downloads) {
+        if (uploads) {
+            (*uploads)->Release();
+        }
+        if (downloads) {
+            (*downloads)->Release();
+        }
+        return std::unexpected(Error::GraphicsInitFailed);
+    }
+    state.tileUploads = *uploads;
+    state.tileDownloads = *downloads;
+    void* mapped = nullptr;
+    const D3D12_RANGE noRead{.Begin = 0, .End = 0};
+    if (const HRESULT hr = state.tileUploads->Map(0, &noRead, &mapped); FAILED(hr)) {
+        LogHresult("ID3D12Resource::Map", hr);
+        return std::unexpected(Error::GraphicsInitFailed);
+    }
+    state.tileUploadsMapped = static_cast<std::byte*>(mapped);
+    const D3D12_RANGE all{.Begin = 0, .End = bytes};
+    if (const HRESULT hr = state.tileDownloads->Map(0, &all, &mapped); FAILED(hr)) {
+        LogHresult("ID3D12Resource::Map", hr);
+        return std::unexpected(Error::GraphicsInitFailed);
+    }
+    state.tileDownloadsMapped = static_cast<std::byte*>(mapped);
+    return {};
+}
+
 std::byte* GraphicsTileUploadMemory(TileTransferSlot slot) noexcept {
-    MIDORI_ASSERT(slot < kTileTransferSlots, "transfer slot {}", slot);
+    MIDORI_ASSERT(slot < gAppState.transfers.count, "transfer slot {}", slot);
     return gGraphicsState.tileUploadsMapped + (std::size_t{slot} * kTileSlotBytes);
 }
 
 std::byte* GraphicsTileDownloadMemory(TileTransferSlot slot) noexcept {
-    MIDORI_ASSERT(slot < kTileTransferSlots, "transfer slot {}", slot);
+    MIDORI_ASSERT(slot < gAppState.transfers.count, "transfer slot {}", slot);
     return gGraphicsState.tileDownloadsMapped + (std::size_t{slot} * kTileSlotBytes);
 }
 
@@ -2891,6 +2980,7 @@ Result<void> GraphicsTilesDownload(std::span<const TileAtlasCell> cells, std::sp
     {
         // GPU zones record timestamp queries into the list, so they must close before it does.
         TracyD3D12NamedZone(state.gpuProfiler, gpuSaveZone, state.list, "GpuTilesDownload", true);
+        TilePoolsTransition(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         RecordHistory();
         RecordTileCreates();
         RecordTileUploads();
@@ -2901,7 +2991,7 @@ Result<void> GraphicsTilesDownload(std::span<const TileAtlasCell> cells, std::sp
         for (std::size_t i = 0; i < cells.size(); ++i) {
             TileCopyFromCell(cells[i], *readback, i * TileBytes(kTilePixelFormat));
         }
-        TilePoolsTransition(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        TilePoolsTransition(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
     }
     ListExecuteAndWait();
 

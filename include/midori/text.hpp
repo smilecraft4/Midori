@@ -271,6 +271,8 @@ enum struct Text : std::uint16_t {
     VramBudgetTip,
     TransparentWindow,
     TransparentWindowTip,
+    TileTransferSlots,
+    TileTransferSlotsTip,
     Smoothing,
     SmoothingTip,
     SmoothingTail,
@@ -622,12 +624,16 @@ constexpr std::array<TextInfo, std::to_underlying(Text::Count_)> kTexts = {{
                 "picks coarser tiles sooner."},
     {.key = "vramBudget", .english = "Tile cache budget"},
     {.key = "vramBudgetTip",
-     .english = "Drag dividers to configure the 3-tier tile cache (VRAM -> RAM -> Disk). Higher VRAM keeps more "
-                "tiles live on the GPU; RAM and Disk hold evicted tiles for fast reload."},
+     .english = "Drag dividers to configure the tile cache (VRAM -> QOI disk cache). Higher VRAM keeps more tiles "
+                "live on the GPU; evicted tiles are QOI-compressed into the memory-mapped disk cache."},
     {.key = "transparentWindow", .english = "Transparent window"},
     {.key = "transparentWindowTip",
      .english = "Blends the canvas background with the desktop through DirectComposition. Leaving it off lowers "
                 "display latency. Requires a restart."},
+    {.key = "tileTransferSlots", .english = "Tile transfer slots"},
+    {.key = "tileTransferSlotsTip",
+     .english = "Concurrent tile upload/download slots (256 KiB each direction). More slots speed up streaming at the "
+                "cost of mapped upload/readback memory. Requires a restart."},
     {.key = "smoothing", .english = "Smoothing"},
     {.key = "smoothingTip",
      .english = "Smooths the stroke path with a Catmull-Rom spline: 0 draws straight segments, 1 fits the curve, "

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -37,8 +38,10 @@ constexpr const char* kMetaTable = "meta";
 constexpr const char* kLayersTable = "layers";
 constexpr const char* kTilesTable = "tiles";
 // Large growth steps keep remapping rare; the cap only bounds the address space reserved for the map.
+// 16 KiB pages reduce overflow chains for QOI tiles (~8-25 KiB) without heavy write amplification on small saves.
 constexpr intptr_t kFileGrowth = intptr_t{64} << 20;
 constexpr intptr_t kFileSizeMax = intptr_t{1} << 40;
+constexpr intptr_t kFilePageSize = 16384;
 
 void LogMdbx(const char* what, int rc) noexcept {
     MIDORI_LOG_ERROR("{} failed: {}", what, mdbx_strerror(rc));
@@ -107,7 +110,8 @@ void CanvasFileClose(CanvasFile& file) noexcept {
     if (const int rc = mdbx_env_set_maxdbs(file.env, 3); rc != MDBX_SUCCESS) {
         return fail("mdbx_env_set_maxdbs", rc);
     }
-    if (const int rc = mdbx_env_set_geometry(file.env, -1, -1, kFileSizeMax, kFileGrowth, -1, -1); rc != MDBX_SUCCESS) {
+    if (const int rc = mdbx_env_set_geometry(file.env, -1, -1, kFileSizeMax, kFileGrowth, -1, kFilePageSize);
+        rc != MDBX_SUCCESS) {
         return fail("mdbx_env_set_geometry", rc);
     }
     // Mode 0 opens an existing file only.
@@ -263,11 +267,27 @@ namespace {
         return false;
     }
     const std::size_t row = std::size_t{side} * 4;
-    for (std::uint32_t y = 0; y < side; ++y) {
-        std::memcpy(pixels + (y * TileLevelPitch(level, format)), static_cast<const std::byte*>(decoded) + (y * row),
-                    row);
+    const std::size_t pitch = TileLevelPitch(level, format);
+    if (pitch == row) {
+        // Contiguous levels (mip 0..2): one streaming copy into the upload buffer instead of 256 row copies.
+        std::memcpy(pixels, decoded, row * side);
+    } else {
+        for (std::uint32_t y = 0; y < side; ++y) {
+            std::memcpy(pixels + (y * pitch), static_cast<const std::byte*>(decoded) + (y * row), row);
+        }
     }
     return true;
+}
+
+// Per-canvas byte counters for the temporary QOI mmap cache (exact across overwrites; zero extra maps or mutexes).
+std::array<std::atomic<std::uint64_t>, kCanvasMax> gCacheQoiBytes{};
+
+[[nodiscard]] std::uint64_t CacheQoiBytesTotal() noexcept {
+    std::uint64_t total = 0;
+    for (const auto& bytes : gCacheQoiBytes) {
+        total += bytes.load(std::memory_order_relaxed);
+    }
+    return total;
 }
 
 // A TileBytes stride per key in `pixels`, each tile TileLevelBytes of its level.
@@ -301,7 +321,8 @@ namespace {
 }
 
 [[nodiscard]] Result<void> TilesWrite(const CanvasFile& file, PixelFormat format, std::span<const TileKey> keys,
-                                      std::span<const std::byte> pixels) noexcept {
+                                      std::span<const std::byte> pixels,
+                                      Canvas cacheCanvas = kCanvasInvalid) noexcept {
     ZoneScopedN("TilesWrite");
     MIDORI_ASSERT(pixels.size() == keys.size() * TileBytes(format), "{} bytes for {} tiles", pixels.size(),
                   keys.size());
@@ -310,6 +331,7 @@ namespace {
         LogMdbx("mdbx_txn_begin", rc);
         return std::unexpected(Error::TileCacheFailed);
     }
+    std::int64_t qoiDelta = 0;
     for (std::size_t i = 0; i < keys.size(); ++i) {
         int size = 0;
         const void* encoded = TileEncode(TileKeyMip(keys[i]), format, pixels.data() + (i * TileBytes(format)), size);
@@ -319,6 +341,12 @@ namespace {
             return std::unexpected(Error::TileCacheFailed);
         }
         MDBX_val key = Val(keys[i]);
+        if (cacheCanvas != kCanvasInvalid) {
+            MDBX_val prev{};
+            if (mdbx_get(txn, file.tilesDbi, &key, &prev) == MDBX_SUCCESS) {
+                qoiDelta -= static_cast<std::int64_t>(prev.iov_len);
+            }
+        }
         MDBX_val value{.iov_base = const_cast<void*>(encoded), .iov_len = static_cast<std::size_t>(size)};
         const int rc = mdbx_put(txn, file.tilesDbi, &key, &value, MDBX_UPSERT);
         if (rc != MDBX_SUCCESS) {
@@ -326,10 +354,20 @@ namespace {
             mdbx_txn_abort(txn);
             return std::unexpected(Error::TileCacheFailed);
         }
+        if (cacheCanvas != kCanvasInvalid) {
+            qoiDelta += size;
+        }
     }
     if (const int rc = mdbx_txn_commit(txn); rc != MDBX_SUCCESS) {
         LogMdbx("mdbx_txn_commit", rc);
         return std::unexpected(Error::TileCacheFailed);
+    }
+    if (cacheCanvas != kCanvasInvalid) {
+        if (qoiDelta >= 0) {
+            gCacheQoiBytes[cacheCanvas].fetch_add(static_cast<std::uint64_t>(qoiDelta), std::memory_order_relaxed);
+        } else {
+            gCacheQoiBytes[cacheCanvas].fetch_sub(static_cast<std::uint64_t>(-qoiDelta), std::memory_order_relaxed);
+        }
     }
     return {};
 }
@@ -646,10 +684,15 @@ constexpr std::size_t kMergeWindow = 32;
     return found == state.tileIndices.end() ? nullptr : &state.tiles[found->second];
 }
 
-[[nodiscard]] TileTransferSlot TileSlotFind(const std::array<TileSlot, kTileTransferSlots>& slots,
+[[nodiscard]] TileTransferSlot TileSlotFind(const std::array<TileSlot, kTileTransferSlotsMax>& slots,
                                             TileSlotState state) noexcept {
-    const auto found = std::ranges::find(slots, state, &TileSlot::state);
-    return static_cast<TileTransferSlot>(found - slots.begin());
+    const TileTransferSlot count = gAppState.transfers.count;
+    for (TileTransferSlot i = 0; i < count; ++i) {
+        if (slots[i].state == state) {
+            return i;
+        }
+    }
+    return count;
 }
 
 void TileJobsFinish() noexcept {
@@ -712,7 +755,8 @@ void TileSlotsAdvance() noexcept {
             slot.state = TileSlotState::Free;
         }
     }
-    for (TileTransferSlot i = 0; i < kTileTransferSlots; ++i) {
+    const TileTransferSlot slotCount = transfers.count;
+    for (TileTransferSlot i = 0; i < slotCount; ++i) {
         TileSlot& slot = transfers.downloads[i];
         if (slot.state != TileSlotState::Gpu || slot.fence > completed) {
             continue;
@@ -784,7 +828,7 @@ void TileCachesSchedule(CanvasState& canvas) noexcept {
             continue;
         }
         const TileTransferSlot i = TileSlotFind(slots, TileSlotState::Free);
-        if (i == kTileTransferSlots) {
+        if (i == gAppState.transfers.count) {
             return;
         }
         slots[i] = TileSlot{
@@ -812,7 +856,7 @@ void TileLoadsSchedule(CanvasState& canvas) noexcept {
         }
         MIDORI_ASSERT(TilePersisted(tile.flags), "tile {:#018x} evicted unsaved", tile.key);
         const TileTransferSlot i = TileSlotFind(slots, TileSlotState::Free);
-        if (i == kTileTransferSlots) {
+        if (i == gAppState.transfers.count) {
             return;
         }
         const bool isSel = TileKeyLayer(tile.key) == canvas.selection && TileKeyMip(tile.key) == 0;
@@ -1551,6 +1595,7 @@ Result<Canvas> CanvasSaveAs(Canvas canvas, const std::filesystem::path& path) no
 
     // Readers may still be loading tiles from the old file.
     JobsWaitIdle();
+    gCacheQoiBytes[canvas].store(0, std::memory_order_relaxed);
     CanvasFileClose(state.file);
     CanvasBackupRemove(state.recovered);
     state.recovered.clear();
@@ -1608,6 +1653,7 @@ void CanvasDestroy(Canvas canvas) noexcept {
     for (const HistoryBlock& block : state.history.blocks) {
         gAppState.historyPool.freeSlots.push_back(block.slot);
     }
+    gCacheQoiBytes[canvas].store(0, std::memory_order_relaxed);
     CanvasFileClose(state.file);
     CacheClose(state.cache);
     // Only a crash leaves autosaves behind.
@@ -1637,6 +1683,30 @@ bool CanvasTilesStream() noexcept {
         }
     }
     TileAtlasRelieve();
+    {
+        static bool plotConfigured = false;
+        if (!plotConfigured) {
+            TracyPlotConfig("Tile VRAM", tracy::PlotFormatType::Memory, false, true, 0);
+            TracyPlotConfig("Tile Disk (QOI)", tracy::PlotFormatType::Memory, false, true, 0);
+            plotConfigured = true;
+        }
+        std::uint64_t vramBlocks = 0;
+        const std::uint32_t pageEnd = std::uint32_t{gAppState.atlas.count} * kTileAtlasPages;
+        for (std::uint32_t p = 0; p < pageEnd; ++p) {
+            vramBlocks += static_cast<std::uint64_t>(std::popcount(gAppState.atlas.used[p]));
+        }
+        std::uint64_t selPages = 0;
+        const std::uint32_t selChunkEnd = std::uint32_t{gAppState.selectionAtlas.count} * kSelectionAtlasChunks;
+        for (std::uint32_t c = 0; c < selChunkEnd; ++c) {
+            selPages += static_cast<std::uint64_t>(std::popcount(gAppState.selectionAtlas.used[c]));
+        }
+        constexpr std::uint64_t kColorBlockBytes = std::uint64_t{kTileAtlasBlockSize} * kTileAtlasBlockSize * 4ull;
+        constexpr std::uint64_t kSelectionPageBytes = std::uint64_t{kTileSize} * kTileSize;
+        const std::int64_t vramBytes =
+            static_cast<std::int64_t>((vramBlocks * kColorBlockBytes) + (selPages * kSelectionPageBytes));
+        TracyPlot("Tile VRAM", vramBytes);
+        TracyPlot("Tile Disk (QOI)", static_cast<std::int64_t>(CacheQoiBytesTotal()));
+    }
     return mipBudget == 0 || compositeBudget == 0 || mergeBudget == 0;
 }
 
@@ -1702,6 +1772,7 @@ void CanvasCacheClear() noexcept {
         }
         CacheClose(canvas.cache);
         canvas.cache = CacheOpen(canvas.id);
+        gCacheQoiBytes[canvas.id].store(0, std::memory_order_relaxed);
         for (TileState& tile : canvas.tiles) {
             if (HasAnyFlag(tile.flags, TileFlags::CachedDisk)) {
                 tile.flags &= ~TileFlags::CachedDisk;
@@ -1712,8 +1783,8 @@ void CanvasCacheClear() noexcept {
     }
 }
 
-std::uint64_t CanvasCacheDiskBytes() noexcept {
-    std::uint64_t total = 0;
+CanvasCacheStats CanvasCacheStatsGet() noexcept {
+    std::uint64_t diskTotal = 0;
     std::error_code ec;
     for (const CanvasState& canvas : gAppState.canvases) {
         if (canvas.id == kCanvasInvalid || !canvas.cache.env) {
@@ -1721,10 +1792,13 @@ std::uint64_t CanvasCacheDiskBytes() noexcept {
         }
         const std::uint64_t sz = std::filesystem::file_size(EnvPath(canvas.cache.env), ec);
         if (!ec) {
-            total += sz;
+            diskTotal += sz;
         }
     }
-    return total;
+    return CanvasCacheStats{
+        .qoiBytes = CacheQoiBytesTotal(),
+        .diskBytes = diskTotal,
+    };
 }
 
 Result<void> CanvasTilesGet(const CanvasState& canvas, std::span<const TileKey> keys,
@@ -1828,7 +1902,7 @@ Result<void> CanvasJobExecute(Job& job) noexcept {
         return TilesRead(job.file, job.format, key, pixels);
     }
     job.empty = TileKeyMip(job.key) == 0 && TileEmpty(job.format, job.pixels);
-    return job.empty ? Result<void>{} : TilesWrite(job.file, job.format, key, pixels);
+    return job.empty ? Result<void>{} : TilesWrite(job.file, job.format, key, pixels, job.canvas);
 }
 
 } // namespace Midori

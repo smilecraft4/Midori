@@ -6223,8 +6223,9 @@ Result<void> AppInit(AppInitInfo initInfo) noexcept {
         gAppState.canvasFilter = preferences->canvasFilter;
         gAppState.tileLodBias = preferences->tileLodBias;
         gAppState.vramBudgetMb = preferences->vramBudgetMb;
-        gAppState.ramCacheBudgetMb = preferences->ramCacheBudgetMb;
         gAppState.diskCacheBudgetMb = preferences->diskCacheBudgetMb;
+        gAppState.tileTransferSlots = preferences->tileTransferSlots;
+        gAppState.transfers.count = preferences->tileTransferSlots;
         gAppState.transparentWindow = preferences->transparentWindow;
         gAppState.transparentWindowActive = preferences->transparentWindow;
         gAppState.zoomDefault = preferences->zoomDefault;
@@ -6265,6 +6266,9 @@ Result<void> AppInit(AppInitInfo initInfo) noexcept {
     }
     if (const std::uint64_t totalPhys = PlatformMemoryGet().totalPhysical; totalPhys > 0) {
         gAppState.systemRamMb = static_cast<std::uint32_t>(totalPhys / (1024ull * 1024ull));
+    }
+    if (const auto res = GraphicsTileTransfersInit(gAppState.transfers.count); !res) {
+        return res;
     }
     AppVramBudgetApply();
     // Largest first, so pop_back gives the smallest.
@@ -6589,40 +6593,6 @@ void AppRender() noexcept {
         }
     }
     const bool streaming = CanvasTilesStream();
-    {
-        std::int64_t tilesTotal = 0;
-        std::int64_t tilesCreated = 0;
-        std::int64_t selectionTiles = 0;
-        double selectionArea = 0.0;
-        for (const CanvasState& canvas : gAppState.canvases) {
-            if (canvas.id == kCanvasInvalid) {
-                continue;
-            }
-            tilesTotal += static_cast<std::int64_t>(canvas.tiles.size());
-            tilesCreated += static_cast<std::int64_t>(canvas.creates.size());
-            if (canvas.selection != kLayerInvalid && !SelectionEmpty(canvas.selectionBounds)) {
-                selectionTiles += canvas.layers[canvas.selection].tileCount;
-                selectionArea += (canvas.selectionBounds.maxX - canvas.selectionBounds.minX)
-                               * (canvas.selectionBounds.maxY - canvas.selectionBounds.minY);
-            }
-        }
-        std::int64_t atlasPagesUsed = 0;
-        const std::uint32_t pageEnd = static_cast<std::uint32_t>(gAppState.atlas.count) * kTileAtlasPages;
-        for (std::uint32_t p = 0; p < pageEnd; ++p) {
-            atlasPagesUsed += gAppState.atlas.used[p] != 0 ? 1 : 0;
-        }
-        std::int64_t selectionPagesUsed = 0;
-        const std::uint32_t selChunkEnd = std::uint32_t{gAppState.selectionAtlas.count} * kSelectionAtlasChunks;
-        for (std::uint32_t c = 0; c < selChunkEnd; ++c) {
-            selectionPagesUsed += std::popcount(gAppState.selectionAtlas.used[c]);
-        }
-        TracyPlot("Tiles Total", tilesTotal);
-        TracyPlot("Tiles Created", tilesCreated);
-        TracyPlot("Selection Tiles", selectionTiles);
-        TracyPlot("Selection Area (px^2)", selectionArea);
-        TracyPlot("Atlas Pages Used", atlasPagesUsed);
-        TracyPlot("Selection Pool Pages", selectionPagesUsed);
-    }
     AppRequestFrames(streaming);
 }
 
@@ -6684,8 +6654,8 @@ void AppTerminate() noexcept {
         .canvasFilter = gAppState.canvasFilter,
         .tileLodBias = gAppState.tileLodBias,
         .vramBudgetMb = gAppState.vramBudgetMb,
-        .ramCacheBudgetMb = gAppState.ramCacheBudgetMb,
         .diskCacheBudgetMb = gAppState.diskCacheBudgetMb,
+        .tileTransferSlots = gAppState.tileTransferSlots,
         .zoomDefault = gAppState.zoomDefault,
         .zoomMin = gAppState.zoomMin,
         .zoomMax = gAppState.zoomMax,

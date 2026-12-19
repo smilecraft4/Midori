@@ -10,13 +10,16 @@
     Build configuration (default: Release).
 .PARAMETER BuildDir
     CMake build directory (default: build).
+.PARAMETER ExePath
+    Optional explicit path to a midori.exe binary (overrides BuildDir/Config).
 #>
 param(
     [Parameter(Mandatory = $true)]
     [string]$TracyCapture,
     [string]$OutDir = "build/perf",
     [string]$Config = "Release",
-    [string]$BuildDir = "build"
+    [string]$BuildDir = "build",
+    [string]$ExePath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -26,9 +29,13 @@ $OutPath = if ([System.IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-
 $BuildPath = if ([System.IO.Path]::IsPathRooted($BuildDir)) { $BuildDir } else { Join-Path $RepoRoot $BuildDir }
 New-Item -ItemType Directory -Force -Path $OutPath | Out-Null
 
-$MidoriExe = Join-Path $BuildPath "bin/$Config/midori.exe"
+$MidoriExe = if (-not [string]::IsNullOrWhiteSpace($ExePath)) {
+    if ([System.IO.Path]::IsPathRooted($ExePath)) { $ExePath } else { Join-Path $RepoRoot $ExePath }
+} else {
+    Join-Path $BuildPath "bin/$Config/midori.exe"
+}
 if (-not (Test-Path $MidoriExe)) {
-    throw "midori.exe not found at $MidoriExe. Build $Config first."
+    throw "midori.exe not found at $MidoriExe. Build $Config first or pass -ExePath."
 }
 if (-not (Test-Path $TracyCapture)) {
     throw "tracy-capture not found at $TracyCapture."

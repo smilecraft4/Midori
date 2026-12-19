@@ -96,7 +96,10 @@ constexpr SelectionPage kSelectionAtlasDebugRows =
 // A UI texture (ImTextureID) of one created R8 selection atlas's 256 slices (16x16 grayscale grid).
 [[nodiscard]] std::uint64_t GraphicsSelectionAtlasDebugTexture(SelectionAtlas atlas) noexcept;
 
-// A transfer slot's mapped memory, kTileSlotBytes, valid from GraphicsInit to GraphicsTerminate. Each submit records
+// Allocates the persistently mapped upload and readback transfer buffers for `slots` concurrent tiles (called once at
+// startup after preferences load).
+[[nodiscard]] Result<void> GraphicsTileTransfersInit(TileTransferSlot slots) noexcept;
+// A transfer slot's mapped memory, kTileSlotBytes, valid from GraphicsTileTransfersInit to GraphicsTerminate. Each submit records
 // the copies of the slots in TileSlotState::Record (gAppState.transfers) and moves them to Gpu with the fence it
 // signals; a job may use the memory from another thread while its slot is in TileSlotState::Job.
 [[nodiscard]] std::byte* GraphicsTileUploadMemory(TileTransferSlot slot) noexcept;

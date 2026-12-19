@@ -168,9 +168,11 @@ TileState& TileInsert(CanvasState& canvas, TileKey key, TileAtlasCell cell) noex
 // Persistently mapped memory of kTileSlotBytes per slot, one buffer per direction (GraphicsTileUploadMemory,
 // GraphicsTileDownloadMemory), so streaming never waits for the GPU. Slots move tiles of every canvas, so each fits
 // a tile of the widest format.
-using TileTransferSlot = std::uint8_t;
-// Enough for every reader thread to decode one tile while the others wait for their copy. Below 256, the type's range.
-constexpr TileTransferSlot kTileTransferSlots = 64;
+using TileTransferSlot = std::uint16_t;
+// Concurrent upload and download slots (256 KiB/tile each direction), read at startup from preferences.json.
+constexpr TileTransferSlot kTileTransferSlotsMin = 16;
+constexpr TileTransferSlot kTileTransferSlotsMax = 256;
+constexpr TileTransferSlot kTileTransferSlotsDefault = 128;
 constexpr std::size_t kTileSlotBytes = std::size_t{kTileSize} * kTileSize * std::ranges::max(kPixelFormatTexelBytes);
 
 // Upload: Job (a reader fills the memory) -> Ready (waits for an atlas cell) -> Record -> Gpu -> Free.
@@ -196,8 +198,9 @@ struct TileSlot {
 };
 
 struct TileTransfersState {
-    std::array<TileSlot, kTileTransferSlots> uploads;
-    std::array<TileSlot, kTileTransferSlots> downloads;
+    std::array<TileSlot, kTileTransferSlotsMax> uploads;
+    std::array<TileSlot, kTileTransferSlotsMax> downloads;
+    TileTransferSlot count{kTileTransferSlotsDefault}; // active slots [0, count), set at startup
 };
 
 // Loaded, not visible this frame, persisted, with no transfer in flight and not in the stroke.

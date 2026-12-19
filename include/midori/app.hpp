@@ -386,11 +386,11 @@ struct AppState {
     WindowCreateInfo windowPlacement; // the last window closed, or the first open at exit; its title unused
     CanvasFilter canvasFilter{CanvasFilter::Lanczos2}; // every view's
     float tileLodBias{0.0f};                           // added to log2(1 / zoom) when picking a view's tile level
-    std::uint32_t vramBudgetMb{kVramBudgetDefaultMb};         // user VRAM budget for color + selection tile pools
-    std::uint32_t ramCacheBudgetMb{kRamCacheBudgetDefaultMb}; // user RAM budget for tile cache (MiB)
-    std::uint32_t diskCacheBudgetMb{kDiskCacheBudgetDefaultMb}; // user Disk budget for tile cache (MiB)
-    std::uint32_t gpuVramMb{};                                // detected dedicated GPU VRAM in MiB (0 if unknown)
-    std::uint32_t systemRamMb{};                              // detected system physical RAM in MiB (0 if unknown)
+    std::uint32_t vramBudgetMb{kVramBudgetDefaultMb};           // user VRAM budget for color + selection tile pools
+    std::uint32_t diskCacheBudgetMb{kDiskCacheBudgetDefaultMb}; // user QOI disk cache budget (MiB)
+    TileTransferSlot tileTransferSlots{kTileTransferSlotsDefault}; // preference: transfer ring slots (restart required)
+    std::uint32_t gpuVramMb{};                                  // detected dedicated GPU VRAM in MiB (0 if unknown)
+    std::uint32_t systemRamMb{};                                // detected system physical RAM in MiB (0 if unknown)
     bool transparentWindow{false};                     // preference: DirectComposition alpha window (restart required)
     bool transparentWindowActive{false};               // active mode captured at startup
     float zoomDefault{1.0f};                           // the zoom a new or reset view takes

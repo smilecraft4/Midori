@@ -615,14 +615,14 @@ Result<Preferences> PreferencesLoad() noexcept {
     int vramBudgetMb = static_cast<int>(preferences.vramBudgetMb);
     Read(root, "vramBudgetMb", vramBudgetMb, static_cast<int>(kVramBudgetMinMb), static_cast<int>(kVramBudgetMaxMb));
     preferences.vramBudgetMb = static_cast<std::uint32_t>(vramBudgetMb);
-    int ramCacheBudgetMb = static_cast<int>(preferences.ramCacheBudgetMb);
-    Read(root, "ramCacheBudgetMb", ramCacheBudgetMb, static_cast<int>(kRamCacheBudgetMinMb),
-         static_cast<int>(kRamCacheBudgetMaxMb));
-    preferences.ramCacheBudgetMb = static_cast<std::uint32_t>(ramCacheBudgetMb);
     int diskCacheBudgetMb = static_cast<int>(preferences.diskCacheBudgetMb);
     Read(root, "diskCacheBudgetMb", diskCacheBudgetMb, static_cast<int>(kDiskCacheBudgetMinMb),
          static_cast<int>(kDiskCacheBudgetMaxMb));
     preferences.diskCacheBudgetMb = static_cast<std::uint32_t>(diskCacheBudgetMb);
+    int tileTransferSlots = static_cast<int>(preferences.tileTransferSlots);
+    Read(root, "tileTransferSlots", tileTransferSlots, static_cast<int>(kTileTransferSlotsMin),
+         static_cast<int>(kTileTransferSlotsMax));
+    preferences.tileTransferSlots = static_cast<TileTransferSlot>(tileTransferSlots);
     Read(root, "transparentWindow", preferences.transparentWindow);
     Read(root, "zoomDefault", preferences.zoomDefault, kViewportZoomMin, kViewportZoomMax);
     Read(root, "zoomMin", preferences.zoomMin, kViewportZoomMin, kViewportZoomMax);
@@ -740,8 +740,8 @@ Result<void> PreferencesSave(const Preferences& preferences) noexcept {
         {"canvasFilter", kCanvasFilterNames[std::to_underlying(preferences.canvasFilter)]},
         {"tileLodBias", preferences.tileLodBias},
         {"vramBudgetMb", preferences.vramBudgetMb},
-        {"ramCacheBudgetMb", preferences.ramCacheBudgetMb},
         {"diskCacheBudgetMb", preferences.diskCacheBudgetMb},
+        {"tileTransferSlots", preferences.tileTransferSlots},
         {"transparentWindow", preferences.transparentWindow},
         {"zoomDefault", preferences.zoomDefault},
         {"zoomMin", preferences.zoomMin},
