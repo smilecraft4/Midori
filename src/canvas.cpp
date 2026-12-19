@@ -667,7 +667,7 @@ void CanvasMarkSaved(CanvasState& canvas) noexcept {
 }
 
 // Level-0 tiles whose level 1-3 tiles one update queues, to keep each submit's dispatches small.
-constexpr std::uint32_t kMipBuildsPerUpdate = 16;
+constexpr std::uint32_t kMipBuildsPerUpdate = 64;
 // Grid positions whose composites one update queues, for the same reason.
 constexpr std::uint32_t kCompositesPerUpdate = 64;
 // Grid positions of a merge one update queues, and how many ahead of them stream their sources in.
@@ -782,11 +782,26 @@ void TileSlotsAdvance() noexcept {
     }
 }
 
+[[nodiscard]] bool TileIsActionNeeded(Canvas canvasId, TileKey key) noexcept {
+    if (gAppState.stroke.canvas == canvasId && StrokeHasTile(gAppState.stroke, canvasId, key)) {
+        return true;
+    }
+    const CanvasState& canvas = gAppState.canvases[canvasId];
+    if (!canvas.compositeLoadWants.empty() && std::ranges::contains(canvas.compositeLoadWants, key)) {
+        return true;
+    }
+    return canvas.history.pending != 0 || canvas.merge.result != kLayerInvalid;
+}
+
 // Read uploads take their cell now, not before the read, so a slow read holds no atlas space. The tile counts
 // as Loaded from here: the next submit records its copy before any draw or stroke.
+// Action-needed tiles may evict persisted visible tiles; passive visible tiles never thrash other visible tiles
+// and yield their upload slot if the pool has no non-visible room.
 void TileUploadsPlace() noexcept {
     ZoneScopedN("TileUploadsPlace");
-    for (TileSlot& slot : gAppState.transfers.uploads) {
+    const TileTransferSlot slotCount = gAppState.transfers.count;
+    for (TileTransferSlot i = 0; i < slotCount; ++i) {
+        TileSlot& slot = gAppState.transfers.uploads[i];
         if (slot.state != TileSlotState::Ready) {
             continue;
         }
@@ -797,10 +812,17 @@ void TileUploadsPlace() noexcept {
         }
         const bool isSel = TileKeyLayer(slot.key) == gAppState.canvases[slot.canvas].selection
                         && TileKeyMip(slot.key) == 0;
-        const TileAtlasCell cell = isSel ? SelectionAtlasCellTake(slot.canvas, slot.key)
-                                         : TileAtlasCellTake(TileKeyMip(slot.key), slot.canvas, slot.key);
+        const bool forAction = TileIsActionNeeded(slot.canvas, slot.key);
+        const TileAtlasCell cell = isSel ? SelectionAtlasCellTake(slot.canvas, slot.key, forAction)
+                                         : TileAtlasCellTake(TileKeyMip(slot.key), slot.canvas, slot.key, forAction);
         if (cell == kTileAtlasCellInvalid) {
-            return;
+            const bool pending = isSel ? GraphicsSelectionAtlasPending() : GraphicsTileAtlasPending();
+            if (!forAction && !pending) {
+                tile->transfer &= ~TileTransfer::Load;
+                TileAtlasCellSyncPinned(*tile);
+                slot.state = TileSlotState::Free;
+            }
+            continue;
         }
         tile->cell = cell;
         tile->flags |= TileFlags::Loaded | TileFlags::Editable;
@@ -813,23 +835,23 @@ void TileUploadsPlace() noexcept {
     }
 }
 
-// Loaded tiles no longer shown whose content is stored nowhere go to the cache, which makes them evictable.
+// Persists modified tiles so they become evictable: off-screen tiles first, then visible non-action tiles when an
+// Action is active or the color atlas is >= 75% full so Actions can always evict them if VRAM runs tight.
 void TileCachesSchedule(CanvasState& canvas) noexcept {
     ZoneScopedN("TileCachesSchedule");
     if (!canvas.cache.env) {
         return;
     }
     auto& slots = gAppState.transfers.downloads;
-    for (TileState& tile : canvas.tiles) {
-        if (!HasAnyFlag(tile.flags, TileFlags::Loaded) || tile.visibleFrame == gAppState.frame
-            || TileAtlasCellIsConstant(tile.cell)
+    const auto scheduleTile = [&](TileState& tile) -> bool {
+        if (!HasAnyFlag(tile.flags, TileFlags::Loaded) || TileAtlasCellIsConstant(tile.cell)
             || TilePersisted(tile.flags) || HasAnyFlag(tile.flags, TileFlags::Composite)
             || tile.transfer != TileTransfer::None || StrokeHasTile(gAppState.stroke, canvas.id, tile.key)) {
-            continue;
+            return true;
         }
         const TileTransferSlot i = TileSlotFind(slots, TileSlotState::Free);
         if (i == gAppState.transfers.count) {
-            return;
+            return false;
         }
         slots[i] = TileSlot{
             .fence = 0,
@@ -841,23 +863,50 @@ void TileCachesSchedule(CanvasState& canvas) noexcept {
         tile.transfer |= TileTransfer::Cache;
         TileAtlasCellSyncPinned(tile);
         tile.cacheEdits = tile.edits;
+        return true;
+    };
+
+    // Pass 1: off-screen modified tiles.
+    for (TileState& tile : canvas.tiles) {
+        if (tile.visibleFrame != gAppState.frame && !scheduleTile(tile)) {
+            return;
+        }
+    }
+
+    // Pass 2: proactively persist visible non-action modified tiles when an Action is active or atlas is tight.
+    bool persistVisible = gAppState.stroke.canvas != kCanvasInvalid || canvas.history.pending != 0
+                       || canvas.merge.result != kLayerInvalid;
+    if (!persistVisible && gAppState.atlas.count >= gAppState.atlas.limit) {
+        const std::uint32_t maxBlocks = std::uint32_t{gAppState.atlas.limit} * kTileAtlasPages * kTileAtlasBlocks;
+        std::uint32_t usedBlocks = 0;
+        for (std::uint32_t p = 0; p < std::uint32_t{gAppState.atlas.count} * kTileAtlasPages; ++p) {
+            usedBlocks += static_cast<std::uint32_t>(std::popcount(gAppState.atlas.used[p]));
+        }
+        persistVisible = usedBlocks >= (maxBlocks / 4) * 3;
+    }
+    if (persistVisible) {
+        for (TileState& tile : canvas.tiles) {
+            if (tile.visibleFrame == gAppState.frame && !scheduleTile(tile)) {
+                return;
+            }
+        }
     }
 }
 
-// The cache holds the latest content of a tile edited since the save, so it goes first. Composite tiles are composited
-// instead.
+// Action-First load scheduler: Pass 1 queues tiles needed by an active Action (stroke/selection/history/merge);
+// Pass 2 queues remaining passive visible viewport tiles.
 void TileLoadsSchedule(CanvasState& canvas) noexcept {
     ZoneScopedN("TileLoadsSchedule");
     auto& slots = gAppState.transfers.uploads;
-    for (TileState& tile : canvas.tiles) {
-        if (tile.visibleFrame != gAppState.frame || tile.cell != kTileAtlasCellInvalid
-            || tile.transfer != TileTransfer::None || HasAnyFlag(tile.flags, TileFlags::Composite)) {
-            continue;
+    const auto submitLoad = [&](TileState& tile) -> bool {
+        if (tile.cell != kTileAtlasCellInvalid || tile.transfer != TileTransfer::None
+            || HasAnyFlag(tile.flags, TileFlags::Composite)) {
+            return true;
         }
         MIDORI_ASSERT(TilePersisted(tile.flags), "tile {:#018x} evicted unsaved", tile.key);
         const TileTransferSlot i = TileSlotFind(slots, TileSlotState::Free);
         if (i == gAppState.transfers.count) {
-            return;
+            return false;
         }
         const bool isSel = TileKeyLayer(tile.key) == canvas.selection && TileKeyMip(tile.key) == 0;
         JobSubmit(Job{
@@ -880,6 +929,92 @@ void TileLoadsSchedule(CanvasState& canvas) noexcept {
         };
         tile.transfer |= TileTransfer::Load;
         TileAtlasCellSyncPinned(tile);
+        return true;
+    };
+
+    // Pass 1: active Action tiles (stroke + dirty composite sources) get upload slots first.
+    if (gAppState.stroke.canvas == canvas.id) {
+        for (const StrokeTile& st : gAppState.stroke.tiles) {
+            if (st.cell != kTileAtlasCellInvalid) {
+                continue;
+            }
+            if (const auto found = canvas.tileIndices.find(st.key); found != canvas.tileIndices.end()) {
+                if (!submitLoad(canvas.tiles[found->second])) {
+                    return;
+                }
+            }
+        }
+    }
+    for (const TileKey key : canvas.compositeLoadWants) {
+        if (const auto found = canvas.tileIndices.find(key); found != canvas.tileIndices.end()) {
+            if (!submitLoad(canvas.tiles[found->second])) {
+                return;
+            }
+        }
+    }
+
+    // Pass 2: passive visible tiles — only schedule when the pool actually has an aligned run of non-visible room
+    // for the tile's mip level (below limit, a free run, or an off-screen evictable run) so fragmented pages with
+    // only smaller mip holes never cause a mip-0 load -> fail -> reload loop. Active Action tiles in Pass 1 bypass
+    // this and can evict visible tiles.
+    std::array<bool, kTileMipMax> colorRoomByMip{};
+    if (gAppState.atlas.count < gAppState.atlas.limit) {
+        colorRoomByMip.fill(true);
+    } else {
+        const TileAtlasState& atlas = gAppState.atlas;
+        const std::uint32_t pageEnd = std::uint32_t{atlas.count} * kTileAtlasPages;
+        for (std::uint32_t p = kTileAtlasPageClear + 1; p < pageEnd; ++p) {
+            const std::uint64_t used = atlas.used[p];
+            const std::uint64_t blocked = atlas.visible[p] | atlas.pinned[p];
+            if (used == 0 || blocked == 0) {
+                colorRoomByMip.fill(true);
+                break;
+            }
+            for (TileMip m = 1; m < kTileMipMax; ++m) {
+                if (colorRoomByMip[m]) {
+                    continue;
+                }
+                const std::uint8_t blocks = TileAtlasLevelBlocks(m);
+                const std::uint64_t runMask = (std::uint64_t{1} << blocks) - 1;
+                for (unsigned b = 0; b < kTileAtlasBlocks; b += blocks) {
+                    if (((used >> b) & runMask) == 0 || ((blocked >> b) & runMask) == 0) {
+                        colorRoomByMip[m] = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    const auto selPassiveRoom = []() noexcept {
+        const SelectionAtlasState& sel = gAppState.selectionAtlas;
+        if (sel.count < sel.limit) {
+            return true;
+        }
+        const std::uint32_t chunkEnd = std::uint32_t{sel.count} * kSelectionAtlasChunks;
+        for (std::uint32_t c = 0; c < chunkEnd; ++c) {
+            if (~sel.used[c] != 0 || (sel.used[c] & ~(sel.visible[c] | sel.pinned[c])) != 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const bool hasAnyColorRoom = std::ranges::any_of(colorRoomByMip, [](bool r) { return r; });
+    const bool hasSelRoom = selPassiveRoom();
+    if (!hasAnyColorRoom && !hasSelRoom) {
+        return;
+    }
+    for (TileState& tile : canvas.tiles) {
+        if (tile.visibleFrame != gAppState.frame) {
+            continue;
+        }
+        const TileMip mip = TileKeyMip(tile.key);
+        const bool isSel = TileKeyLayer(tile.key) == canvas.selection && mip == 0;
+        if (isSel ? !hasSelRoom : !colorRoomByMip[mip]) {
+            continue;
+        }
+        if (!submitLoad(tile)) {
+            return;
+        }
     }
 }
 
@@ -915,7 +1050,7 @@ void TileMipsSchedule(CanvasState& canvas, std::uint32_t& budget) noexcept {
             if (found != canvas.tileIndices.end() && canvas.tiles[found->second].cell != kTileAtlasCellInvalid) {
                 continue;
             }
-            const TileAtlasCell cell = TileAtlasCellTake(mip, canvas.id, mipKey);
+            const TileAtlasCell cell = TileAtlasCellTake(mip, canvas.id, mipKey, true);
             if (cell == kTileAtlasCellInvalid) {
                 return;
             }
@@ -930,10 +1065,10 @@ void TileMipsSchedule(CanvasState& canvas, std::uint32_t& budget) noexcept {
 
 // The composite tile `key`, with a cell, made if missing; null when no cell can be taken. Kept from eviction until the
 // submit records it.
-[[nodiscard]] TileState* CompositeTileTake(CanvasState& canvas, TileKey key) noexcept {
+[[nodiscard]] TileState* CompositeTileTake(CanvasState& canvas, TileKey key, bool forAction) noexcept {
     auto found = canvas.tileIndices.find(key);
     if (found == canvas.tileIndices.end()) {
-        const TileAtlasCell cell = TileAtlasCellTake(0, canvas.id, key);
+        const TileAtlasCell cell = TileAtlasCellTake(0, canvas.id, key, forAction);
         if (cell == kTileAtlasCellInvalid) {
             return nullptr;
         }
@@ -945,7 +1080,7 @@ void TileMipsSchedule(CanvasState& canvas, std::uint32_t& budget) noexcept {
     tile.visibleFrame = gAppState.frame;
     TileAtlasCellMarkVisible(tile.cell);
     if (tile.cell == kTileAtlasCellInvalid) {
-        tile.cell = TileAtlasCellTake(0, canvas.id, key);
+        tile.cell = TileAtlasCellTake(0, canvas.id, key, forAction);
         if (tile.cell == kTileAtlasCellInvalid) {
             return nullptr;
         }
@@ -959,7 +1094,7 @@ void TileMipsSchedule(CanvasState& canvas, std::uint32_t& budget) noexcept {
 // nothing it shows has a tile there: its tile is deleted then. `ready` turns false while a source still streams in or
 // a cell cannot be taken.
 bool CompositePrepare(CanvasState& canvas, Layer folder, TileKey gridPos, bool& ready,
-                      std::vector<TileKey>& queue) noexcept {
+                      std::vector<TileKey>& queue, bool forAction = false) noexcept {
     const Layer top = canvas.layerHeights[folder];
     const auto bottom = static_cast<int>(top) - canvas.layers[folder].descendants;
     bool content = false;
@@ -982,7 +1117,7 @@ bool CompositePrepare(CanvasState& canvas, Layer folder, TileKey gridPos, bool& 
                     continue;
                 }
             }
-            content = CompositePrepare(canvas, child, gridPos, ready, queue) || content;
+            content = CompositePrepare(canvas, child, gridPos, ready, queue, forAction) || content;
             continue;
         }
         if (found == canvas.tileIndices.end()) {
@@ -993,8 +1128,12 @@ bool CompositePrepare(CanvasState& canvas, Layer folder, TileKey gridPos, bool& 
         TileAtlasCellMarkVisible(tile.cell);
         // A newly created tile (TileNew) already has a cell and is cleared by RecordTileCreates before
         // RecordComposites runs in the same submit, so it does not need to wait an extra frame.
-        ready = ready && (HasAnyFlag(tile.flags, TileFlags::Loaded) || tile.cell != kTileAtlasCellInvalid)
-             && !HasAnyFlag(tile.transfer, TileTransfer::Load);
+        const bool sourceReady = (HasAnyFlag(tile.flags, TileFlags::Loaded) || tile.cell != kTileAtlasCellInvalid)
+                              && !HasAnyFlag(tile.transfer, TileTransfer::Load);
+        if (!sourceReady && tile.cell == kTileAtlasCellInvalid) {
+            canvas.compositeLoadWants.push_back(tile.key);
+        }
+        ready = ready && sourceReady;
         content = true;
     }
     const TileKey key = TileGridPosLayerKey(gridPos, folder);
@@ -1005,7 +1144,12 @@ bool CompositePrepare(CanvasState& canvas, Layer folder, TileKey gridPos, bool& 
         }
         return false;
     }
-    if (!CompositeTileTake(canvas, key)) {
+    if (!ready) {
+        // Sources are still streaming in: do not allocate and pin a destination composite cell until all sources
+        // are ready, otherwise un-ready composite shells fill and pin the entire atlas and deadlock source uploads.
+        return true;
+    }
+    if (!CompositeTileTake(canvas, key, forAction)) {
         ready = false;
         return true;
     }
@@ -1017,6 +1161,8 @@ bool CompositePrepare(CanvasState& canvas, Layer folder, TileKey gridPos, bool& 
 // at level 0, or at a level whose tile is not loaded. The stroke's positions go first, so painting shows every frame.
 // Up to `budget` positions per update, shared by every canvas.
 void TileCompositesSchedule(CanvasState& canvas, std::uint32_t& budget) noexcept {
+    canvas.compositeLoadWants.clear();
+    canvas.compositeActivePositions.clear();
     if (canvas.compositeWants.empty()) {
         return;
     }
@@ -1032,6 +1178,8 @@ void TileCompositesSchedule(CanvasState& canvas, std::uint32_t& budget) noexcept
         };
         strokeEnd = std::ranges::stable_partition(canvas.compositeWants, isStrokeWant).begin();
     }
+    constexpr std::uint32_t kCompositePendingMax = 8; // bound concurrent unready positions so sources never thrash VRAM
+    std::uint32_t pendingPositions = 0;
     std::vector<TileKey> queue;
     for (auto it = canvas.compositeWants.begin(); it != canvas.compositeWants.end(); ++it) {
         const bool strokeTile = it < strokeEnd;
@@ -1055,9 +1203,21 @@ void TileCompositesSchedule(CanvasState& canvas, std::uint32_t& budget) noexcept
         }
         bool ready = true;
         queue.clear();
+        const std::size_t loadWantsBefore = canvas.compositeLoadWants.size();
+        // Protect this position's sibling sources while CompositePrepare allocates destination cells.
+        canvas.compositeActivePositions.push_back(want.gridPos);
         // A position whose layers are all hidden lost its tile and queues nothing.
-        if (!CompositePrepare(canvas, root, want.gridPos, ready, queue)) {
+        if (!CompositePrepare(canvas, root, want.gridPos, ready, queue, true)) {
+            canvas.compositeActivePositions.pop_back();
             continue;
+        }
+        if (!ready) {
+            if (!strokeTile && pendingPositions >= kCompositePendingMax) {
+                canvas.compositeLoadWants.resize(loadWantsBefore);
+                canvas.compositeActivePositions.pop_back();
+                continue;
+            }
+            ++pendingPositions;
         }
         // Every non-stroke position tried counts, ready or not: the tiles the tries want must fit the atlas. Zoomed far
         // out, the positions shown would otherwise want more level-0 tiles than it holds, keep each other's from
@@ -1091,13 +1251,15 @@ void TileMergesSchedule(CanvasState& canvas, std::uint32_t& budget) noexcept {
     for (auto it = merge.remaining.begin(); it != merge.remaining.end() && looked < kMergeWindow && budget > 0;) {
         ++looked;
         const TileKey gridPos = *it;
+        canvas.compositeActivePositions.push_back(gridPos);
         bool ready = true;
         if (merge.lower == kLayerInvalid) {
             const auto found = canvas.tileIndices.find(TileGridPosLayerKey(gridPos, merge.upper));
             if (found == canvas.tileIndices.end() || !HasAnyFlag(canvas.tiles[found->second].flags, TileFlags::Loaded)
                 || HasAnyFlag(canvas.tiles[found->second].flags, TileFlags::Dirty)) {
                 queue.clear();
-                if (!CompositePrepare(canvas, merge.upper, gridPos, ready, queue)) {
+                if (!CompositePrepare(canvas, merge.upper, gridPos, ready, queue, true)) {
+                    canvas.compositeActivePositions.pop_back();
                     it = merge.remaining.erase(it);
                     continue;
                 }
@@ -1120,12 +1282,17 @@ void TileMergesSchedule(CanvasState& canvas, std::uint32_t& budget) noexcept {
                 }
                 TileState& tile = canvas.tiles[found->second];
                 tile.visibleFrame = gAppState.frame;
-    TileAtlasCellMarkVisible(tile.cell);
-                ready = ready && HasAnyFlag(tile.flags, TileFlags::Loaded)
-                     && !HasAnyFlag(tile.transfer, TileTransfer::Load);
+                TileAtlasCellMarkVisible(tile.cell);
+                const bool sourceReady = HasAnyFlag(tile.flags, TileFlags::Loaded)
+                                      && !HasAnyFlag(tile.transfer, TileTransfer::Load);
+                if (!sourceReady && tile.cell == kTileAtlasCellInvalid) {
+                    canvas.compositeLoadWants.push_back(tile.key);
+                }
+                ready = ready && sourceReady;
                 any = true;
             }
             if (!any) {
+                canvas.compositeActivePositions.pop_back();
                 it = merge.remaining.erase(it);
                 continue;
             }
@@ -1137,7 +1304,7 @@ void TileMergesSchedule(CanvasState& canvas, std::uint32_t& budget) noexcept {
         // Left by a submit that found a source gone, it keeps its cell.
         const TileKey key = TileGridPosLayerKey(gridPos, merge.result);
         if (!canvas.tileIndices.contains(key)) {
-            const TileAtlasCell cell = TileAtlasCellTake(0, canvas.id, key);
+            const TileAtlasCell cell = TileAtlasCellTake(0, canvas.id, key, true);
             if (cell == kTileAtlasCellInvalid) {
                 return;
             }
@@ -1668,10 +1835,17 @@ bool CanvasTilesStream() noexcept {
     ZoneScopedN("CanvasTilesStream");
     TileJobsFinish();
     TileSlotsAdvance();
-    TileUploadsPlace();
     std::uint32_t mipBudget = kMipBuildsPerUpdate;
     std::uint32_t compositeBudget = kCompositesPerUpdate;
     std::uint32_t mergeBudget = kMergesPerUpdate;
+    // Schedule mip builds for newly composited root mip-0 tiles BEFORE TileUploadsPlace so their tiny mip-1..3
+    // pyramids are queued (and their root mip-0 source protected) before Action uploads can evict them.
+    for (CanvasState& canvas : gAppState.canvases) {
+        if (canvas.id != kCanvasInvalid) {
+            TileMipsSchedule(canvas, mipBudget);
+        }
+    }
+    TileUploadsPlace();
     for (CanvasState& canvas : gAppState.canvases) {
         if (canvas.id != kCanvasInvalid) {
             // First: they want the layer tiles they need, which the loads then stream in.
@@ -1679,7 +1853,6 @@ bool CanvasTilesStream() noexcept {
             TileMergesSchedule(canvas, mergeBudget);
             TileCachesSchedule(canvas);
             TileLoadsSchedule(canvas);
-            TileMipsSchedule(canvas, mipBudget);
         }
     }
     TileAtlasRelieve();

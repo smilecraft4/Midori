@@ -491,6 +491,8 @@ struct CanvasState {
     std::vector<TileDownload> downloads;       // tiles waiting for a download slot
     std::vector<TileKey> cacheSaves;           // evicted tiles saved from their cache entry
     std::vector<CompositeWant> compositeWants; // sorted by grid position, rebuilt every frame by TilesMarkVisible
+    std::vector<TileKey> compositeLoadWants;   // evicted child tiles needed by dirty composites (Action priority)
+    std::vector<TileKey> compositeActivePositions; // gridPos keys of queued + pending composites protected from eviction
     std::vector<TileKey> composites;   // level-0 folder tiles the next submit composites, children before parents
     std::vector<Layer> layersOrder;    // layersOrder[height] = id, bottom to top, the root last; saved as one entry
     std::vector<Layer> freeLayers;     // largest first, so pop_back gives the smallest

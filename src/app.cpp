@@ -3442,6 +3442,28 @@ void BenchmarkLogStuckReason() noexcept {
         MIDORI_LOG_ERROR("benchmark: export state{}", extra);
     }
     MIDORI_LOG_ERROR("benchmark: timed out in '{}' (waiting on: {})", app.benchmark.status, reasons);
+    {
+        int uJob = 0, uReady = 0, uRec = 0, uGpu = 0;
+        for (TileTransferSlot i = 0; i < app.transfers.count; ++i) {
+            switch (app.transfers.uploads[i].state) {
+                case TileSlotState::Job:    ++uJob; break;
+                case TileSlotState::Ready:  ++uReady; break;
+                case TileSlotState::Record: ++uRec; break;
+                case TileSlotState::Gpu:    ++uGpu; break;
+                case TileSlotState::Free:   break;
+            }
+        }
+        const std::size_t compWants = app.benchmark.canvas != kCanvasInvalid
+                                        ? app.canvases[app.benchmark.canvas].compositeWants.size()
+                                        : 0;
+        const std::size_t loadWants = app.benchmark.canvas != kCanvasInvalid
+                                        ? app.canvases[app.benchmark.canvas].compositeLoadWants.size()
+                                        : 0;
+        MIDORI_LOG_ERROR(
+            "benchmark: diag uploads(job={}, ready={}, rec={}, gpu={}) atlas({}/{}) sel({}/{}) compWants={} loadWants={}",
+            uJob, uReady, uRec, uGpu, app.atlas.count, app.atlas.limit, app.selectionAtlas.count,
+            app.selectionAtlas.limit, compWants, loadWants);
+    }
     gAppState.benchmark.status = std::format("Timed out waiting on: {}", reasons);
 }
 
@@ -4057,6 +4079,10 @@ enum BenchmarkEditStep : std::uint32_t {
     ZoneScopedN("BenchmarkEditUpdate");
     BenchmarkState& bench = gAppState.benchmark;
     CanvasState& canvas = gAppState.canvases[bench.canvas];
+    if (bench.subActive && bench.subStep == kBenchEditPaste && AppTransforming()) {
+        AppTransformEnd(true);
+        return false;
+    }
     if (!BenchmarkSettled()) {
         return false;
     }

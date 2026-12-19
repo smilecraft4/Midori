@@ -112,7 +112,7 @@ void StrokeTileAttach(CanvasState& canvas, StrokeTile& tile, TileState& tileStat
     }
     if (TileAtlasCellIsConstant(tileState.cell)) {
         // Copy-on-write: promote immutable constant selection cell (solid/clear) to a mutable R8 slice.
-        const TileAtlasCell mutableCell = SelectionAtlasCellTake(canvas.id, tile.key);
+        const TileAtlasCell mutableCell = SelectionAtlasCellTake(canvas.id, tile.key, true);
         if (mutableCell == kTileAtlasCellInvalid) {
             if (GraphicsSelectionAtlasPending()) {
                 return;
@@ -136,8 +136,8 @@ void StrokeTileAttach(CanvasState& canvas, StrokeTile& tile, TileState& tileStat
         ++tileState.edits;
         return;
     }
-    const TileAtlasCell backupCell = isSelection ? SelectionAtlasCellTake(kCanvasInvalid, tile.key)
-                                                 : TileAtlasCellTake(TileKeyMip(tile.key), kCanvasInvalid, tile.key);
+    const TileAtlasCell backupCell = isSelection ? SelectionAtlasCellTake(kCanvasInvalid, tile.key, true)
+                                                 : TileAtlasCellTake(TileKeyMip(tile.key), kCanvasInvalid, tile.key, true);
     if (backupCell == kTileAtlasCellInvalid) {
         // If a new atlas is being allocated asynchronously, leave tile.cell invalid so StrokeUpdate retries once ready.
         if (isSelection ? GraphicsSelectionAtlasPending() : GraphicsTileAtlasPending()) {
@@ -239,7 +239,7 @@ void TileTouch(StrokeState& stroke, Layer layer, TileGridPos gridPos, std::uint1
     TileState& tileState = canvas.tiles[found->second];
     if (TileAtlasCellIsConstant(tile.cell)) {
         // Previously classified as constant solid/clear during this stroke; now an edge crossed it -> promote to R8.
-        const TileAtlasCell mutableCell = SelectionAtlasCellTake(stroke.canvas, key);
+        const TileAtlasCell mutableCell = SelectionAtlasCellTake(stroke.canvas, key, true);
         if (mutableCell == kTileAtlasCellInvalid) {
             return;
         }

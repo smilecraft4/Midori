@@ -133,11 +133,13 @@ constexpr float kTileLodBiasMax = 3.0f;
 
 // A cell of 256 >> level for the tile `key` of `canvas` (kCanvasInvalid: held by no tile, never evicted). Best
 // fit into the fullest page with room, else a new atlas while fewer than `atlas.limit` exist, else the aligned
-// run whose owners were shown the longest ago, all persisted, all evicted. A stroke's tiles are never evicted.
+// run whose owners were shown the longest ago, all persisted, all evicted. When `forAction` is true, persisted
+// visible non-action tiles may also be evicted as a second pass so Actions are never starved by viewport visibility.
 // kTileAtlasCellInvalid when no cell can be taken.
-[[nodiscard]] TileAtlasCell TileAtlasCellTake(std::uint8_t level, Canvas canvas, TileKey key) noexcept;
+[[nodiscard]] TileAtlasCell TileAtlasCellTake(std::uint8_t level, Canvas canvas, TileKey key,
+                                              bool forAction = false) noexcept;
 // A mip-0 cell from the dedicated R8 selection pool for `key` of `canvas` (kCanvasInvalid: backup/unowned).
-[[nodiscard]] TileAtlasCell SelectionAtlasCellTake(Canvas canvas, TileKey key) noexcept;
+[[nodiscard]] TileAtlasCell SelectionAtlasCellTake(Canvas canvas, TileKey key, bool forAction = false) noexcept;
 void TileAtlasCellFree(TileAtlasCell cell) noexcept;
 // Hands a taken cell to the tile `key` of `canvas`, or to no tile with kCanvasInvalid.
 void TileAtlasCellOwn(TileAtlasCell cell, Canvas canvas, TileKey key) noexcept;
@@ -203,8 +205,9 @@ struct TileTransfersState {
     TileTransferSlot count{kTileTransferSlotsDefault}; // active slots [0, count), set at startup
 };
 
-// Loaded, not visible this frame, persisted, with no transfer in flight and not in the stroke.
-[[nodiscard]] bool TileEvictable(Canvas canvas, const TileState& tile) noexcept;
+// Loaded, persisted, with no transfer in flight and not in the active action. Unless `allowVisible` is true,
+// tiles visible this frame are excluded.
+[[nodiscard]] bool TileEvictable(Canvas canvas, const TileState& tile, bool allowVisible = false) noexcept;
 // Frees its cell; the GPU may still read it in a frame in flight, its next fill is recorded after that frame.
 void TileEvict(TileState& tile) noexcept;
 
