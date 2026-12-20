@@ -657,6 +657,17 @@ void FillTo(StrokeState& stroke, StrokePoint point) noexcept {
     FillTouch(stroke);
 }
 
+void TransformTouchBounds(StrokeState& stroke, const SelectionBounds& box) noexcept {
+    const double originX = static_cast<double>(stroke.origin.x) * kTileSize;
+    const double originY = static_cast<double>(stroke.origin.y) * kTileSize;
+    const Layer selection = gAppState.canvases[stroke.canvas].selection;
+    for (const Layer layer : {stroke.layer, selection}) {
+        BoxTouch(stroke, layer, static_cast<float>(box.minX - 1.0 - originX),
+                 static_cast<float>(box.minY - 1.0 - originY), static_cast<float>(box.maxX + 1.0 - originX),
+                 static_cast<float>(box.maxY + 1.0 - originY), 0, true);
+    }
+}
+
 // Where the pixels lifted from under the selection's bounds land through `transform`, and a texel around for the
 // filtering, in canvas units from the stroke's origin tile: recomputed in the layer and in the selection.
 void TransformTouch(StrokeState& stroke, const StrokeTransform& transform) noexcept {
@@ -667,13 +678,7 @@ void TransformTouch(StrokeState& stroke, const StrokeTransform& transform) noexc
                                                                      .maxX = source.maxX + 1.0,
                                                                      .maxY = source.maxY + 1.0,
                                                                  });
-    const double originX = static_cast<double>(stroke.origin.x) * kTileSize;
-    const double originY = static_cast<double>(stroke.origin.y) * kTileSize;
-    const Layer selection = gAppState.canvases[stroke.canvas].selection;
-    for (const Layer layer : {stroke.layer, selection}) {
-        BoxTouch(stroke, layer, static_cast<float>(box.minX - originX), static_cast<float>(box.minY - originY),
-                 static_cast<float>(box.maxX - originX), static_cast<float>(box.maxY - originY), 0, true);
-    }
+    TransformTouchBounds(stroke, box);
 }
 
 // Sets a selection tile directly to an immutable constant cell (kSelectionCellSolid or kSelectionCellClear) with zero
@@ -1241,6 +1246,45 @@ void StrokeTo(StrokePoint point) noexcept {
     }
 }
 
+void StrokeQuadTo(std::span<const std::pair<double, double>, 4> corners) noexcept {
+    ZoneScopedN("StrokeQuadTo");
+    StrokeState& stroke = gAppState.stroke;
+    MIDORI_ASSERT(stroke.canvas != kCanvasInvalid && !stroke.ended && stroke.shape == StrokeShape::Lasso,
+                  "no lasso stroke for quad");
+    if (!stroke.symmetries.empty()) {
+        ContoursTouch(stroke, 0);
+        stroke.polygon.assign(corners.begin(), corners.end());
+        stroke.dabs.clear();
+        ContoursEmit(stroke, stroke.polygon);
+        ContoursTouch(stroke, 0);
+    } else {
+        if (stroke.dabs.size() >= 3) {
+            for (std::size_t i = 1; i + 1 < stroke.dabs.size(); ++i) {
+                TriangleTouch(stroke, stroke.layer, stroke.dabs[0].x, stroke.dabs[0].y, stroke.dabs[i].x,
+                              stroke.dabs[i].y, stroke.dabs[i + 1].x, stroke.dabs[i + 1].y, 0, false);
+            }
+        }
+        stroke.dabs.clear();
+        for (const auto& [cx, cy] : corners) {
+            stroke.dabs.push_back(StrokeDab{
+                .x = static_cast<float>(cx - (static_cast<double>(stroke.origin.x) * kTileSize)),
+                .y = static_cast<float>(cy - (static_cast<double>(stroke.origin.y) * kTileSize)),
+                .radius = 0.0f,
+                .width = 0.0f,
+                .height = 0.0f,
+                .inputs = {},
+                .params = {},
+            });
+        }
+        TriangleTouch(stroke, stroke.layer, stroke.dabs[0].x, stroke.dabs[0].y, stroke.dabs[1].x, stroke.dabs[1].y,
+                      stroke.dabs[2].x, stroke.dabs[2].y, 0, StrokeCreates(stroke.mode));
+        TriangleTouch(stroke, stroke.layer, stroke.dabs[0].x, stroke.dabs[0].y, stroke.dabs[2].x, stroke.dabs[2].y,
+                      stroke.dabs[3].x, stroke.dabs[3].y, 0, StrokeCreates(stroke.mode));
+    }
+    stroke.last.x = corners[2].first;
+    stroke.last.y = corners[2].second;
+}
+
 StrokeStamp StrokeStampAt(const MdslBrush& source, const BrushState& brush,
                           std::span<const float, kMdslCurveFloats> curves, const MdslDab& inputs) noexcept {
     StrokeStamp stamp{};
@@ -1278,10 +1322,24 @@ void StrokeTransformTo(const StrokeTransform& transform) noexcept {
     StrokeState& stroke = gAppState.stroke;
     MIDORI_ASSERT(stroke.canvas != kCanvasInvalid && !stroke.ended && stroke.shape == StrokeShape::Transform,
                   "no transform to move");
-    if (stroke.transform == transform) {
+    if (stroke.transform == transform && !stroke.warp.active) {
         return;
     }
     stroke.transform = transform;
+    stroke.warp.active = false;
+    stroke.transformDirty = true;
+    gAppState.canvases[stroke.canvas].modified = true;
+}
+
+void StrokeWarpTo(const StrokeBezierWarp& warp) noexcept {
+    ZoneScopedN("StrokeWarpTo");
+    StrokeState& stroke = gAppState.stroke;
+    MIDORI_ASSERT(stroke.canvas != kCanvasInvalid && !stroke.ended && stroke.shape == StrokeShape::Transform,
+                  "no transform to warp");
+    if (stroke.warp == warp) {
+        return;
+    }
+    stroke.warp = warp;
     stroke.transformDirty = true;
     gAppState.canvases[stroke.canvas].modified = true;
 }
@@ -1350,10 +1408,19 @@ void StrokeUpdate() noexcept {
     }
     if (stroke.shape == StrokeShape::Transform && stroke.transformDirty) {
         ZoneScopedN("StrokeTransformTouch");
-        if (stroke.transform != stroke.transformApplied) {
-            TransformTouch(stroke, stroke.transformApplied);
+        if (stroke.transform != stroke.transformApplied || stroke.warp != stroke.warpApplied) {
+            if (stroke.warpApplied.active) {
+                TransformTouchBounds(stroke, StrokeBezierWarpBounds(stroke.warpApplied));
+            } else {
+                TransformTouch(stroke, stroke.transformApplied);
+            }
             stroke.transformApplied = stroke.transform;
-            TransformTouch(stroke, stroke.transformApplied);
+            stroke.warpApplied = stroke.warp;
+            if (stroke.warpApplied.active) {
+                TransformTouchBounds(stroke, StrokeBezierWarpBounds(stroke.warpApplied));
+            } else {
+                TransformTouch(stroke, stroke.transformApplied);
+            }
         }
         stroke.transformDirty = false;
     }

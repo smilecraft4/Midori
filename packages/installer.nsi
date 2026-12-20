@@ -67,6 +67,7 @@ Section "-Application Files" SecCore
 
     SetOutPath "$INSTDIR"
     File "${NSIS_BIN_DIR}\${APP_EXE}"
+    File "${SOURCE_DIR}\THIRD_PARTY_LICENSES.txt"
 
     SetOutPath "$INSTDIR\lang"
     File "${SOURCE_DIR}\data\lang\*.json"
@@ -120,6 +121,7 @@ SectionEnd
 
 Section "Uninstall"
     Delete "$INSTDIR\${APP_EXE}"
+    Delete "$INSTDIR\THIRD_PARTY_LICENSES.txt"
     Delete "$INSTDIR\${APP_UNINST}"
     Delete "$INSTDIR\lang\*.json"
     RMDir "$INSTDIR\lang"

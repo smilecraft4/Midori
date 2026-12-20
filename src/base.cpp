@@ -23,7 +23,8 @@ Result<void> LogInit() noexcept {
     sinks.push_back(std::make_shared<spdlog::sinks::basic_file_sink_mt>(logPath.string(), true));
 
     auto logger = std::make_shared<spdlog::logger>("midori", sinks.begin(), sinks.end());
-    logger->set_level(static_cast<spdlog::level::level_enum>(SPDLOG_ACTIVE_LEVEL));
+    // Default to info and up; trace/debug remain compiled in (Debug) and can be opted into at runtime.
+    logger->set_level(spdlog::level::info);
     logger->flush_on(spdlog::level::info);
     spdlog::set_default_logger(std::move(logger));
     return {};

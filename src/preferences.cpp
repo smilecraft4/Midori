@@ -42,6 +42,12 @@ constexpr std::array<std::string_view, std::to_underlying(RulerKind::Count_)> kR
     "line",
     "symmetryAxial",
     "symmetryRadial",
+    "perspective",
+};
+constexpr std::array<std::string_view, std::to_underlying(PerspectiveMode::Count_)> kPerspectiveModeNames = {
+    "onePoint",
+    "twoPoint",
+    "threePoint",
 };
 constexpr std::array<std::string_view, std::to_underlying(EyedropperSource::Count_)> kEyedropperSourceNames = {
     "canvas",
@@ -467,6 +473,21 @@ ToolState ReadTool(const Json& json, ToolsState& tools) noexcept {
     }
     Read(json, "radialCount", tool.radialCount);
     tool.radialCount = std::clamp(tool.radialCount, kRadialSymmetryMin, kRadialSymmetryMax);
+    if (const int perspMode = ReadName(json, "perspectiveMode", kPerspectiveModeNames); perspMode >= 0) {
+        tool.perspectiveMode = static_cast<PerspectiveMode>(perspMode);
+    }
+    Read(json, "perspectiveFov", tool.perspectiveFov, static_cast<float>(kPerspectiveFovMin),
+         static_cast<float>(kPerspectiveFovMax));
+    Read(json, "perspectiveHorizon", tool.perspectiveHorizon, static_cast<float>(kPerspectiveHorizonMin),
+         static_cast<float>(kPerspectiveHorizonMax));
+    Read(json, "perspectivePitch", tool.perspectivePitch, static_cast<float>(kPerspectivePitchMin),
+         static_cast<float>(kPerspectivePitchMax));
+    Read(json, "perspectiveRoll", tool.perspectiveRoll, static_cast<float>(kPerspectiveRollMin),
+         static_cast<float>(kPerspectiveRollMax));
+    Read(json, "perspectiveYaw", tool.perspectiveYaw, static_cast<float>(kPerspectiveYawMin),
+         static_cast<float>(kPerspectiveYawMax));
+    Read(json, "perspectiveFisheye", tool.perspectiveFisheye, static_cast<float>(kPerspectiveFisheyeMin),
+         static_cast<float>(kPerspectiveFisheyeMax));
     if (const int shape = ReadName(json, "shape", kToolShapeNames); shape >= 0) {
         tool.shape = static_cast<ToolShape>(shape);
     }
@@ -486,6 +507,13 @@ Json ToolJson(const ToolState& tool, const ToolsState& tools) noexcept {
         {"target", kToolTargetNames[std::to_underlying(tool.target)]},
         {"rulerKind", kRulerKindNames[std::to_underlying(tool.rulerKind)]},
         {"radialCount", tool.radialCount},
+        {"perspectiveMode", kPerspectiveModeNames[std::to_underlying(tool.perspectiveMode)]},
+        {"perspectiveFov", tool.perspectiveFov},
+        {"perspectiveHorizon", tool.perspectiveHorizon},
+        {"perspectivePitch", tool.perspectivePitch},
+        {"perspectiveRoll", tool.perspectiveRoll},
+        {"perspectiveYaw", tool.perspectiveYaw},
+        {"perspectiveFisheye", tool.perspectiveFisheye},
         {"shape", kToolShapeNames[std::to_underlying(tool.shape)]},
         {"blendMode", kBlendModeNames[std::to_underlying(tool.blendMode)]},
         {"selectionOp", kSelectionOpNames[std::to_underlying(tool.selectionOp)]},
@@ -546,6 +574,10 @@ void ToolsDefault(ToolsState& tools, const Json& preferences) noexcept {
         ToolMake(13, "Radial Symmetry", ToolTarget::Ruler, ToolShape::Path, BlendMode::Normal, tools);
     radialSym.rulerKind = RulerKind::SymmetryRadial;
     tools.library.push_back(radialSym);
+    ToolState perspRuler =
+        ToolMake(14, "Perspective Ruler", ToolTarget::Ruler, ToolShape::Path, BlendMode::Normal, tools);
+    perspRuler.rulerKind = RulerKind::Perspective;
+    tools.library.push_back(perspRuler);
     tools.slots = {
         ToolbarSlot{.tools = {1, 2}, .id = 1, .last = 1},
         ToolbarSlot{.tools = {3, 4}, .id = 2, .last = 3},
@@ -553,7 +585,7 @@ void ToolsDefault(ToolsState& tools, const Json& preferences) noexcept {
         ToolbarSlot{.tools = {7, 8}, .id = 4, .last = 7},
         ToolbarSlot{.tools = {9}, .id = 5, .last = 9},
         ToolbarSlot{.tools = {10}, .id = 6, .last = 10},
-        ToolbarSlot{.tools = {11, 12, 13}, .id = 7, .last = 11},
+        ToolbarSlot{.tools = {11, 12, 13, 14}, .id = 7, .last = 11},
     };
     tools.current = 1;
     tools.slot = 1;
@@ -632,6 +664,10 @@ Result<Preferences> PreferencesLoad() noexcept {
          static_cast<int>(kTileTransferSlotsMax));
     preferences.tileTransferSlots = static_cast<TileTransferSlot>(tileTransferSlots);
     Read(root, "transparentWindow", preferences.transparentWindow);
+    Read(root, "vsync", preferences.vsync);
+    int maxFps = static_cast<int>(preferences.maxFps);
+    Read(root, "maxFps", maxFps, 0, 360);
+    preferences.maxFps = static_cast<std::uint32_t>(maxFps);
     Read(root, "zoomDefault", preferences.zoomDefault, kViewportZoomMin, kViewportZoomMax);
     Read(root, "zoomMin", preferences.zoomMin, kViewportZoomMin, kViewportZoomMax);
     Read(root, "zoomMax", preferences.zoomMax, kViewportZoomMin, kViewportZoomMax);
@@ -753,6 +789,8 @@ Result<void> PreferencesSave(const Preferences& preferences) noexcept {
         {"historyDiskBudgetMb", preferences.historyDiskBudgetMb},
         {"tileTransferSlots", preferences.tileTransferSlots},
         {"transparentWindow", preferences.transparentWindow},
+        {"vsync", preferences.vsync},
+        {"maxFps", preferences.maxFps},
         {"zoomDefault", preferences.zoomDefault},
         {"zoomMin", preferences.zoomMin},
         {"zoomMax", preferences.zoomMax},

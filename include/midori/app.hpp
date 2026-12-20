@@ -112,13 +112,22 @@ struct TransformParams {
 struct TransformState {
     TransformParams params;
     TransformParams start; // as the drag started
-    double pointerStartX;  // canvas units
+    PerspectivePlaneFrame planeFrame;
+    SelectionBounds planeBounds;     // tight bounds of the selection in plane space [minP, maxP] x [minQ, maxQ]
+    StrokeTransform planeFromSource; // maps original canvas pixels -> plane space (baseQuad^-1 * preTransform)
+    std::array<StrokeTransformPoint, 16> planeSourcePQ{}; // 4x4 source sample coords in plane space (for fisheye warp)
+    StrokeBezierWarp warpStart;      // Bezier warp snapshot as a warp drag started
+    double pointerStartX;            // canvas units
     double pointerStartY;
     TransformDrag drag{};
-    std::int8_t handleX{}; // Scale and Distort: -1, 0 or 1 along the box's x axis, where the handle is
+    PerspectivePlane plane{PerspectivePlane::None};
+    std::int8_t handleX{};   // Scale and Distort: -1, 0 or 1 along the box's x axis, where the handle is
     std::int8_t handleY{};
-    bool wasModified{};    // the canvas's before the transform, put back when canceled
-    bool held{};           // begun by a drag with Ctrl held: applied once Ctrl is up and the drag over
+    std::int8_t warpPoint{-1}; // 0..15 when dragging a Bezier warp control point, -1 to move the whole warp
+    bool warpActive{};       // true when editing the 4x4 bicubic Bezier warp
+    bool planeSourcePQValid{}; // true when `planeSourcePQ` holds valid 4x4 plane-space samples for fisheye warp
+    bool wasModified{};      // the canvas's before the transform, put back when canceled
+    bool held{};             // begun by a drag with Ctrl held: applied once Ctrl is up and the drag over
 };
 
 // A transform's box as a view shows it: the transform in progress, or with Ctrl held the selection's, which a drag
@@ -126,7 +135,11 @@ struct TransformState {
 struct TransformBox {
     StrokeTransform transform;
     SelectionBounds source;
+    StrokeBezierWarp warp;
+    StrokeBezierWarp cageWarp; // curved visual cage when transforming on a fisheye perspective plane
     CanvasView view;
+    PerspectivePlane plane{PerspectivePlane::None};
+    bool hasPerspective{};
 };
 
 // A live hue/saturation/contrast (ColorTweak) or Bezier curve levels (Levels) adjustment on the active layer's
@@ -278,8 +291,10 @@ struct RulerDragState {
         std::uint32_t id;
         LineRuler line;
         RadialSymmetry radial;
+        PerspectiveRuler perspective;
     };
     std::vector<SavedRuler> moved; // original positions of every selected ruler being moved
+    std::vector<Ruler> beforeDrag; // full ruler snapshot before drag for ruler undo history
     Ruler handleStart;             // original ruler whose handle is being dragged
     double startX{};               // canvas units at press
     double startY{};
@@ -362,7 +377,12 @@ struct AppState {
     TagDragState tagDrag;
     ExportZoneDragState exportZoneDrag;
     RulerDragState rulerDrag;
-    std::uint32_t strokeRulerId{}; // ruler id locked for the active stroke, 0 for none
+    std::uint32_t strokeRulerId{};            // ruler id locked for the active stroke, 0 for none
+    std::uint8_t strokePerspectiveAxis{0xFF}; // locked perspective axis (0..2), or kPerspectiveAxisNone
+    bool strokePerspectivePending{};          // true while awaiting deadzone to auto-detect perspective axis
+    double strokeKnotX{};                     // pinned perspective knot (stroke start) in canvas units
+    double strokeKnotY{};
+    PerspectivePlaneFrame strokeSelectPlane;  // active plane frame during a perspective box selection drag
     EyedropperState eyedropper;
     ExportState exporting;
     std::vector<ExportJob> exportQueue;
@@ -395,6 +415,8 @@ struct AppState {
     std::uint32_t systemRamMb{};                                // detected system physical RAM in MiB (0 if unknown)
     bool transparentWindow{false};                     // preference: DirectComposition alpha window (restart required)
     bool transparentWindowActive{false};               // active mode captured at startup
+    bool vsync{true};                                  // preference: Present(1, 0) vs uncapped Present(0, ALLOW_TEARING)
+    std::uint32_t maxFps{0};                           // preference: render FPS cap (0 = unlimited, 30..360)
     float zoomDefault{1.0f};                           // the zoom a new or reset view takes
     float zoomMin{kViewportZoomMin};                   // the settings' limits of every view
     float zoomMax{kViewportZoomMax};
@@ -494,10 +516,28 @@ void AppTagDelete(Window window, std::uint32_t tag) noexcept;
 // Export zones on the window's canvas, outside history.
 void AppExportZoneNew(Window window, bool fromSelection = false) noexcept;
 
+// Sets the active transform's perspective plane (None = 2D, or XY/XZ/YZ ground-truth plane in the active rig).
+void AppTransformSetPlane(Window window, PerspectivePlane plane) noexcept;
+// Toggles bicubic Bezier warp mode on the active transform.
+void AppTransformToggleWarp(Window window) noexcept;
+
 // Snaps a canvas point `(x, y)` on `view` to the canvas's rulers when `canvas.rulerSnap` is enabled.
 // When `lockedId != 0`, snaps directly to that ruler regardless of distance (used during an active stroke).
 [[nodiscard]] RulerSnap AppRulerSnapForView(CanvasView view, double x, double y,
                                             std::uint32_t lockedId = 0) noexcept;
+
+// Creates a new perspective ruler centered in `window`'s active view using the current tool's perspective settings.
+void AppRulerPerspectiveCreate(Window window) noexcept;
+// Cycles the active perspective ruler's locked axis (`delta < 0` previous, `delta > 0` next, through Auto + enabled VPs).
+void AppRulerPerspectiveCycleAxis(Window window, int delta) noexcept;
+// Returns the currently active enabled perspective ruler on `canvas` (selected one first, otherwise last enabled), or
+// nullptr if none exists.
+[[nodiscard]] Ruler* AppActivePerspectiveRuler(CanvasState& canvas) noexcept;
+[[nodiscard]] const Ruler* AppActivePerspectiveRuler(const CanvasState& canvas) noexcept;
+// Separate ruler undo/redo stack (only active when the Ruler tool is selected).
+void AppRulerHistoryPush(CanvasState& canvas, std::vector<Ruler> before) noexcept;
+void AppRulerUndo(Window window) noexcept;
+void AppRulerRedo(Window window) noexcept;
 
 // A left drag picks a color rather than paints or selects: the current tool is a Color tool, or a Layer tool in paint
 // mode (not erasing) while a tool.eyedropper binding is held.

@@ -285,6 +285,9 @@ void CanvasViewDetach(CanvasView view) noexcept {
     }
     if (gAppState.stroke.view == view) {
         gAppState.strokeRulerId = 0;
+        gAppState.strokePerspectiveAxis = kPerspectiveAxisNone;
+        gAppState.strokePerspectivePending = false;
+        gAppState.strokeSelectPlane = {};
         StrokeRelease();
     }
     if (!CanvasShownElsewhere(canvas, kCanvasViewInvalid)) {
@@ -1762,6 +1765,108 @@ struct CanvasPoint {
     return params.distort == StrokeTransform{} ? transform : TransformCompose(transform, params.distort);
 }
 
+[[nodiscard]] bool TransformPlaneQuad(const TransformParams& params, const SelectionBounds& planeBounds,
+                                      const PerspectivePlaneFrame& frame, StrokeTransform& out) noexcept {
+    if (!frame.valid) {
+        out = TransformMatrix(params, planeBounds);
+        return TransformLiftable(out, planeBounds);
+    }
+    const double centerP = (planeBounds.minX + planeBounds.maxX) * 0.5;
+    const double centerQ = (planeBounds.minY + planeBounds.maxY) * 0.5;
+    const double halfW = (planeBounds.maxX - planeBounds.minX) * 0.5;
+    const double halfH = (planeBounds.maxY - planeBounds.minY) * 0.5;
+    const double c = std::cos(params.rotation);
+    const double s = std::sin(params.rotation);
+    constexpr std::array<std::array<double, 2>, 4> kCornerSigns = {{{-1.0, -1.0}, {1.0, -1.0}, {1.0, 1.0}, {-1.0, 1.0}}};
+    std::array<CanvasPoint, 4> corners{};
+    for (std::size_t i = 0; i < 4; ++i) {
+        const double lx = kCornerSigns[i][0] * halfW * params.scaleX;
+        const double ly = kCornerSigns[i][1] * halfH * params.scaleY;
+        // True rigid 2D rotation inside the orthonormal 3D plane (rotation around the plane's 3D normal).
+        const double p = centerP + params.offsetX + (c * lx) - (s * ly);
+        const double q = centerQ + params.offsetY + (s * lx) + (c * ly);
+        if (!PerspectivePlaneProject(frame, p, q, corners[i].x, corners[i].y)) {
+            return false;
+        }
+    }
+    StrokeTransform quad = TransformQuad(planeBounds, corners);
+    if (params.distort != StrokeTransform{}) {
+        quad = TransformCompose(quad, params.distort);
+    }
+    if (!TransformLiftable(quad, planeBounds)) {
+        return false;
+    }
+    out = quad;
+    return true;
+}
+
+[[nodiscard]] bool TransformPlaneCageWarp(const TransformParams& params, const SelectionBounds& planeBounds,
+                                          const PerspectivePlaneFrame& frame, StrokeBezierWarp& out) noexcept {
+    if (!frame.valid) {
+        return false;
+    }
+    const double centerP = (planeBounds.minX + planeBounds.maxX) * 0.5;
+    const double centerQ = (planeBounds.minY + planeBounds.maxY) * 0.5;
+    const double halfW = (planeBounds.maxX - planeBounds.minX) * 0.5;
+    const double halfH = (planeBounds.maxY - planeBounds.minY) * 0.5;
+    const double c = std::cos(params.rotation);
+    const double s = std::sin(params.rotation);
+    std::array<StrokeTransformPoint, 16> samples{};
+    for (std::size_t r = 0; r < 4; ++r) {
+        const double sy = ((static_cast<double>(r) / 3.0) * 2.0) - 1.0;
+        const double ly = sy * halfH * params.scaleY;
+        for (std::size_t col = 0; col < 4; ++col) {
+            const double sx = ((static_cast<double>(col) / 3.0) * 2.0) - 1.0;
+            const double lx = sx * halfW * params.scaleX;
+            const double p = centerP + params.offsetX + (c * lx) - (s * ly);
+            const double q = centerQ + params.offsetY + (s * lx) + (c * ly);
+            double ox = 0.0;
+            double oy = 0.0;
+            if (!PerspectivePlaneProject(frame, p, q, ox, oy)) {
+                return false;
+            }
+            samples[(r * 4) + col] = StrokeTransformPoint{.x = ox, .y = oy};
+        }
+    }
+    out = StrokeBezierWarpFromSamples(samples);
+    return true;
+}
+
+[[nodiscard]] bool TransformPlanePixelWarp(const TransformParams& params, const SelectionBounds& planeBounds,
+                                           const std::array<StrokeTransformPoint, 16>& sourcePQ,
+                                           const PerspectivePlaneFrame& frame, StrokeBezierWarp& out) noexcept {
+    if (!frame.valid) {
+        return false;
+    }
+    const double centerP = (planeBounds.minX + planeBounds.maxX) * 0.5;
+    const double centerQ = (planeBounds.minY + planeBounds.maxY) * 0.5;
+    const double c = std::cos(params.rotation);
+    const double s = std::sin(params.rotation);
+    std::array<StrokeTransformPoint, 16> samples{};
+    for (std::size_t i = 0; i < 16; ++i) {
+        const double lx = (sourcePQ[i].x - centerP) * params.scaleX;
+        const double ly = (sourcePQ[i].y - centerQ) * params.scaleY;
+        const double p = centerP + params.offsetX + (c * lx) - (s * ly);
+        const double q = centerQ + params.offsetY + (s * lx) + (c * ly);
+        double ox = 0.0;
+        double oy = 0.0;
+        if (!PerspectivePlaneProject(frame, p, q, ox, oy)) {
+            return false;
+        }
+        samples[i] = StrokeTransformPoint{.x = ox, .y = oy};
+    }
+    out = StrokeBezierWarpFromSamples(samples);
+    return true;
+}
+
+[[nodiscard]] StrokeTransform TransformPlanePixelMatrix(const TransformState& transform,
+                                                        const StrokeTransform& curPlaneQuad) noexcept {
+    if (transform.plane == PerspectivePlane::None) {
+        return curPlaneQuad;
+    }
+    return TransformCompose(curPlaneQuad, transform.planeFromSource);
+}
+
 // Where the transform puts the point of the source box half its size from the center along each axis times `handle`.
 [[nodiscard]] CanvasPoint TransformPoint(const StrokeTransform& transform, const SelectionBounds& source,
                                          double handleX, double handleY) noexcept {
@@ -1769,6 +1874,120 @@ struct CanvasPoint {
     const double y = ((source.minY + source.maxY) * 0.5) + (handleY * (source.maxY - source.minY) * 0.5);
     const StrokeTransformPoint to = StrokeTransformApply(transform, x, y);
     return CanvasPoint{.x = to.x, .y = to.y};
+}
+
+void TransformApplyPlane(PerspectivePlane plane) noexcept {
+    AppState& app = gAppState;
+    if (!AppTransforming()) {
+        return;
+    }
+    CanvasState& canvas = app.canvases[app.stroke.canvas];
+    const Ruler* persp = AppActivePerspectiveRuler(canvas);
+    if (!persp && plane != PerspectivePlane::None) {
+        return;
+    }
+    TransformState& transform = app.transform;
+    const SelectionBounds& srcBounds = app.stroke.selectionBefore;
+    const StrokeTransform curPixels = app.stroke.transform;
+
+    if (plane == PerspectivePlane::None) {
+        // Return to 2D bounding box without touching the current pixels.
+        TransformParams nextParams{};
+        if (curPixels != StrokeTransform{}) {
+            nextParams.distort = curPixels;
+        }
+        transform.plane = PerspectivePlane::None;
+        transform.planeFrame = {};
+        transform.planeBounds = {};
+        transform.planeFromSource = {};
+        transform.planeSourcePQ = {};
+        transform.planeSourcePQValid = false;
+        transform.params = nextParams;
+        transform.start = nextParams;
+        return;
+    }
+
+    // Treat `plane` as the ground-truth 3D plane that the current selection already lies on.
+    const StrokeBezierWarp& curWarp = app.stroke.warp;
+    const CanvasPoint curCenter =
+        curWarp.active
+            ? [&]() noexcept {
+                  const StrokeTransformPoint pt = StrokeBezierWarpEval(curWarp, 0.5, 0.5);
+                  return CanvasPoint{.x = pt.x, .y = pt.y};
+              }()
+            : TransformPoint(curPixels, srcBounds, 0.0, 0.0);
+    const PerspectivePlaneFrame frame = PerspectivePlaneBuild(persp->perspective, plane, curCenter.x, curCenter.y);
+    if (!frame.valid) {
+        return;
+    }
+
+    // Fit the perspective cage tightly around the current selection without warping any pixels, and capture the 4x4
+    // source samples in plane space so fisheye moves/scales/rotations bend pixels along the curved rails.
+    SelectionBounds planeBounds{
+        .minX = std::numeric_limits<double>::max(),
+        .minY = std::numeric_limits<double>::max(),
+        .maxX = std::numeric_limits<double>::lowest(),
+        .maxY = std::numeric_limits<double>::lowest(),
+    };
+    std::array<StrokeTransformPoint, 16> sourcePQ{};
+    bool allOk = true;
+    for (std::size_t r = 0; r < 4 && allOk; ++r) {
+        const double v = static_cast<double>(r) / 3.0;
+        const double hy = (v * 2.0) - 1.0;
+        for (std::size_t col = 0; col < 4; ++col) {
+            const double u = static_cast<double>(col) / 3.0;
+            const double hx = (u * 2.0) - 1.0;
+            const CanvasPoint pt = curWarp.active
+                                     ? [&]() noexcept {
+                                           const StrokeTransformPoint wp = StrokeBezierWarpEval(curWarp, u, v);
+                                           return CanvasPoint{.x = wp.x, .y = wp.y};
+                                       }()
+                                     : TransformPoint(curPixels, srcBounds, hx, hy);
+            double p = 0.0;
+            double q = 0.0;
+            if (!PerspectivePlaneUnproject(frame, pt.x, pt.y, p, q)) {
+                allOk = false;
+                break;
+            }
+            sourcePQ[(r * 4) + col] = StrokeTransformPoint{.x = p, .y = q};
+            planeBounds.minX = std::min(planeBounds.minX, p);
+            planeBounds.maxX = std::max(planeBounds.maxX, p);
+            planeBounds.minY = std::min(planeBounds.minY, q);
+            planeBounds.maxY = std::max(planeBounds.maxY, q);
+        }
+    }
+    if (!allOk || (planeBounds.maxX - planeBounds.minX) < 1.0 || (planeBounds.maxY - planeBounds.minY) < 1.0) {
+        const double halfW = std::max((srcBounds.maxX - srcBounds.minX) * 0.5, 1.0);
+        const double halfH = std::max((srcBounds.maxY - srcBounds.minY) * 0.5, 1.0);
+        planeBounds = SelectionBounds{.minX = -halfW, .minY = -halfH, .maxX = halfW, .maxY = halfH};
+        allOk = false;
+    }
+
+    const TransformParams identity{};
+    StrokeTransform baseQuad{};
+    if (!TransformPlaneQuad(identity, planeBounds, frame, baseQuad)) {
+        return;
+    }
+    // At identity params, baseQuad * planeFromSource == curPixels (zero pixel change).
+    transform.plane = plane;
+    transform.planeFrame = frame;
+    transform.planeBounds = planeBounds;
+    transform.planeFromSource = TransformCompose(TransformInverse(baseQuad), curPixels);
+    transform.planeSourcePQ = sourcePQ;
+    transform.planeSourcePQValid = allOk;
+    transform.params = identity;
+    transform.start = identity;
+}
+
+void TransformCyclePlane(int delta) noexcept {
+    if (!AppTransforming()) {
+        return;
+    }
+    constexpr int kCount = static_cast<int>(PerspectivePlane::Count_);
+    const int step = delta >= 0 ? 1 : -1;
+    const auto nextPlane =
+        static_cast<PerspectivePlane>((static_cast<int>(gAppState.transform.plane) + step + kCount) % kCount);
+    TransformApplyPlane(nextPlane);
 }
 
 struct TransformHit {
@@ -1789,12 +2008,39 @@ struct TransformHit {
             if (x == 0 && y == 0) {
                 continue;
             }
-            const CanvasPoint handle = TransformPoint(box.transform, box.source, x, y);
+            const CanvasPoint handle = box.cageWarp.active
+                                         ? [&]() noexcept {
+                                               const StrokeTransformPoint wp = StrokeBezierWarpEval(
+                                                   box.cageWarp, (static_cast<double>(x) + 1.0) * 0.5,
+                                                   (static_cast<double>(y) + 1.0) * 0.5);
+                                               return CanvasPoint{.x = wp.x, .y = wp.y};
+                                           }()
+                                         : TransformPoint(box.transform, box.source, x, y);
             if (std::hypot(point.x - handle.x, point.y - handle.y) <= reach) {
                 return TransformHit{
                     .drag = distort ? TransformDrag::Distort : TransformDrag::Scale, .handleX = x, .handleY = y};
             }
         }
+    }
+    if (box.cageWarp.active && AppTransforming() && gAppState.transform.planeFrame.valid) {
+        const TransformState& tr = gAppState.transform;
+        double p = 0.0;
+        double q = 0.0;
+        bool inside = false;
+        if (PerspectivePlaneUnproject(tr.planeFrame, point.x, point.y, p, q)) {
+            const double centerP = (tr.planeBounds.minX + tr.planeBounds.maxX) * 0.5;
+            const double centerQ = (tr.planeBounds.minY + tr.planeBounds.maxY) * 0.5;
+            const double halfW = (tr.planeBounds.maxX - tr.planeBounds.minX) * 0.5 * std::abs(tr.params.scaleX);
+            const double halfH = (tr.planeBounds.maxY - tr.planeBounds.minY) * 0.5 * std::abs(tr.params.scaleY);
+            const double relP = p - (centerP + tr.params.offsetX);
+            const double relQ = q - (centerQ + tr.params.offsetY);
+            const double c = std::cos(tr.params.rotation);
+            const double s = std::sin(tr.params.rotation);
+            const double lx = (c * relP) + (s * relQ);
+            const double ly = (-s * relP) + (c * relQ);
+            inside = std::abs(lx) <= halfW && std::abs(ly) <= halfH;
+        }
+        return TransformHit{.drag = inside ? TransformDrag::Move : TransformDrag::Rotate, .handleX = 0, .handleY = 0};
     }
     const StrokeTransform inverse = TransformInverse(box.transform);
     const double w = (inverse.wx * point.x) + (inverse.wy * point.y) + inverse.w;
@@ -1828,6 +2074,30 @@ struct TransformHit {
 // The drag's, or what a press there would start.
 [[nodiscard]] WindowCursor TransformCursor(const TransformBox& box) noexcept {
     const TransformState& transform = gAppState.transform;
+    if (box.warp.active) {
+        if (AppTransforming() && transform.drag != TransformDrag::None) {
+            return WindowCursor::Move;
+        }
+        const auto point = CanvasPointUnderPointer(box.view, 1.0f);
+        if (!point) {
+            return WindowCursor::Arrow;
+        }
+        const double hitRadius =
+            kTransformHandleReachDips / std::max(std::abs(gAppState.canvasViews[box.view].viewport.zoomX), 1e-6f);
+        const double hitR2 = hitRadius * hitRadius;
+        for (std::size_t i = 0; i < 16; ++i) {
+            const double dx = point->x - box.warp.pts[i].x;
+            const double dy = point->y - box.warp.pts[i].y;
+            if (dx * dx + dy * dy <= hitR2) {
+                return WindowCursor::Move;
+            }
+        }
+        const SelectionBounds wb = StrokeBezierWarpBounds(box.warp);
+        if (point->x >= wb.minX && point->x <= wb.maxX && point->y >= wb.minY && point->y <= wb.maxY) {
+            return WindowCursor::Move;
+        }
+        return WindowCursor::Arrow;
+    }
     TransformHit hit{.drag = TransformDrag::None, .handleX = 0, .handleY = 0};
     if (AppTransforming()) {
         hit = TransformHit{.drag = transform.drag, .handleX = transform.handleX, .handleY = transform.handleY};
@@ -1880,6 +2150,226 @@ void TransformDragTo(CanvasPoint point) noexcept {
     const double height = source.maxY - source.minY;
     const double hx = transform.handleX;
     const double hy = transform.handleY;
+    if (transform.warpActive) {
+        double dx = point.x - transform.pointerStartX;
+        double dy = point.y - transform.pointerStartY;
+        if (alt) {
+            if (std::abs(dx) >= std::abs(dy)) {
+                dy = 0.0;
+            } else {
+                dx = 0.0;
+            }
+        }
+        StrokeBezierWarp next = transform.warpStart;
+        const bool independent = HasAnyFlag(app.keyMods, KeyMod::Ctrl);
+        if (transform.warpPoint < 0) {
+            for (StrokeTransformPoint& pt : next.pts) {
+                pt.x += dx;
+                pt.y += dy;
+            }
+        } else {
+            const int idx = transform.warpPoint;
+            const int r = idx / 4;
+            const int c = idx % 4;
+            next.pts[static_cast<std::size_t>(idx)].x += dx;
+            next.pts[static_cast<std::size_t>(idx)].y += dy;
+            const bool isCorner = (r == 0 || r == 3) && (c == 0 || c == 3);
+            if (isCorner && !independent) {
+                // Move adjacent edge tangent handles with the corner and gently follow with the adjacent interior point.
+                const int adjC = c == 0 ? 1 : 2;
+                const int adjR = r == 0 ? 1 : 2;
+                next.pts[static_cast<std::size_t>((r * 4) + adjC)].x += dx;
+                next.pts[static_cast<std::size_t>((r * 4) + adjC)].y += dy;
+                next.pts[static_cast<std::size_t>((adjR * 4) + c)].x += dx;
+                next.pts[static_cast<std::size_t>((adjR * 4) + c)].y += dy;
+                next.pts[static_cast<std::size_t>((adjR * 4) + adjC)].x += dx * 0.5;
+                next.pts[static_cast<std::size_t>((adjR * 4) + adjC)].y += dy * 0.5;
+            } else if (!isCorner && (r == 0 || r == 3 || c == 0 || c == 3) && !independent) {
+                // Edge tangent handle: gently pull the adjacent interior control point so the surface stays smooth.
+                const int inR = r == 0 ? 1 : (r == 3 ? 2 : r);
+                const int inC = c == 0 ? 1 : (c == 3 ? 2 : c);
+                next.pts[static_cast<std::size_t>((inR * 4) + inC)].x += dx * 0.5;
+                next.pts[static_cast<std::size_t>((inR * 4) + inC)].y += dy * 0.5;
+            }
+        }
+        CanvasState& canvas = app.canvases[app.stroke.canvas];
+        const bool wasModified = canvas.modified;
+        StrokeWarpTo(next);
+        canvas.selectionBounds = StrokeBezierWarpBounds(next);
+        CanvasEdited(canvas.id, wasModified);
+        return;
+    }
+    if (transform.planeFrame.valid) {
+        const PerspectivePlaneFrame& frame = transform.planeFrame;
+        const SelectionBounds& pBounds = transform.planeBounds;
+        const double pWidth = pBounds.maxX - pBounds.minX;
+        const double pHeight = pBounds.maxY - pBounds.minY;
+        const double centerP = (pBounds.minX + pBounds.maxX) * 0.5;
+        const double centerQ = (pBounds.minY + pBounds.maxY) * 0.5;
+        TransformParams params = start;
+        const double c = std::cos(start.rotation);
+        const double s = std::sin(start.rotation);
+        if (transform.drag == TransformDrag::Rotate) {
+            // Drive the 3D in-plane rotation around the plane's fixed normal using the screen-space angle around the
+            // projected box center so dragging never stalls or jumps near the horizon.
+            double boxCx = 0.0;
+            double boxCy = 0.0;
+            if (!PerspectivePlaneProject(frame, centerP + start.offsetX, centerQ + start.offsetY, boxCx, boxCy)) {
+                return;
+            }
+            const double deltaAngle = std::atan2(point.y - boxCy, point.x - boxCx)
+                                    - std::atan2(transform.pointerStartY - boxCy, transform.pointerStartX - boxCx);
+            double sign = 1.0;
+            double ux = 0.0;
+            double uy = 0.0;
+            double vx = 0.0;
+            double vy = 0.0;
+            if (PerspectivePlaneProject(frame, centerP + start.offsetX + 1.0, centerQ + start.offsetY, ux, uy)
+                && PerspectivePlaneProject(frame, centerP + start.offsetX, centerQ + start.offsetY + 1.0, vx, vy)) {
+                const double cross = ((ux - boxCx) * (vy - boxCy)) - ((uy - boxCy) * (vx - boxCx));
+                if (cross < 0.0) {
+                    sign = -1.0;
+                }
+            }
+            params.rotation = start.rotation + (deltaAngle * sign);
+            if (alt) {
+                params.rotation = std::round(params.rotation / kTransformRotationSnap) * kTransformRotationSnap;
+            }
+        } else if (transform.drag == TransformDrag::Distort) {
+            constexpr std::array<std::array<std::int8_t, 2>, 4> kCorners = {{{-1, -1}, {1, -1}, {1, 1}, {-1, 1}}};
+            StrokeTransform before{};
+            if (!TransformPlaneQuad(start, pBounds, frame, before)) {
+                return;
+            }
+            TransformParams flatStart = start;
+            flatStart.distort = {};
+            StrokeTransform flatBase{};
+            if (!TransformPlaneQuad(flatStart, pBounds, frame, flatBase)) {
+                return;
+            }
+            std::array<CanvasPoint, 4> corners{};
+            for (std::size_t i = 0; i < kCorners.size(); ++i) {
+                corners[i] = TransformPoint(before, pBounds, kCorners[i][0], kCorners[i][1]);
+                if ((transform.handleX == 0 || kCorners[i][0] == transform.handleX)
+                    && (transform.handleY == 0 || kCorners[i][1] == transform.handleY)) {
+                    corners[i].x += point.x - transform.pointerStartX;
+                    corners[i].y += point.y - transform.pointerStartY;
+                }
+            }
+            const StrokeTransform quad = TransformQuad(pBounds, corners);
+            if (!TransformLiftable(quad, pBounds)) {
+                return;
+            }
+            params.distort = TransformCompose(TransformInverse(flatBase), quad);
+        } else {
+            double curP = 0.0;
+            double curQ = 0.0;
+            double startP = 0.0;
+            double startQ = 0.0;
+            if (!PerspectivePlaneUnproject(frame, point.x, point.y, curP, curQ)
+                || !PerspectivePlaneUnproject(frame, transform.pointerStartX, transform.pointerStartY, startP,
+                                              startQ)) {
+                return;
+            }
+            switch (transform.drag) {
+                case TransformDrag::Move: {
+                    double dp = curP - startP;
+                    double dq = curQ - startQ;
+                    if (alt) {
+                        if (std::abs(dp) >= std::abs(dq)) {
+                            dq = 0.0;
+                        } else {
+                            dp = 0.0;
+                        }
+                    }
+                    params.offsetX = start.offsetX + dp;
+                    params.offsetY = start.offsetY + dq;
+                    break;
+                }
+                case TransformDrag::Scale: {
+                    const double anchorLx = -hx * start.scaleX * pWidth * 0.5;
+                    const double anchorLy = -hy * start.scaleY * pHeight * 0.5;
+                    const double anchorP = centerP + start.offsetX + (c * anchorLx) - (s * anchorLy);
+                    const double anchorQ = centerQ + start.offsetY + (s * anchorLx) + (c * anchorLy);
+                    const double relP = curP - anchorP;
+                    const double relQ = curQ - anchorQ;
+                    const double dx = (c * relP) + (s * relQ);
+                    const double dy = (-s * relP) + (c * relQ);
+                    if (hx != 0.0) {
+                        params.scaleX = dx / (hx * pWidth);
+                    }
+                    if (hy != 0.0) {
+                        params.scaleY = dy / (hy * pHeight);
+                    }
+                    if (shift && hx != 0.0 && hy != 0.0) {
+                        const double vx = start.scaleX * hx * pWidth;
+                        const double vy = start.scaleY * hy * pHeight;
+                        const double along = ((dx * vx) + (dy * vy)) / ((vx * vx) + (vy * vy));
+                        params.scaleX = start.scaleX * along;
+                        params.scaleY = start.scaleY * along;
+                        if (alt) {
+                            if (std::abs(start.scaleX) >= std::abs(start.scaleY)) {
+                                params.scaleX = TransformScaleSnap(params.scaleX);
+                                params.scaleY = start.scaleY * (params.scaleX / start.scaleX);
+                            } else {
+                                params.scaleY = TransformScaleSnap(params.scaleY);
+                                params.scaleX = start.scaleX * (params.scaleY / start.scaleY);
+                            }
+                        }
+                    } else if (alt) {
+                        if (hx != 0.0) {
+                            params.scaleX = TransformScaleSnap(params.scaleX);
+                        }
+                        if (hy != 0.0) {
+                            params.scaleY = TransformScaleSnap(params.scaleY);
+                        }
+                    }
+                    const auto clampScale = [](double sc) {
+                        return std::abs(sc) < kTransformScaleMin ? std::copysign(kTransformScaleMin, sc) : sc;
+                    };
+                    params.scaleX = clampScale(params.scaleX);
+                    params.scaleY = clampScale(params.scaleY);
+                    const double halfX = params.scaleX * hx * pWidth * 0.5;
+                    const double halfY = params.scaleY * hy * pHeight * 0.5;
+                    params.offsetX = anchorP + (c * halfX) - (s * halfY) - centerP;
+                    params.offsetY = anchorQ + (s * halfX) + (c * halfY) - centerQ;
+                    break;
+                }
+                case TransformDrag::Rotate:
+                case TransformDrag::Distort:
+                case TransformDrag::None:
+                    return;
+            }
+        }
+        if (frame.fisheye > 1e-4 && transform.planeSourcePQValid && transform.drag != TransformDrag::Distort) {
+            StrokeBezierWarp pixelWarp{};
+            if (!TransformPlanePixelWarp(params, pBounds, transform.planeSourcePQ, frame, pixelWarp)) {
+                return;
+            }
+            transform.params = params;
+            CanvasState& canvas = app.canvases[app.stroke.canvas];
+            const bool wasModified = canvas.modified;
+            StrokeWarpTo(pixelWarp);
+            canvas.selectionBounds = StrokeBezierWarpBounds(pixelWarp);
+            CanvasEdited(canvas.id, wasModified);
+            return;
+        }
+        StrokeTransform curPlaneQuad{};
+        if (!TransformPlaneQuad(params, pBounds, frame, curPlaneQuad)) {
+            return;
+        }
+        const StrokeTransform pixelMatrix = TransformPlanePixelMatrix(transform, curPlaneQuad);
+        if (!TransformLiftable(pixelMatrix, source)) {
+            return;
+        }
+        transform.params = params;
+        CanvasState& canvas = app.canvases[app.stroke.canvas];
+        const bool wasModified = canvas.modified;
+        StrokeTransformTo(pixelMatrix);
+        canvas.selectionBounds = StrokeTransformBounds(pixelMatrix, source);
+        CanvasEdited(canvas.id, wasModified);
+        return;
+    }
     TransformParams flat = start;
     flat.distort = {};
     const StrokeTransform affine = TransformMatrix(flat, source);
@@ -2054,9 +2544,39 @@ void TransformHoldEnd() noexcept {
             if (!point) {
                 return false;
             }
-            const TransformHit hit = TransformHitTest(
-                TransformBox{.transform = app.stroke.transform, .source = app.stroke.selectionBefore, .view = view},
-                CanvasPoint{.x = point->x, .y = point->y});
+            const auto box = AppTransformBox(event.button.window);
+            if (!box) {
+                return false;
+            }
+            if (transform.warpActive && box->warp.active) {
+                const double reach =
+                    kTransformHandleReachDips / std::max(std::abs(app.canvasViews[view].viewport.zoomX), 1e-6f);
+                // Priority: corners (0, 3, 12, 15), then edge handles, then interior points.
+                constexpr std::array<std::int8_t, 16> kOrder = {0, 3, 12, 15, 1, 2, 4, 7, 8, 11, 13, 14, 5, 6, 9, 10};
+                std::int8_t hitPt = -1;
+                double bestDist = reach;
+                for (const std::int8_t idx : kOrder) {
+                    const StrokeTransformPoint& pt = box->warp.pts[static_cast<std::size_t>(idx)];
+                    const double d = std::hypot(point->x - pt.x, point->y - pt.y);
+                    if (d <= bestDist) {
+                        bestDist = d;
+                        hitPt = idx;
+                    }
+                }
+                const SelectionBounds bounds = StrokeBezierWarpBounds(box->warp);
+                const bool insideBounds = point->x >= bounds.minX && point->x <= bounds.maxX && point->y >= bounds.minY
+                                       && point->y <= bounds.maxY;
+                if (hitPt < 0 && !insideBounds) {
+                    return false;
+                }
+                transform.drag = TransformDrag::Move;
+                transform.warpPoint = hitPt;
+                transform.warpStart = box->warp;
+                transform.pointerStartX = point->x;
+                transform.pointerStartY = point->y;
+                return true;
+            }
+            const TransformHit hit = TransformHitTest(*box, CanvasPoint{.x = point->x, .y = point->y});
             transform.drag = hit.drag;
             transform.handleX = hit.handleX;
             transform.handleY = hit.handleY;
@@ -2076,6 +2596,20 @@ void TransformHoldEnd() noexcept {
         }
         case EventType::Key:
             TransformHoldEnd();
+            if (!uiWants && event.key.inputState == InputState::Press && transform.drag == TransformDrag::None
+                && event.key.key == Key::W && event.key.keyMods == KeyMod::None) {
+                AppTransformToggleWarp(event.key.window);
+                return true;
+            }
+            if (!uiWants && event.key.inputState == InputState::Press && transform.drag == TransformDrag::None
+                && !transform.warpActive && (event.key.key == Key::Left || event.key.key == Key::Right)
+                && event.key.keyMods == KeyMod::None) {
+                const CanvasState& canvas = app.canvases[app.stroke.canvas];
+                if (AppActivePerspectiveRuler(canvas) != nullptr) {
+                    TransformCyclePlane(event.key.key == Key::Right ? 1 : -1);
+                    return true;
+                }
+            }
             if (transform.drag == TransformDrag::Move || transform.drag == TransformDrag::Scale
                 || transform.drag == TransformDrag::Rotate) {
                 if (const auto point = CanvasPointUnderPointer(view, 1.0f)) {
@@ -4734,6 +5268,29 @@ void RulerSetSelected(Ruler& ruler, bool selected) noexcept {
     ruler.selected = selected;
     if (RulerIsSymmetry(ruler.kind)) {
         ruler.enabled = selected;
+    } else if (ruler.kind == RulerKind::Perspective && selected) {
+        ruler.enabled = true;
+    }
+}
+
+void RulerActivatePerspective(CanvasState& canvas, std::uint32_t activeId) noexcept {
+    bool changed = false;
+    for (Ruler& r : canvas.rulers) {
+        if (r.kind == RulerKind::Perspective) {
+            const bool next = r.id == activeId;
+            if (r.enabled != next) {
+                r.enabled = next;
+                changed = true;
+            }
+            if (next) {
+                r.selected = true;
+            }
+        }
+    }
+    if (changed) {
+        const bool wasModified = canvas.modified;
+        canvas.modified = true;
+        CanvasEdited(canvas.id, wasModified);
     }
 }
 
@@ -4773,6 +5330,13 @@ void RulerDragApply(CanvasPoint point) noexcept {
                     if (ruler->radial.cx != nextX || ruler->radial.cy != nextY) {
                         ruler->radial.cx = nextX;
                         ruler->radial.cy = nextY;
+                        changed = true;
+                    }
+                } else if (ruler->kind == RulerKind::Perspective) {
+                    PerspectiveRuler next = saved.perspective;
+                    PerspectiveRigTranslate(next, dx, dy);
+                    if (ruler->perspective.centerX != next.centerX || ruler->perspective.centerY != next.centerY) {
+                        ruler->perspective = next;
                         changed = true;
                     }
                 } else {
@@ -4848,6 +5412,103 @@ void RulerDragApply(CanvasPoint point) noexcept {
                 canvas.modified = true;
                 CanvasEdited(canvas.id, wasModified);
             }
+        } else if (ruler->kind == RulerKind::Perspective) {
+            PerspectiveRuler next = drag.handleStart.perspective;
+            bool modified = false;
+            if (drag.handleIndex < kPerspectiveAxesMax) {
+                const std::uint8_t axisIdx = drag.handleIndex;
+                if (shift && next.mode != PerspectiveMode::OnePoint && (axisIdx == 0 || axisIdx == 2)) {
+                    // Shift-dragging a horizontal VP (X = 0 or Z = 2) rotates both horizontal VPs orthogonally along
+                    // the horizon.
+                    const double rollRad = next.rollDegrees * (std::numbers::pi / 180.0);
+                    const double ux = std::cos(rollRad);
+                    const double uy = std::sin(rollRad);
+                    const double localU = ((point.x - next.centerX) * ux) + ((point.y - next.centerY) * uy);
+                    const double fovRad =
+                        std::clamp(next.fovDegrees, kPerspectiveFovMin, kPerspectiveFovMax) * (std::numbers::pi / 180.0);
+                    const double f = (std::max(next.refSize, 1.0) * 0.5) / std::max(std::tan(fovRad * 0.5), 1e-4);
+                    const double cosP = next.mode == PerspectiveMode::ThreePoint
+                                            ? std::max(std::cos(next.pitchDegrees * (std::numbers::pi / 180.0)), 1e-3)
+                                            : 1.0;
+                    double yawRad = 0.0;
+                    if (axisIdx == 0) {
+                        yawRad = std::atan2(-f, localU * cosP);
+                    } else {
+                        yawRad = std::atan2(localU * cosP, f);
+                    }
+                    double yawDeg = yawRad * (180.0 / std::numbers::pi);
+                    if (yawDeg < kPerspectiveYawMin) {
+                        yawDeg += 180.0;
+                    } else if (yawDeg > kPerspectiveYawMax) {
+                        yawDeg -= 180.0;
+                    }
+                    next.yawDegrees = std::clamp(yawDeg, kPerspectiveYawMin, kPerspectiveYawMax);
+                    PerspectiveRigRebuild(next);
+                    modified = true;
+                } else {
+                    PerspectiveAxisSetVp(next.axes[axisIdx], point.x, point.y);
+                    PerspectiveSyncParamsFromAxes(next);
+                    modified = true;
+                }
+            } else if (drag.handleIndex >= kPerspectiveHandleGuideBase
+                       && drag.handleIndex < kPerspectiveHandleGuideBase + (kPerspectiveAxesMax * 4)) {
+                const std::uint8_t rel = static_cast<std::uint8_t>(drag.handleIndex - kPerspectiveHandleGuideBase);
+                const std::uint8_t axisIdx = rel / 4;
+                const std::uint8_t ptIdx = rel % 4;
+                PerspectiveAxis& axis = next.axes[axisIdx];
+                LineRuler& leg = ptIdx < 2 ? axis.guideA : axis.guideB;
+                const bool isA = (ptIdx % 2) == 0;
+                const double anchorX = isA ? leg.bx : leg.ax;
+                const double anchorY = isA ? leg.by : leg.ay;
+                double targetX = point.x;
+                double targetY = point.y;
+                if (shift) {
+                    RulerAngleSnap(anchorX, anchorY, targetX, targetY);
+                }
+                if (std::hypot(targetX - anchorX, targetY - anchorY) > 1e-3) {
+                    if (isA) {
+                        leg.ax = targetX;
+                        leg.ay = targetY;
+                    } else {
+                        leg.bx = targetX;
+                        leg.by = targetY;
+                    }
+                    PerspectiveAxisUpdateFromGuides(axis);
+                    PerspectiveSyncParamsFromAxes(next);
+                    modified = true;
+                }
+            } else if (drag.handleIndex >= kPerspectiveHandleLegBase
+                       && drag.handleIndex < kPerspectiveHandleLegBase + (kPerspectiveAxesMax * 2)) {
+                // Dragging a guide leg's edge translates the entire leg while keeping its orientation.
+                const std::uint8_t rel = static_cast<std::uint8_t>(drag.handleIndex - kPerspectiveHandleLegBase);
+                const std::uint8_t axisIdx = rel / 2;
+                const bool isGuideA = (rel % 2) == 0;
+                double dx = point.x - drag.startX;
+                double dy = point.y - drag.startY;
+                if (shift) {
+                    if (std::abs(dx) >= std::abs(dy)) {
+                        dy = 0.0;
+                    } else {
+                        dx = 0.0;
+                    }
+                }
+                PerspectiveAxis& axis = next.axes[axisIdx];
+                LineRuler& leg = isGuideA ? axis.guideA : axis.guideB;
+                leg.ax += dx;
+                leg.ay += dy;
+                leg.bx += dx;
+                leg.by += dy;
+                PerspectiveAxisUpdateFromGuides(axis);
+                PerspectiveSyncParamsFromAxes(next);
+                modified = true;
+            }
+            if (modified) {
+                ruler->perspective = next;
+                drag.movedAny = true;
+                const bool wasModified = canvas.modified;
+                canvas.modified = true;
+                CanvasEdited(canvas.id, wasModified);
+            }
         }
     }
 }
@@ -4864,6 +5525,7 @@ void RulerDragCancel() noexcept {
             if (Ruler* ruler = RulerFind(canvas.rulers, saved.id)) {
                 ruler->line = saved.line;
                 ruler->radial = saved.radial;
+                ruler->perspective = saved.perspective;
             }
         }
         canvas.modified = drag.wasModified;
@@ -4880,7 +5542,11 @@ void RulerDragCancel() noexcept {
 
 void RulerDragEnd() noexcept {
     RulerDragState& drag = gAppState.rulerDrag;
-    if (drag.mode == RulerDragMode::Create && drag.view != kCanvasViewInvalid) {
+    if ((drag.mode == RulerDragMode::Move || drag.mode == RulerDragMode::Handle) && drag.movedAny
+        && drag.view != kCanvasViewInvalid) {
+        CanvasState& canvas = gAppState.canvases[gAppState.canvasViews[drag.view].canvas];
+        AppRulerHistoryPush(canvas, std::move(drag.beforeDrag));
+    } else if (drag.mode == RulerDragMode::Create && drag.view != kCanvasViewInvalid) {
         const CanvasViewState& viewState = gAppState.canvasViews[drag.view];
         CanvasState& canvas = gAppState.canvases[viewState.canvas];
         const ToolState& tool = ToolCurrent(gAppState.tools);
@@ -4888,6 +5554,7 @@ void RulerDragEnd() noexcept {
         const double zoom = std::max(static_cast<double>(std::abs(viewState.viewport.zoomX)), 1e-6);
         const double screenDist = std::hypot(drag.currentX - drag.startX, drag.currentY - drag.startY) * zoom;
         if (tool.rulerKind == RulerKind::SymmetryRadial) {
+            AppRulerHistoryPush(canvas, canvas.rulers);
             if (!ctrl) {
                 for (Ruler& existing : canvas.rulers) {
                     if (RulerIsSymmetry(existing.kind)) {
@@ -4907,6 +5574,8 @@ void RulerDragEnd() noexcept {
                         .angle = angle,
                         .count = std::clamp(tool.radialCount, kRadialSymmetryMin, kRadialSymmetryMax),
                     },
+                .perspective = {},
+                .color = RulerDefaultColor(RulerKind::SymmetryRadial),
                 .id = canvas.nextRulerId++,
                 .kind = RulerKind::SymmetryRadial,
                 .enabled = true,
@@ -4914,8 +5583,50 @@ void RulerDragEnd() noexcept {
             });
             canvas.modified = true;
             CanvasEdited(canvas.id, wasModified);
+        } else if (tool.rulerKind == RulerKind::Perspective) {
+            AppRulerHistoryPush(canvas, canvas.rulers);
+            for (Ruler& existing : canvas.rulers) {
+                if (existing.kind == RulerKind::Perspective) {
+                    existing.enabled = false;
+                    existing.selected = false;
+                } else if (!ctrl && !RulerIsSymmetry(existing.kind)) {
+                    RulerSetSelected(existing, false);
+                }
+            }
+            const double viewSpan =
+                std::max(static_cast<double>(std::min(viewState.rect.width, viewState.rect.height)) / zoom, 200.0);
+            PerspectiveRuler rig{
+                .centerX = drag.startX,
+                .centerY = drag.startY,
+                .refSize = viewSpan,
+                .fovDegrees = static_cast<double>(tool.perspectiveFov),
+                .horizonOffset = static_cast<double>(tool.perspectiveHorizon),
+                .pitchDegrees = static_cast<double>(tool.perspectivePitch),
+                .rollDegrees = static_cast<double>(tool.perspectiveRoll),
+                .yawDegrees = static_cast<double>(tool.perspectiveYaw),
+                .fisheye = static_cast<double>(tool.perspectiveFisheye),
+                .gridDensity = static_cast<double>(tool.perspectiveGridDensity),
+                .mode = tool.perspectiveMode,
+                .selectedAxis = 0,
+                .axes = {},
+            };
+            PerspectiveRigRebuild(rig);
+            const bool wasModified = canvas.modified;
+            canvas.rulers.push_back(Ruler{
+                .line = {},
+                .radial = {},
+                .perspective = rig,
+                .color = RulerDefaultColor(RulerKind::Perspective),
+                .id = canvas.nextRulerId++,
+                .kind = RulerKind::Perspective,
+                .enabled = true,
+                .selected = true,
+            });
+            canvas.modified = true;
+            CanvasEdited(canvas.id, wasModified);
         } else if (screenDist >= 3.0) {
             // Require a real drag (>= 3 DIPs) for line/axial rulers so a plain click only deselects.
+            AppRulerHistoryPush(canvas, canvas.rulers);
             const bool isSym = RulerIsSymmetry(tool.rulerKind);
             if (!ctrl) {
                 for (Ruler& existing : canvas.rulers) {
@@ -4928,6 +5639,8 @@ void RulerDragEnd() noexcept {
             canvas.rulers.push_back(Ruler{
                 .line = LineRuler{.ax = drag.startX, .ay = drag.startY, .bx = drag.currentX, .by = drag.currentY},
                 .radial = {},
+                .perspective = {},
+                .color = RulerDefaultColor(tool.rulerKind),
                 .id = canvas.nextRulerId++,
                 .kind = tool.rulerKind,
                 .enabled = true,
@@ -4957,6 +5670,7 @@ void AppRulerDelete(Window window, std::uint32_t rulerId) noexcept {
     if (!canvas) {
         return;
     }
+    std::vector<Ruler> snapshot = canvas->rulers;
     const std::size_t before = canvas->rulers.size();
     if (rulerId != 0) {
         std::erase_if(canvas->rulers, [rulerId](const Ruler& r) { return r.id == rulerId; });
@@ -4964,8 +5678,11 @@ void AppRulerDelete(Window window, std::uint32_t rulerId) noexcept {
         std::erase_if(canvas->rulers, [](const Ruler& r) { return r.selected; });
     }
     if (canvas->rulers.size() != before) {
+        AppRulerHistoryPush(*canvas, std::move(snapshot));
         if (gAppState.strokeRulerId != 0 && !RulerFind(canvas->rulers, gAppState.strokeRulerId)) {
             gAppState.strokeRulerId = 0;
+            gAppState.strokePerspectiveAxis = kPerspectiveAxisNone;
+            gAppState.strokePerspectivePending = false;
         }
         const bool wasModified = canvas->modified;
         canvas->modified = true;
@@ -4978,8 +5695,11 @@ void AppRulerClear(Window window) noexcept {
     if (!canvas || canvas->rulers.empty()) {
         return;
     }
+    AppRulerHistoryPush(*canvas, canvas->rulers);
     canvas->rulers.clear();
     gAppState.strokeRulerId = 0;
+    gAppState.strokePerspectiveAxis = kPerspectiveAxisNone;
+    gAppState.strokePerspectivePending = false;
     const bool wasModified = canvas->modified;
     canvas->modified = true;
     CanvasEdited(canvas->id, wasModified);
@@ -4991,9 +5711,12 @@ void AppRulerToggleEnabled(Window window, std::uint32_t rulerId) noexcept {
         return;
     }
     if (Ruler* ruler = RulerFind(canvas->rulers, rulerId)) {
+        AppRulerHistoryPush(*canvas, canvas->rulers);
         ruler->enabled = !ruler->enabled;
         if (RulerIsSymmetry(ruler->kind)) {
             ruler->selected = ruler->enabled;
+        } else if (ruler->kind == RulerKind::Perspective && ruler->enabled) {
+            RulerActivatePerspective(*canvas, ruler->id);
         }
         const bool wasModified = canvas->modified;
         canvas->modified = true;
@@ -5040,8 +5763,9 @@ void AppRulerToggleEnabled(Window window, std::uint32_t rulerId) noexcept {
                 if (!ruler) {
                     return false;
                 }
+                const bool wasSelected = ruler->selected;
                 const bool isSym = RulerIsSymmetry(ruler->kind);
-                if (!ruler->selected) {
+                if (!wasSelected) {
                     if (!ctrl) {
                         for (Ruler& other : canvas.rulers) {
                             if (RulerIsSymmetry(other.kind) == isSym) {
@@ -5051,14 +5775,23 @@ void AppRulerToggleEnabled(Window window, std::uint32_t rulerId) noexcept {
                     } else {
                         RulerSetSelected(*ruler, true);
                     }
+                    if (ruler->kind == RulerKind::Perspective) {
+                        RulerActivatePerspective(canvas, ruler->id);
+                    }
                     if (isSym) {
                         const bool wasModified = canvas.modified;
                         canvas.modified = true;
                         CanvasEdited(canvas.id, wasModified);
                     }
+                    // Require a ruler to be selected before dragging its handles (prevents accidental tablet nudges).
+                    return true;
+                }
+                if (ruler->kind == RulerKind::Perspective) {
+                    RulerActivatePerspective(canvas, ruler->id);
                 }
                 drag = RulerDragState{
                     .moved = {},
+                    .beforeDrag = canvas.rulers,
                     .handleStart = *ruler,
                     .startX = point->x,
                     .startY = point->y,
@@ -5078,31 +5811,44 @@ void AppRulerToggleEnabled(Window window, std::uint32_t rulerId) noexcept {
                 if (!ruler) {
                     return false;
                 }
+                const bool wasSelected = ruler->selected;
                 const bool isSym = RulerIsSymmetry(ruler->kind);
                 if (ctrl) {
                     RulerSetSelected(*ruler, !ruler->selected);
+                    if (ruler->kind == RulerKind::Perspective && ruler->selected) {
+                        RulerActivatePerspective(canvas, ruler->id);
+                    }
                     if (isSym) {
                         const bool wasModified = canvas.modified;
                         canvas.modified = true;
                         CanvasEdited(canvas.id, wasModified);
                     }
-                    if (!ruler->selected) {
+                    if (!wasSelected || !ruler->selected) {
                         return true;
                     }
-                } else if (!ruler->selected) {
+                } else if (!wasSelected) {
                     for (Ruler& other : canvas.rulers) {
                         if (RulerIsSymmetry(other.kind) == isSym) {
                             RulerSetSelected(other, other.id == hit.id);
                         }
                     }
+                    if (ruler->kind == RulerKind::Perspective) {
+                        RulerActivatePerspective(canvas, ruler->id);
+                    }
                     if (isSym) {
                         const bool wasModified = canvas.modified;
                         canvas.modified = true;
                         CanvasEdited(canvas.id, wasModified);
                     }
+                    // Require a ruler to be selected before moving it (prevents accidental tablet nudges).
+                    return true;
+                }
+                if (ruler->kind == RulerKind::Perspective && ruler->selected) {
+                    RulerActivatePerspective(canvas, ruler->id);
                 }
                 drag = RulerDragState{
                     .moved = {},
+                    .beforeDrag = canvas.rulers,
                     .handleStart = {},
                     .startX = point->x,
                     .startY = point->y,
@@ -5118,7 +5864,11 @@ void AppRulerToggleEnabled(Window window, std::uint32_t rulerId) noexcept {
                 for (const Ruler& selected : canvas.rulers) {
                     if (selected.selected && RulerIsSymmetry(selected.kind) == isSym) {
                         drag.moved.push_back(RulerDragState::SavedRuler{
-                            .id = selected.id, .line = selected.line, .radial = selected.radial});
+                            .id = selected.id,
+                            .line = selected.line,
+                            .radial = selected.radial,
+                            .perspective = selected.perspective,
+                        });
                     }
                 }
                 return true;
@@ -5174,6 +5924,30 @@ void AppRulerToggleEnabled(Window window, std::uint32_t rulerId) noexcept {
                     RulerDragApply(CanvasPoint{.x = point->x, .y = point->y});
                 }
                 return false;
+            }
+            if (!uiWants && event.key.inputState == InputState::Press
+                && (event.key.key == Key::Left || event.key.key == Key::Right) && event.key.keyMods == KeyMod::None) {
+                if (CanvasState* canvas = WindowCanvas(event.key.window)) {
+                    const ToolState& tool = ToolCurrent(gAppState.tools);
+                    if (AppActivePerspectiveRuler(*canvas) != nullptr) {
+                        if (canvas->rulerSnap && tool.target == ToolTarget::Selection && tool.shape == ToolShape::Box) {
+                            constexpr int kCount = static_cast<int>(PerspectivePlane::Count_);
+                            const int step = event.key.key == Key::Right ? 1 : -1;
+                            canvas->selectionPlane = static_cast<PerspectivePlane>(
+                                (static_cast<int>(canvas->selectionPlane) + step + kCount) % kCount);
+                            return true;
+                        }
+                        const bool perspAxisActive =
+                            tool.target == ToolTarget::Ruler
+                            || (canvas->rulerSnap
+                                && ((tool.target == ToolTarget::Layer && tool.shape == ToolShape::Path)
+                                    || (tool.target == ToolTarget::Selection && tool.shape == ToolShape::Lasso)));
+                        if (perspAxisActive) {
+                            AppRulerPerspectiveCycleAxis(event.key.window, event.key.key == Key::Right ? 1 : -1);
+                            return true;
+                        }
+                    }
+                }
             }
             if (!uiWants && event.key.inputState == InputState::Press
                 && (event.key.key == Key::Delete || event.key.key == Key::Backspace)
@@ -5502,6 +6276,9 @@ void EyedropperSample() noexcept {
                     const bool wasModified = gAppState.canvases[stroke.canvas].modified;
                     StrokeEnd();
                     gAppState.strokeRulerId = 0;
+                    gAppState.strokePerspectiveAxis = kPerspectiveAxisNone;
+                    gAppState.strokePerspectivePending = false;
+                    gAppState.strokeSelectPlane = {};
                     CanvasEdited(stroke.canvas, wasModified);
                 }
                 return painting;
@@ -5531,22 +6308,56 @@ void EyedropperSample() noexcept {
                 return false;
             }
             gAppState.strokeRulerId = 0;
-            if (!selecting && tool.shape == ToolShape::Path) {
+            gAppState.strokePerspectiveAxis = kPerspectiveAxisNone;
+            gAppState.strokePerspectivePending = false;
+            gAppState.strokeSelectPlane = {};
+            const Canvas canvas = gAppState.canvasViews[view].canvas;
+            const CanvasState& canvasState = gAppState.canvases[canvas];
+            bool usePerspBoxSelect = false;
+            if (selecting && tool.shape == ToolShape::Box && canvasState.rulerSnap
+                && canvasState.selectionPlane != PerspectivePlane::None) {
+                if (const Ruler* persp = AppActivePerspectiveRuler(canvasState)) {
+                    const PerspectivePlaneFrame frame =
+                        PerspectivePlaneBuild(persp->perspective, canvasState.selectionPlane, point->x, point->y);
+                    if (frame.valid) {
+                        gAppState.strokeSelectPlane = frame;
+                        usePerspBoxSelect = true;
+                    }
+                }
+            } else if ((!selecting && tool.shape == ToolShape::Path) || (selecting && tool.shape == ToolShape::Lasso)) {
                 const RulerSnap snap = AppRulerSnapForView(view, point->x, point->y, 0);
                 if (snap.snapped) {
                     point->x = snap.x;
                     point->y = snap.y;
                     gAppState.strokeRulerId = snap.id;
+                } else if (canvasState.rulerSnap) {
+                    if (const Ruler* persp = AppActivePerspectiveRuler(canvasState)) {
+                        gAppState.strokeRulerId = persp->id;
+                        gAppState.strokeKnotX = point->x;
+                        gAppState.strokeKnotY = point->y;
+                        if (persp->perspective.selectedAxis != 0
+                            && persp->perspective.selectedAxis <= kPerspectiveAxesMax
+                            && persp->perspective.axes[persp->perspective.selectedAxis - 1].enabled) {
+                            gAppState.strokePerspectiveAxis =
+                                static_cast<std::uint8_t>(persp->perspective.selectedAxis - 1);
+                            gAppState.strokePerspectivePending = false;
+                        } else {
+                            gAppState.strokePerspectiveAxis = kPerspectiveAxisNone;
+                            gAppState.strokePerspectivePending = true;
+                        }
+                    }
                 }
             }
-            const Canvas canvas = gAppState.canvasViews[view].canvas;
             const bool wasModified = gAppState.canvases[canvas].modified;
+            const StrokeShape selShape =
+                (tool.shape == ToolShape::Lasso || usePerspBoxSelect) ? StrokeShape::Lasso : StrokeShape::Rect;
             const std::optional<StrokeBeginInfo> beginInfo =
-                selecting ? SelectionBeginInfo(view, *point,
-                                               tool.shape == ToolShape::Lasso ? StrokeShape::Lasso : StrokeShape::Rect)
-                          : StrokeBeginInfoFromTool(view, *point);
+                selecting ? SelectionBeginInfo(view, *point, selShape) : StrokeBeginInfoFromTool(view, *point);
             if (!beginInfo) {
                 gAppState.strokeRulerId = 0;
+                gAppState.strokePerspectiveAxis = kPerspectiveAxisNone;
+                gAppState.strokePerspectivePending = false;
+                gAppState.strokeSelectPlane = {};
                 return false;
             }
             StrokeBegin(*beginInfo);
@@ -5562,7 +6373,51 @@ void EyedropperSample() noexcept {
                 return false;
             }
             if (auto point = CanvasPointUnderPointer(stroke.view, event.pointer.pressure)) {
+                if (gAppState.strokeSelectPlane.valid) {
+                    double curP = 0.0;
+                    double curQ = 0.0;
+                    if (PerspectivePlaneUnproject(gAppState.strokeSelectPlane, point->x, point->y, curP, curQ)) {
+                        if (HasAnyFlag(gAppState.keyMods, KeyMod::Shift)) {
+                            const double side = std::max(std::abs(curP), std::abs(curQ));
+                            curP = std::copysign(side, curP);
+                            curQ = std::copysign(side, curQ);
+                        }
+                        std::array<std::pair<double, double>, 4> corners{};
+                        const bool ok =
+                            PerspectivePlaneProject(gAppState.strokeSelectPlane, 0.0, 0.0, corners[0].first,
+                                                    corners[0].second)
+                            && PerspectivePlaneProject(gAppState.strokeSelectPlane, curP, 0.0, corners[1].first,
+                                                       corners[1].second)
+                            && PerspectivePlaneProject(gAppState.strokeSelectPlane, curP, curQ, corners[2].first,
+                                                       corners[2].second)
+                            && PerspectivePlaneProject(gAppState.strokeSelectPlane, 0.0, curQ, corners[3].first,
+                                                       corners[3].second);
+                        if (ok) {
+                            const bool wasModified = gAppState.canvases[stroke.canvas].modified;
+                            StrokeQuadTo(corners);
+                            SelectionBoundsFollow();
+                            CanvasEdited(stroke.canvas, wasModified);
+                        }
+                    }
+                    return true;
+                }
                 if (gAppState.strokeRulerId != 0) {
+                    if (gAppState.strokePerspectivePending) {
+                        const CanvasViewState& viewState = gAppState.canvasViews[stroke.view];
+                        const double zoom = std::max(static_cast<double>(std::abs(viewState.viewport.zoomX)), 1e-6);
+                        const double distDips =
+                            std::hypot(point->x - gAppState.strokeKnotX, point->y - gAppState.strokeKnotY) * zoom;
+                        if (distDips >= kPerspectiveDeadzoneDips) {
+                            const CanvasState& canvasState = gAppState.canvases[stroke.canvas];
+                            if (const Ruler* persp = RulerFind(canvasState.rulers, gAppState.strokeRulerId);
+                                persp && persp->kind == RulerKind::Perspective) {
+                                gAppState.strokePerspectiveAxis =
+                                    PerspectivePickAxis(persp->perspective, gAppState.strokeKnotX,
+                                                        gAppState.strokeKnotY, point->x, point->y);
+                            }
+                            gAppState.strokePerspectivePending = false;
+                        }
+                    }
                     const RulerSnap snap =
                         AppRulerSnapForView(stroke.view, point->x, point->y, gAppState.strokeRulerId);
                     if (snap.snapped) {
@@ -5582,6 +6437,9 @@ void EyedropperSample() noexcept {
                 const bool wasModified = gAppState.canvases[stroke.canvas].modified;
                 StrokeEnd();
                 gAppState.strokeRulerId = 0;
+                gAppState.strokePerspectiveAxis = kPerspectiveAxisNone;
+                gAppState.strokePerspectivePending = false;
+                gAppState.strokeSelectPlane = {};
                 CanvasEdited(stroke.canvas, wasModified);
             }
             return false;
@@ -5714,6 +6572,12 @@ void ViewTabStep(Window window, int step) noexcept {
         case ActionId::RulerToggleEnabled:
             AppRulerToggleEnabled(window, arg);
             return {};
+        case ActionId::RulerAxisPrevious:
+            AppRulerPerspectiveCycleAxis(window, -1);
+            return {};
+        case ActionId::RulerAxisNext:
+            AppRulerPerspectiveCycleAxis(window, 1);
+            return {};
         case ActionId::DebugBenchmark:
             AppBenchmarkStart(window);
             return {};
@@ -5727,8 +6591,16 @@ void ViewTabStep(Window window, int step) noexcept {
                 AppColorAdjustEnd(false);
                 return {};
             }
+            if (ToolCurrent(gAppState.tools).target == ToolTarget::Ruler) {
+                AppRulerUndo(window);
+                return {};
+            }
             return AppUndo(window);
         case ActionId::HistoryRedo:
+            if (ToolCurrent(gAppState.tools).target == ToolTarget::Ruler) {
+                AppRulerRedo(window);
+                return {};
+            }
             return AppRedo(window);
         case ActionId::WindowFullscreen:
             return AppToggleFullscreen(window);
@@ -6256,6 +7128,8 @@ Result<void> AppInit(AppInitInfo initInfo) noexcept {
         gAppState.transfers.count = preferences->tileTransferSlots;
         gAppState.transparentWindow = preferences->transparentWindow;
         gAppState.transparentWindowActive = preferences->transparentWindow;
+        gAppState.vsync = preferences->vsync;
+        gAppState.maxFps = preferences->maxFps;
         gAppState.zoomDefault = preferences->zoomDefault;
         gAppState.zoomMin = preferences->zoomMin;
         gAppState.zoomMax = preferences->zoomMax;
@@ -6494,9 +7368,6 @@ Result<void> AppEvent(Event event) noexcept {
                              std::to_underlying(event.button.button), std::to_underlying(event.button.inputState));
             break;
         case EventType::Pointer:
-            MIDORI_LOG_TRACE("window {}: device {} pointer {:.2f},{:.2f} pressure {:.3f} tilt {:.2f},{:.2f}",
-                             event.pointer.window, event.pointer.device, event.pointer.posX, event.pointer.posY,
-                             event.pointer.pressure, event.pointer.tiltX, event.pointer.tiltY);
             break;
         case EventType::Wheel:
             MIDORI_LOG_TRACE("window {}: device {} wheel {:.2f},{:.2f}", event.wheel.window, event.wheel.device,
@@ -6693,6 +7564,8 @@ void AppTerminate() noexcept {
         .colorSlot = gAppState.tools.colorSlot,
         .reopenFiles = gAppState.reopenFiles,
         .transparentWindow = gAppState.transparentWindow,
+        .vsync = gAppState.vsync,
+        .maxFps = gAppState.maxFps,
     };
     if (const auto res = PreferencesSave(preferences); !res) {
         MIDORI_LOG_ERROR("PreferencesSave failed: {}", ErrorMessage(res.error()));
@@ -6878,6 +7751,40 @@ void AppTagDelete(Window window, std::uint32_t tag) noexcept {
     CanvasEdited(canvas->id, wasModified);
 }
 
+void AppTransformSetPlane(Window window, PerspectivePlane plane) noexcept {
+    if (!AppTransforming() || WindowCanvasView(window) != gAppState.stroke.view) {
+        return;
+    }
+    if (gAppState.transform.warpActive) {
+        AppTransformToggleWarp(window);
+    }
+    TransformApplyPlane(plane);
+}
+
+void AppTransformToggleWarp(Window window) noexcept {
+    if (!AppTransforming() || WindowCanvasView(window) != gAppState.stroke.view) {
+        return;
+    }
+    AppState& app = gAppState;
+    TransformState& transform = app.transform;
+    CanvasState& canvas = app.canvases[app.stroke.canvas];
+    if (!transform.warpActive) {
+        const StrokeBezierWarp warp = app.stroke.warp.active
+                                        ? app.stroke.warp
+                                        : StrokeBezierWarpFromTransform(app.stroke.transform, app.stroke.selectionBefore);
+        transform.warpActive = true;
+        transform.warpPoint = -1;
+        transform.warpStart = warp;
+        StrokeWarpTo(warp);
+        canvas.selectionBounds = StrokeBezierWarpBounds(warp);
+    } else {
+        transform.warpActive = false;
+        transform.warpPoint = -1;
+        StrokeTransformTo(app.stroke.transform);
+        canvas.selectionBounds = StrokeTransformBounds(app.stroke.transform, app.stroke.selectionBefore);
+    }
+}
+
 RulerSnap AppRulerSnapForView(CanvasView view, double x, double y, std::uint32_t lockedId) noexcept {
     if (view == kCanvasViewInvalid || view >= kCanvasViewMax) {
         return {};
@@ -6895,11 +7802,158 @@ RulerSnap AppRulerSnapForView(CanvasView view, double x, double y, std::uint32_t
         if (!ruler || !ruler->enabled) {
             return {};
         }
+        if (ruler->kind == RulerKind::Perspective) {
+            if (gAppState.strokePerspectivePending) {
+                return RulerSnap{
+                    .x = gAppState.strokeKnotX,
+                    .y = gAppState.strokeKnotY,
+                    .distance = std::hypot(x - gAppState.strokeKnotX, y - gAppState.strokeKnotY),
+                    .id = ruler->id,
+                    .snapped = true,
+                };
+            }
+            if (gAppState.strokePerspectiveAxis < kPerspectiveAxesMax) {
+                return PerspectiveSnapAxis(*ruler, gAppState.strokePerspectiveAxis, gAppState.strokeKnotX,
+                                           gAppState.strokeKnotY, x, y);
+            }
+            return {};
+        }
         return RulerSnapOne(*ruler, x, y);
     }
     const double maxDist =
         kRulerSnapReachDips / std::max(static_cast<double>(std::abs(viewState.viewport.zoomX)), 1e-6);
     return RulerSnapBest(canvas.rulers, x, y, maxDist);
+}
+
+Ruler* AppActivePerspectiveRuler(CanvasState& canvas) noexcept {
+    Ruler* fallback = nullptr;
+    for (Ruler& ruler : canvas.rulers) {
+        if (ruler.kind == RulerKind::Perspective && ruler.enabled) {
+            if (ruler.selected) {
+                return &ruler;
+            }
+            fallback = &ruler;
+        }
+    }
+    return fallback;
+}
+
+const Ruler* AppActivePerspectiveRuler(const CanvasState& canvas) noexcept {
+    const Ruler* fallback = nullptr;
+    for (const Ruler& ruler : canvas.rulers) {
+        if (ruler.kind == RulerKind::Perspective && ruler.enabled) {
+            if (ruler.selected) {
+                return &ruler;
+            }
+            fallback = &ruler;
+        }
+    }
+    return fallback;
+}
+
+void AppRulerPerspectiveCreate(Window window) noexcept {
+    const CanvasView view = WindowCanvasView(window);
+    if (view == kCanvasViewInvalid) {
+        return;
+    }
+    const CanvasViewState& viewState = gAppState.canvasViews[view];
+    CanvasState& canvas = gAppState.canvases[viewState.canvas];
+    const ToolState& tool = ToolCurrent(gAppState.tools);
+    const double zoom = std::max(static_cast<double>(std::abs(viewState.viewport.zoomX)), 1e-6);
+    const double viewSpan =
+        std::max(static_cast<double>(std::min(viewState.rect.width, viewState.rect.height)) / zoom, 200.0);
+    AppRulerHistoryPush(canvas, canvas.rulers);
+    for (Ruler& existing : canvas.rulers) {
+        if (existing.kind == RulerKind::Perspective) {
+            existing.enabled = false;
+            existing.selected = false;
+        } else if (!RulerIsSymmetry(existing.kind)) {
+            RulerSetSelected(existing, false);
+        }
+    }
+    PerspectiveRuler rig{
+        .centerX = static_cast<double>(viewState.viewport.posX),
+        .centerY = static_cast<double>(viewState.viewport.posY),
+        .refSize = viewSpan,
+        .fovDegrees = static_cast<double>(tool.perspectiveFov),
+        .horizonOffset = static_cast<double>(tool.perspectiveHorizon),
+        .pitchDegrees = static_cast<double>(tool.perspectivePitch),
+        .rollDegrees = static_cast<double>(tool.perspectiveRoll),
+        .yawDegrees = static_cast<double>(tool.perspectiveYaw),
+        .fisheye = static_cast<double>(tool.perspectiveFisheye),
+        .gridDensity = static_cast<double>(tool.perspectiveGridDensity),
+        .mode = tool.perspectiveMode,
+        .selectedAxis = 0,
+        .axes = {},
+    };
+    PerspectiveRigRebuild(rig);
+    const bool wasModified = canvas.modified;
+    canvas.rulers.push_back(Ruler{
+        .line = {},
+        .radial = {},
+        .perspective = rig,
+        .color = RulerDefaultColor(RulerKind::Perspective),
+        .id = canvas.nextRulerId++,
+        .kind = RulerKind::Perspective,
+        .enabled = true,
+        .selected = true,
+    });
+    canvas.modified = true;
+    CanvasEdited(canvas.id, wasModified);
+}
+
+void AppRulerPerspectiveCycleAxis(Window window, int delta) noexcept {
+    CanvasState* canvas = WindowCanvas(window);
+    if (!canvas) {
+        return;
+    }
+    if (Ruler* ruler = AppActivePerspectiveRuler(*canvas)) {
+        PerspectiveCycleAxis(ruler->perspective, delta);
+    }
+}
+
+void AppRulerHistoryPush(CanvasState& canvas, std::vector<Ruler> before) noexcept {
+    canvas.rulerHistory.redo.clear();
+    if (canvas.rulerHistory.undo.size() >= kRulerHistoryMax) {
+        canvas.rulerHistory.undo.erase(canvas.rulerHistory.undo.begin());
+    }
+    canvas.rulerHistory.undo.push_back(std::move(before));
+}
+
+void AppRulerUndo(Window window) noexcept {
+    CanvasState* canvas = WindowCanvas(window);
+    if (!canvas || canvas->rulerHistory.undo.empty()) {
+        return;
+    }
+    canvas->rulerHistory.redo.push_back(std::move(canvas->rulers));
+    canvas->rulers = std::move(canvas->rulerHistory.undo.back());
+    canvas->rulerHistory.undo.pop_back();
+    if (gAppState.strokeRulerId != 0 && !RulerFind(canvas->rulers, gAppState.strokeRulerId)) {
+        gAppState.strokeRulerId = 0;
+        gAppState.strokePerspectiveAxis = kPerspectiveAxisNone;
+        gAppState.strokePerspectivePending = false;
+    }
+    const bool wasModified = canvas->modified;
+    canvas->modified = true;
+    CanvasEdited(canvas->id, wasModified);
+}
+
+void AppRulerRedo(Window window) noexcept {
+    CanvasState* canvas = WindowCanvas(window);
+    if (!canvas || canvas->rulerHistory.redo.empty()) {
+        return;
+    }
+    canvas->rulerHistory.undo.push_back(std::move(canvas->rulers));
+    canvas->rulers = std::move(canvas->rulerHistory.redo.back());
+    canvas->rulerHistory.redo.pop_back();
+    if (gAppState.strokeRulerId != 0 && !RulerFind(canvas->rulers, gAppState.strokeRulerId)) {
+        gAppState.strokeRulerId = 0;
+        gAppState.strokePerspectiveAxis = kPerspectiveAxisNone;
+        gAppState.strokePerspectivePending = false;
+    }
+    const bool wasModified = canvas->modified;
+    canvas->modified = true;
+    CanvasEdited(canvas->id, wasModified);
 }
 
 void AppExportZoneNew(Window window, bool fromSelection) noexcept {
@@ -7048,6 +8102,12 @@ Text ActionBlocked(Window window, ActionId action, std::uint32_t arg) noexcept {
                 return Text::ReasonNoCanvas;
             }
             return RulerFind(canvas->rulers, arg) ? Text::Count_ : Text::ReasonNoRuler;
+        case ActionId::RulerAxisPrevious:
+        case ActionId::RulerAxisNext:
+            if (!canvas) {
+                return Text::ReasonNoCanvas;
+            }
+            return AppActivePerspectiveRuler(*canvas) ? Text::Count_ : Text::ReasonNoRuler;
         case ActionId::DebugBenchmark:
             if (app.benchmark.phase != BenchmarkPhase::None) {
                 return Text::ReasonBenchmarking;
@@ -7064,6 +8124,12 @@ Text ActionBlocked(Window window, ActionId action, std::uint32_t arg) noexcept {
             }
             if (AppTransforming() || AppColorAdjusting()) {
                 return action == ActionId::HistoryUndo ? Text::Count_ : Text::ReasonPainting;
+            }
+            if (ToolCurrent(app.tools).target == ToolTarget::Ruler) {
+                if (action == ActionId::HistoryUndo) {
+                    return canvas->rulerHistory.undo.empty() ? Text::ReasonNoUndo : Text::Count_;
+                }
+                return canvas->rulerHistory.redo.empty() ? Text::ReasonNoRedo : Text::Count_;
             }
             const std::int32_t at = static_cast<std::int32_t>(canvas->history.current) + canvas->history.pending;
             if (action == ActionId::HistoryUndo) {
@@ -7326,7 +8392,12 @@ void AppTransformEnd(bool apply) noexcept {
     StrokeState& stroke = gAppState.stroke;
     CanvasState& canvas = gAppState.canvases[stroke.canvas];
     gAppState.transform.drag = TransformDrag::None;
-    if (!apply || stroke.transform == StrokeTransform{}) {
+    gAppState.transform.warpActive = false;
+    gAppState.transform.warpPoint = -1;
+    const bool unchanged = stroke.warp.active
+                             ? (stroke.warp == StrokeBezierWarpFromTransform(StrokeTransform{}, stroke.selectionBefore))
+                             : (stroke.transform == StrokeTransform{});
+    if (!apply || unchanged) {
         StrokeTransformTo(StrokeTransform{});
         canvas.selectionBounds = stroke.selectionBefore;
         stroke.discard = true;
@@ -7517,7 +8588,46 @@ std::optional<TransformBox> AppTransformBox(Window window) noexcept {
         if (app.stroke.view != view) {
             return std::nullopt;
         }
-        return TransformBox{.transform = app.stroke.transform, .source = app.stroke.selectionBefore, .view = view};
+        const bool hasPersp = AppActivePerspectiveRuler(app.canvases[app.stroke.canvas]) != nullptr;
+        if (app.transform.warpActive && app.stroke.warp.active) {
+            return TransformBox{
+                .transform = app.stroke.transform,
+                .source = app.stroke.selectionBefore,
+                .warp = app.stroke.warp,
+                .view = view,
+                .plane = app.transform.plane,
+                .hasPerspective = hasPersp,
+            };
+        }
+        if (app.transform.planeFrame.valid) {
+            StrokeTransform boxQuad{};
+            if (TransformPlaneQuad(app.transform.params, app.transform.planeBounds, app.transform.planeFrame,
+                                   boxQuad)) {
+                StrokeBezierWarp cageWarp{};
+                if (app.transform.planeFrame.fisheye > 1e-4
+                    && !TransformPlaneCageWarp(app.transform.params, app.transform.planeBounds,
+                                               app.transform.planeFrame, cageWarp)) {
+                    cageWarp = {};
+                }
+                return TransformBox{
+                    .transform = boxQuad,
+                    .source = app.transform.planeBounds,
+                    .warp = {},
+                    .cageWarp = cageWarp,
+                    .view = view,
+                    .plane = app.transform.plane,
+                    .hasPerspective = hasPersp,
+                };
+            }
+        }
+        return TransformBox{
+            .transform = app.stroke.transform,
+            .source = app.stroke.selectionBefore,
+            .warp = {},
+            .view = view,
+            .plane = app.transform.plane,
+            .hasPerspective = hasPersp,
+        };
     }
     if (!HasAnyFlag(app.keyMods, KeyMod::Ctrl) || app.spaceDown || app.navigate.mode != NavigateMode::None
         || ActionBlocked(window, ActionId::SelectionTransform, 0) != Text::Count_) {

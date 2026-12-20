@@ -213,13 +213,18 @@ struct TransformConstants {
     std::uint32_t rectOriginX;
     std::uint32_t rectOriginY;
     std::uint32_t restore;
+    std::uint32_t warpMode;
+    float srcMinX;
+    float srcMinY;
+    float srcSizeX;
+    float srcSizeY;
 };
 constexpr UINT kTransformConstantsRootParameter = 0;
 constexpr UINT kTransformTableRootParameter = 1;
 constexpr UINT kTransformTilePoolRootParameter = 2;
 constexpr UINT kTransformSelectionPoolRootParameter = 3;
 constexpr UINT kTransformConstantCount = sizeof(TransformConstants) / sizeof(std::uint32_t);
-static_assert(kTransformConstantCount == 21, "must match num32BitConstants in TRANSFORM_ROOT_SIGNATURE");
+static_assert(kTransformConstantCount == 26, "must match num32BitConstants in TRANSFORM_ROOT_SIGNATURE");
 // Mirrors kTransformPageNone in transform.cs.hlsl.
 constexpr std::uint32_t kTransformPageNone = 0xFFFFFFFF;
 constexpr UINT kTransformGroupSize = 8;
@@ -893,10 +898,12 @@ void StrokeDispatch(const StrokeConstants& constants, UINT width, UINT height) n
     const TileGridPos first{.x = tileOf(source.minX), .y = tileOf(source.minY)};
     const auto width = static_cast<std::uint32_t>(tileOf(source.maxX) - first.x + 1);
     const auto height = static_cast<std::uint32_t>(tileOf(source.maxY) - first.y + 1);
-    MIDORI_ASSERT(std::size_t{width} * height <= kStrokeTransformTilesMax, "{}x{} lifted tiles", width, height);
+    const std::size_t tableEntries = static_cast<std::size_t>(width) * height;
+    const std::size_t extraEntries = stroke.warp.active ? 16u : 0u;
+    MIDORI_ASSERT(tableEntries + extraEntries <= kStrokeTransformTilesMax, "{}x{} lifted tiles", width, height);
     const std::span table(reinterpret_cast<std::uint32_t*>(state.strokeDabsMapped + frameDabs),
-                          std::size_t{width} * height * 2);
-    std::ranges::fill(table, kTransformPageNone);
+                          (tableEntries + extraEntries) * 2);
+    std::ranges::fill(table.first(tableEntries * 2), kTransformPageNone);
     bool waiting = false;
     for (const StrokeTile& tile : stroke.tiles) {
         const TileGridPos gridPos = TileKeyGridPos(tile.key);
@@ -926,6 +933,14 @@ void StrokeDispatch(const StrokeConstants& constants, UINT width, UINT height) n
     const StrokeTransform& t = stroke.transform;
     const double ox = static_cast<double>(stroke.origin.x) * kTileSize;
     const double oy = static_cast<double>(stroke.origin.y) * kTileSize;
+    if (stroke.warp.active) {
+        for (std::size_t i = 0; i < 16; ++i) {
+            const float px = static_cast<float>(stroke.warp.pts[i].x - ox);
+            const float py = static_cast<float>(stroke.warp.pts[i].y - oy);
+            table[(tableEntries + i) * 2] = std::bit_cast<std::uint32_t>(px);
+            table[((tableEntries + i) * 2) + 1] = std::bit_cast<std::uint32_t>(py);
+        }
+    }
     const std::array<double, 9> m = {
         t.xx - (ox * t.wx),
         t.xy - (ox * t.wy),
@@ -961,7 +976,12 @@ void StrokeDispatch(const StrokeConstants& constants, UINT width, UINT height) n
         .tableHeight = height,
         .rectOriginX = 0,
         .rectOriginY = 0,
-        .restore = t == StrokeTransform{} ? 1u : 0u,
+        .restore = (!stroke.warp.active && t == StrokeTransform{}) ? 1u : 0u,
+        .warpMode = stroke.warp.active ? 1u : 0u,
+        .srcMinX = static_cast<float>(source.minX - ox),
+        .srcMinY = static_cast<float>(source.minY - oy),
+        .srcSizeX = static_cast<float>(source.maxX - source.minX),
+        .srcSizeY = static_cast<float>(source.maxY - source.minY),
     };
     state.list->SetComputeRootSignature(state.transformRootSignature);
     state.list->SetPipelineState(state.transformPipeline);
@@ -1820,8 +1840,9 @@ void RecordTileDownloads() noexcept {
         ZoneValue(window);
         Win32SwapChain& slot = state.windows[window];
         slot.frameReady = false;
-        const UINT syncInterval = slot.tearing ? 0u : 1u;
-        const UINT presentFlags = slot.tearing ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+        // Keep DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING on swapchain creation so VRR / Independent Flip stays eligible.
+        const UINT syncInterval = gAppState.vsync ? 1u : 0u;
+        const UINT presentFlags = (!gAppState.vsync && slot.tearing) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
         if (const HRESULT hr = slot.swapChain->Present(syncInterval, presentFlags);
             hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
             LogHresult("IDXGISwapChain::Present", hr);

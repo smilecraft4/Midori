@@ -6,7 +6,10 @@
 
 #include <shellapi.h>
 
+#include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -117,11 +120,24 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE /*hPrevInstance
     }
 
     int exitCode = 0;
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point lastRenderTime{};
     for (;;) {
         std::array<HANDLE, kWindowMax> handles{};
         std::array<Window, kWindowMax> windows{};
         const DWORD count = GraphicsFrameWaitables(handles, windows);
-        const DWORD timeout = AppWaitTimeoutMs().value_or(INFINITE);
+        DWORD timeout = AppWaitTimeoutMs().value_or(INFINITE);
+        if (gAppState.maxFps > 0 && GraphicsAnyWindowReady() && lastRenderTime != Clock::time_point{}) {
+            const double minInterval = 1.0 / static_cast<double>(gAppState.maxFps);
+            const double elapsed = std::chrono::duration<double>(Clock::now() - lastRenderTime).count();
+            const double remaining = minInterval - elapsed;
+            if (remaining > 0.0) {
+                const auto waitMs = static_cast<DWORD>(std::max(1.0, std::ceil(remaining * 1000.0)));
+                timeout = std::min(timeout, waitMs);
+            } else {
+                timeout = 0;
+            }
+        }
         DWORD wait = WAIT_FAILED;
         wait = MsgWaitForMultipleObjectsEx(count, handles.data(), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if (wait == WAIT_FAILED) {
@@ -158,7 +174,11 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE /*hPrevInstance
         }
 
         const bool renderReady = GraphicsAnyWindowReady();
-        const bool shouldUpdate = renderReady || wait == WAIT_TIMEOUT || !GraphicsAnyWindowPending();
+        const Clock::time_point now = Clock::now();
+        const bool fpsAllowed = gAppState.maxFps == 0 || lastRenderTime == Clock::time_point{}
+                             || std::chrono::duration<double>(now - lastRenderTime).count()
+                                    >= (1.0 / static_cast<double>(gAppState.maxFps));
+        const bool shouldUpdate = (renderReady && fpsAllowed) || wait == WAIT_TIMEOUT || !GraphicsAnyWindowPending();
         if (shouldUpdate) {
             FrameMarkStart(kUpdateFrame);
             if (const auto res = AppUpdate(); !res) {
@@ -167,7 +187,8 @@ int WINAPI wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE /*hPrevInstance
             FrameMarkEnd(kUpdateFrame);
         }
 
-        if (renderReady || GraphicsAnyWindowReady()) {
+        if (fpsAllowed && (renderReady || GraphicsAnyWindowReady())) {
+            lastRenderTime = now;
             FrameMarkStart(kRenderFrame);
             AppRender();
 

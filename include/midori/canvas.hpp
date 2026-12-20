@@ -481,6 +481,13 @@ struct LayerMergeState {
 // Owned and touched by the main thread only: jobs and the graphics backend drain the tile request queues
 // and report back through the Tile*Done calls on the main thread. Lives in AppState::canvases, indexed by
 // its id.
+constexpr std::size_t kRulerHistoryMax = 64;
+
+struct RulerHistoryState {
+    std::vector<std::vector<Ruler>> undo;
+    std::vector<std::vector<Ruler>> redo;
+};
+
 struct CanvasState {
     std::filesystem::path path; // empty until first saved
     std::vector<TileState> tiles;
@@ -514,9 +521,11 @@ struct CanvasState {
     std::vector<ExportZone> exportZones;
     std::uint32_t nextExportZoneId{1};
     std::vector<Ruler> rulers;
+    RulerHistoryState rulerHistory;
     std::uint32_t nextRulerId{1};
     bool rulerSnap{true};       // when true, painting strokes snap to enabled guide rulers
     bool symmetryEnabled{true}; // when true, active symmetry axes mirror/rotate strokes
+    PerspectivePlane selectionPlane{PerspectivePlane::None}; // active plane for perspective box selection
     LayerMergeState merge;
     SelectionBounds selectionBounds;
     Color::Srgb backgroundColor{.r = 1.0f, .g = 1.0f, .b = 1.0f, .a = 1.0f}; // under every layer, not saved yet

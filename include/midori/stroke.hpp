@@ -173,7 +173,100 @@ struct StrokeTransform {
 struct StrokeTransformPoint {
     double x;
     double y;
+    bool operator==(const StrokeTransformPoint&) const = default;
 };
+
+// Bicubic Bezier warp patch: 4x4 row-major control points in canvas units.
+// Corners: (0,0)=0, (0,3)=3, (3,3)=15, (3,0)=12. Edge tangent handles: 1,2, 7,11, 14,13, 8,4. Interior: 5,6,9,10.
+struct StrokeBezierWarp {
+    std::array<StrokeTransformPoint, 16> pts{};
+    bool active{};
+
+    bool operator==(const StrokeBezierWarp&) const = default;
+};
+
+[[nodiscard]] constexpr StrokeTransformPoint StrokeBezierWarpEval(const StrokeBezierWarp& warp, double u,
+                                                                  double v) noexcept {
+    const double iu = 1.0 - u;
+    const double iv = 1.0 - v;
+    const std::array<double, 4> bu = {iu * iu * iu, 3.0 * iu * iu * u, 3.0 * iu * u * u, u * u * u};
+    const std::array<double, 4> bv = {iv * iv * iv, 3.0 * iv * iv * v, 3.0 * iv * v * v, v * v * v};
+    double x = 0.0;
+    double y = 0.0;
+    for (std::size_t r = 0; r < 4; ++r) {
+        for (std::size_t c = 0; c < 4; ++c) {
+            const double w = bv[r] * bu[c];
+            x += warp.pts[(r * 4) + c].x * w;
+            y += warp.pts[(r * 4) + c].y * w;
+        }
+    }
+    return StrokeTransformPoint{.x = x, .y = y};
+}
+
+[[nodiscard]] constexpr SelectionBounds StrokeBezierWarpBounds(const StrokeBezierWarp& warp) noexcept {
+    SelectionBounds bounds{
+        .minX = std::numeric_limits<double>::max(),
+        .minY = std::numeric_limits<double>::max(),
+        .maxX = std::numeric_limits<double>::lowest(),
+        .maxY = std::numeric_limits<double>::lowest(),
+    };
+    // Convex hull property: all 16 control points strictly bound the bicubic Bezier surface.
+    for (const StrokeTransformPoint& pt : warp.pts) {
+        bounds.minX = std::min(bounds.minX, pt.x);
+        bounds.minY = std::min(bounds.minY, pt.y);
+        bounds.maxX = std::max(bounds.maxX, pt.x);
+        bounds.maxY = std::max(bounds.maxY, pt.y);
+    }
+    return bounds;
+}
+
+[[nodiscard]] constexpr StrokeBezierWarp StrokeBezierWarpFromSamples(
+    const std::array<StrokeTransformPoint, 16>& samples) noexcept {
+    const auto fit1D = [](double q0, double q1, double q2, double q3, double& p0, double& p1, double& p2,
+                          double& p3) noexcept {
+        p0 = q0;
+        p1 = ((-5.0 * q0) + (18.0 * q1) - (9.0 * q2) + (2.0 * q3)) / 6.0;
+        p2 = ((2.0 * q0) - (9.0 * q1) + (18.0 * q2) - (5.0 * q3)) / 6.0;
+        p3 = q3;
+    };
+    std::array<StrokeTransformPoint, 16> tmp{};
+    for (std::size_t r = 0; r < 4; ++r) {
+        const std::size_t i = r * 4;
+        fit1D(samples[i].x, samples[i + 1].x, samples[i + 2].x, samples[i + 3].x, tmp[i].x, tmp[i + 1].x,
+              tmp[i + 2].x, tmp[i + 3].x);
+        fit1D(samples[i].y, samples[i + 1].y, samples[i + 2].y, samples[i + 3].y, tmp[i].y, tmp[i + 1].y,
+              tmp[i + 2].y, tmp[i + 3].y);
+    }
+    StrokeBezierWarp warp{.pts = {}, .active = true};
+    for (std::size_t c = 0; c < 4; ++c) {
+        fit1D(tmp[c].x, tmp[c + 4].x, tmp[c + 8].x, tmp[c + 12].x, warp.pts[c].x, warp.pts[c + 4].x, warp.pts[c + 8].x,
+              warp.pts[c + 12].x);
+        fit1D(tmp[c].y, tmp[c + 4].y, tmp[c + 8].y, tmp[c + 12].y, warp.pts[c].y, warp.pts[c + 4].y, warp.pts[c + 8].y,
+              warp.pts[c + 12].y);
+    }
+    return warp;
+}
+
+[[nodiscard]] constexpr StrokeBezierWarp StrokeBezierWarpFromTransform(const StrokeTransform& transform,
+                                                                       const SelectionBounds& box) noexcept {
+    StrokeBezierWarp warp{.pts = {}, .active = true};
+    const double width = box.maxX - box.minX;
+    const double height = box.maxY - box.minY;
+    for (std::size_t r = 0; r < 4; ++r) {
+        const double v = static_cast<double>(r) / 3.0;
+        const double sy = box.minY + (v * height);
+        for (std::size_t c = 0; c < 4; ++c) {
+            const double u = static_cast<double>(c) / 3.0;
+            const double sx = box.minX + (u * width);
+            const double w = (transform.wx * sx) + (transform.wy * sy) + transform.w;
+            warp.pts[(r * 4) + c] = StrokeTransformPoint{
+                .x = ((transform.xx * sx) + (transform.xy * sy) + transform.x) / w,
+                .y = ((transform.yx * sx) + (transform.yy * sy) + transform.y) / w,
+            };
+        }
+    }
+    return warp;
+}
 
 [[nodiscard]] constexpr StrokeTransformPoint StrokeTransformApply(const StrokeTransform& transform, double x,
                                                                   double y) noexcept {
@@ -299,6 +392,8 @@ struct StrokeState {
     SelectionBounds selectionBefore;              // a stroke of the selection's mask, transform, or color adjust
     StrokeTransform transform;                    // Transform: where the pixels lifted from under selectionBefore go
     StrokeTransform transformApplied;             // Transform: last transform touched on tiles (synced per render)
+    StrokeBezierWarp warp;                        // Transform: optional 4x4 bicubic Bezier warp
+    StrokeBezierWarp warpApplied;                 // Transform: last Bezier warp touched on tiles (synced per render)
     ColorAdjustParams colorAdjust;                // ColorAdjust: live hue/saturation/contrast & levels parameters
     float toNextDab{};                            // canvas units along the path
     float smoothing{};                            // as StrokeBeginInfo's
@@ -490,9 +585,15 @@ StrokeStamp StrokeStampAt(const MdslBrush& source, const BrushState& brush,
 // selection's bounds, and starts where they are.
 void StrokeBegin(const StrokeBeginInfo& beginInfo) noexcept;
 void StrokeTo(StrokePoint point) noexcept;
+// Replaces an active Lasso selection's vertices with a 4-corner quadrilateral (used for perspective-plane box
+// selection), recomputing both previous and new tiles cleanly.
+void StrokeQuadTo(std::span<const std::pair<double, double>, 4> corners) noexcept;
 // A Transform's pixels go where `transform` puts them; where they were and where they go are recomputed, creating the
 // tiles missing there.
 void StrokeTransformTo(const StrokeTransform& transform) noexcept;
+// Updates a Transform stroke's bicubic Bezier warp (when `warp.active` is true, overrides the homography in the
+// transform compute shader).
+void StrokeWarpTo(const StrokeBezierWarp& warp) noexcept;
 // A ColorAdjust stroke recomputes every lifted tile from its backup with `params`.
 void StrokeColorAdjustTo(const ColorAdjustParams& params) noexcept;
 void StrokeEnd() noexcept;

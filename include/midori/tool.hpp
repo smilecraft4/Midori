@@ -155,6 +155,14 @@ struct ToolState {
     ToolTarget target{};
     RulerKind rulerKind{RulerKind::Line};
     std::uint32_t radialCount{kRadialSymmetryDefault};
+    PerspectiveMode perspectiveMode{PerspectiveMode::TwoPoint};
+    float perspectiveFov{static_cast<float>(kPerspectiveFovDefault)};
+    float perspectiveHorizon{};
+    float perspectivePitch{};
+    float perspectiveRoll{};
+    float perspectiveYaw{static_cast<float>(kPerspectiveYawDefault)};
+    float perspectiveFisheye{};
+    float perspectiveGridDensity{static_cast<float>(kPerspectiveGridDensityDefault)};
 };
 
 // A button for one tool, a drawer for more: pressing its key again while it is the active slot picks its next tool.

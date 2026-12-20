@@ -41,6 +41,8 @@ struct Preferences {
     std::uint32_t colorSlot{};
     bool reopenFiles{true};        // launched without files, opens `openFiles`
     bool transparentWindow{false}; // DirectComposition alpha window (restart required)
+    bool vsync{true};              // synchronize presentation to display refresh rate
+    std::uint32_t maxFps{0};       // render FPS cap (0 = unlimited, 30..360)
 };
 
 // The defaults while there is no file yet. A file that is not JSON is set aside as preferences.json.bad, so the next

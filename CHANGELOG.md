@@ -5,6 +5,48 @@ All notable changes to Midori are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-19
+
+### Added
+
+- Perspective Ruler (1-Point, 2-Point, 3-Point) & Ruler Enhancements
+  - Added a pinned-string perspective ruler (`RulerKind::Perspective`) with an auto-follow cursor knot that pins at
+    pen-down and snaps painting strokes along vanishing-point guide strings.
+  - Added camera-parametrized creation and live editing controls (`Mode`, `FOV`, `Horizon` / `Pitch`, `Horizon tilt`,
+    and `Grid rotation / Yaw`) that stay synchronized when vanishing points or guide legs are dragged on the canvas,
+    plus a default `Perspective Ruler` tool in the ruler drawer.
+  - Added color-coded vanishing point markers and axes defaulting to `X` (right, red), `Y` (up, green), and `Z`
+    (forward, blue), editable two-line converging guide legs (draggable by both endpoints and edges) for tracing and
+    off-canvas vanishing points, and Shift-drag orthogonal horizontal VP rotation along the horizon.
+  - Added vanishing-point axis selection (`Auto`, `X`, `Y`, `Z`) with deadzone auto-detection in `Auto` mode and
+    cycling via `Left`/`Right` arrow keys (plus bindable `ruler.axisPrevious` / `ruler.axisNext` actions).
+  - Added perspective-plane selection transforms (`XY`, `XZ`, `YZ`): while transforming (`Ctrl+T`) with an active
+    perspective rig, pressing `Left`/`Right` cycles the transform bounding box onto each perspective plane so moving,
+    scaling, and rotating conform directly to the plane's vanishing points.
+  - Required rulers and symmetry axes to be selected before dragging them on the canvas to prevent accidental nudges
+    when tapping to select on a tablet, hid all rulers while drawing, capped ruler line opacity at 50%, and shortened
+    perspective cursor guides into a compact crosshair.
+  - Added per-ruler and per-axis custom color pickers across straight line, symmetry, and perspective rulers, and
+    rendered axial and radial symmetry axes as dashed lines.
+  - Added a dedicated per-canvas ruler undo/redo stack active whenever the Ruler tool is selected.
+  - Built the evaluation and rendering pipeline on a curve-segment abstraction (`PerspectiveEvaluateCurve`) to support
+    future curved perspective modes (5-point fisheye, 360° equirectangular) without changing stroke snapping or UI.
+  - Added gradual fisheye curvature (`0%` rectilinear pinhole to `100%` full 5-point stereographic fisheye) to
+    perspective rigs using generalized stereographic great-circle projection, with curved stroke/lasso snapping,
+    curved edit-mode grids, and opposite VP display.
+  - Added a configurable 3D axial preview grid (`Preview grid` density slider, `Off` to `4.0x`) for perspective rigs
+    with per-segment foreshortening opacity fade so lines smoothly disappear as they bunch up toward the horizon or
+    vanishing points, and fixed fisheye cursor crosshair sampling so X/Y/Z axes stay visible at all zoom levels.
+  - Added ruler snapping to Select Lasso and perspective-plane (`2D` / `XY` / `XZ` / `YZ`) quadrilateral selection to
+    Select Box (`StrokeQuadTo`, supporting `Shift` foreshortened perspective squares and boolean selection ops).
+  - Added Hybrid Bezier Warp (`4×4` bicubic Bezier control-point mesh with coarse seed grid + Newton–Raphson inversion
+    in the D3D12 transform compute shader) to selection transforms (`Ctrl+T`), toggled via the floating `Warp` pill or
+    the `W` key, with coupled corner/tangent-handle editing (`Ctrl` for independent handles, `Alt` for axis lock), and
+    integrated it directly into fisheye perspective-plane transforms (`XY`/`XZ`/`YZ`) so moving, scaling, and rotating
+    bend pixels and the transform cage along the exact curved fisheye rails.
+  - Added backward-compatible binary serialization for perspective rulers and custom ruler colors in canvas files,
+    French/Japanese translations, and unit tests in `tests/test_ruler.cpp`.
+
 ## [0.3.2] - 2026-12-19
 
 ### Added

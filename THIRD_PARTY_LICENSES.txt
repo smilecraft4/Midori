@@ -1,0 +1,63 @@
+Midori — Third-Party Software Notices and Licenses
+===================================================
+
+Midori incorporates the following open-source and third-party libraries.
+Thank you to all of their authors and contributors.
+
+------------------------------------------------------------------------
+Dear ImGui
+License: MIT License
+Copyright (c) 2014-2025 Omar Cornut
+https://github.com/ocornut/imgui
+
+------------------------------------------------------------------------
+DirectX-Headers
+License: MIT License
+Copyright (c) Microsoft Corporation.
+https://github.com/microsoft/DirectX-Headers
+
+------------------------------------------------------------------------
+FreeType
+License: The FreeType Project License (FTL)
+Portions of this software are copyright (c) The FreeType Project
+(www.freetype.org). All rights reserved.
+https://freetype.org/
+
+------------------------------------------------------------------------
+libmdbx
+License: Apache License 2.0 (with MDBX NOTICE)
+Copyright (c) 2015-2025 Leonid Yuriev <leo@yuriev.ru>
+https://github.com/erthink/libmdbx
+
+------------------------------------------------------------------------
+nlohmann/json
+License: MIT License
+Copyright (c) 2013-2025 Niels Lohmann
+https://github.com/nlohmann/json
+
+------------------------------------------------------------------------
+QOI — The "Quite OK Image Format"
+License: MIT License
+Copyright (c) 2021 Dominic Szablewski
+https://github.com/phoboslab/qoi
+
+------------------------------------------------------------------------
+spdlog
+License: MIT License
+Copyright (c) 2016 Gabi Melman
+https://github.com/gabime/spdlog
+
+------------------------------------------------------------------------
+Tracy Profiler (included in profiling/development builds)
+License: BSD 3-Clause License
+Copyright (c) 2017-2025 Bartosz Taudul
+https://github.com/wolfpld/tracy
+
+------------------------------------------------------------------------
+Wintab SDK Headers
+Copyright (c) Wacom Co., Ltd. All rights reserved.
+https://developer.wacom.com/
+
+------------------------------------------------------------------------
+Full license texts are available in the respective upstream repositories
+and in the source tree under `vendors/`.

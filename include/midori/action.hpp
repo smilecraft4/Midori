@@ -122,6 +122,8 @@ enum struct ActionId : std::uint8_t {
     RulerDelete,
     RulerClear,
     RulerToggleEnabled,
+    RulerAxisPrevious,
+    RulerAxisNext,
     Count_,
 };
 
@@ -283,6 +285,8 @@ constexpr std::array<ActionInfo, std::to_underlying(ActionId::Count_)> kActions 
     {.name = "ruler.delete", .description = "Delete a ruler, or the selected rulers when id is 0", .argName = "id"},
     {.name = "ruler.clear", .description = "Delete every ruler on the canvas"},
     {.name = "ruler.toggleEnabled", .description = "Enable or disable snapping for a ruler", .argName = "id"},
+    {.name = "ruler.axisPrevious", .description = "Select the previous perspective ruler vanishing-point axis"},
+    {.name = "ruler.axisNext", .description = "Select the next perspective ruler vanishing-point axis"},
 }};
 
 // Where a binding applies. Each lies within the one before, so Navigate is active with Canvas and Global around it, and
@@ -367,6 +371,8 @@ constexpr std::array kDefaultBindings = {
     KeyBindingText{.keys = "Ctrl+L", .action = ActionId::SelectionLevels, .context = ActionContext::Canvas},
     KeyBindingText{.keys = "Left", .action = ActionId::TagNext, .context = ActionContext::Canvas},
     KeyBindingText{.keys = "Right", .action = ActionId::TagPrevious, .context = ActionContext::Canvas},
+    KeyBindingText{.keys = "Shift+Left", .action = ActionId::RulerAxisPrevious, .context = ActionContext::Canvas},
+    KeyBindingText{.keys = "Shift+Right", .action = ActionId::RulerAxisNext, .context = ActionContext::Canvas},
     KeyBindingText{.keys = "X", .action = ActionId::ColorNext, .context = ActionContext::Canvas},
     KeyBindingText{.keys = "Shift+X", .action = ActionId::ColorPrevious, .context = ActionContext::Canvas},
     KeyBindingText{.keys = "Enter", .action = ActionId::TransformApply, .context = ActionContext::Canvas},

@@ -1,4 +1,5 @@
 #include "midori/ui.hpp"
+#include "midori/version.h"
 #include "midori/app.hpp"
 #include "midori/graphics.hpp"
 #include "midori/history.hpp"
@@ -1005,6 +1006,18 @@ void ToolWindow(Window window, ToolsState& tools) noexcept {
                 Text::RulerKindLine,
                 Text::RulerKindSymmetryAxial,
                 Text::RulerKindSymmetryRadial,
+                Text::RulerKindPerspective,
+            };
+            constexpr std::array<Text, std::to_underlying(PerspectiveMode::Count_)> kPerspectiveModeTexts = {
+                Text::RulerPerspectiveMode1P,
+                Text::RulerPerspectiveMode2P,
+                Text::RulerPerspectiveMode3P,
+            };
+            constexpr std::array<Text, kPerspectiveAxesMax + 1> kPerspectiveAxisTexts = {
+                Text::RulerPerspectiveAxisAuto,
+                Text::RulerPerspectiveAxisVp1,
+                Text::RulerPerspectiveAxisVp2,
+                Text::RulerPerspectiveAxisVp3,
             };
             const auto kindNames = TextsGet(kRulerKindTexts);
             int kind = std::to_underlying(tool.rulerKind);
@@ -1018,6 +1031,47 @@ void ToolWindow(Window window, ToolsState& tools) noexcept {
                                      static_cast<int>(kRadialSymmetryMin), static_cast<int>(kRadialSymmetryMax), "%d",
                                      ImGuiSliderFlags_AlwaysClamp)) {
                     tool.radialCount = static_cast<std::uint32_t>(count);
+                }
+            } else if (tool.rulerKind == RulerKind::Perspective) {
+                const auto modeNames = TextsGet(kPerspectiveModeTexts);
+                int mode = std::to_underlying(tool.perspectiveMode);
+                if (ImGui::Combo(TextLabel(Text::RulerPerspectiveMode), &mode, modeNames.data(),
+                                 static_cast<int>(modeNames.size()))) {
+                    tool.perspectiveMode = static_cast<PerspectiveMode>(mode);
+                }
+                ImGui::SliderFloat(TextLabel(Text::RulerPerspectiveFov), &tool.perspectiveFov,
+                                   static_cast<float>(kPerspectiveFovMin), static_cast<float>(kPerspectiveFovMax),
+                                   "%.0f\xC2\xB0", ImGuiSliderFlags_AlwaysClamp);
+                if (tool.perspectiveMode == PerspectiveMode::ThreePoint) {
+                    ImGui::SliderFloat(TextLabel(Text::RulerPerspectivePitch), &tool.perspectivePitch,
+                                       static_cast<float>(kPerspectivePitchMin),
+                                       static_cast<float>(kPerspectivePitchMax), "%.1f\xC2\xB0",
+                                       ImGuiSliderFlags_AlwaysClamp);
+                } else {
+                    float horizonPct = tool.perspectiveHorizon * 100.0f;
+                    if (ImGui::SliderFloat(TextLabel(Text::RulerPerspectiveHorizon), &horizonPct, -50.0f, 50.0f,
+                                           "%.0f%%", ImGuiSliderFlags_AlwaysClamp)) {
+                        tool.perspectiveHorizon = horizonPct * 0.01f;
+                    }
+                }
+                ImGui::SliderFloat(TextLabel(Text::RulerPerspectiveRoll), &tool.perspectiveRoll,
+                                   static_cast<float>(kPerspectiveRollMin), static_cast<float>(kPerspectiveRollMax),
+                                   "%.1f\xC2\xB0", ImGuiSliderFlags_AlwaysClamp);
+                ImGui::SliderFloat(TextLabel(Text::RulerPerspectiveYaw), &tool.perspectiveYaw,
+                                   static_cast<float>(kPerspectiveYawMin), static_cast<float>(kPerspectiveYawMax),
+                                   "%.1f\xC2\xB0", ImGuiSliderFlags_AlwaysClamp);
+                float fisheyePct = tool.perspectiveFisheye * 100.0f;
+                if (ImGui::SliderFloat(TextLabel(Text::RulerPerspectiveFisheye), &fisheyePct, 0.0f, 100.0f, "%.0f%%",
+                                       ImGuiSliderFlags_AlwaysClamp)) {
+                    tool.perspectiveFisheye = fisheyePct * 0.01f;
+                }
+                const char* createGridFmt = tool.perspectiveGridDensity <= 0.01f ? "Off" : "%.1fx";
+                ImGui::SliderFloat(TextLabel(Text::RulerPerspectiveGrid), &tool.perspectiveGridDensity,
+                                   static_cast<float>(kPerspectiveGridDensityMin),
+                                   static_cast<float>(kPerspectiveGridDensityMax), createGridFmt,
+                                   ImGuiSliderFlags_AlwaysClamp);
+                if (WindowCanvasGet(window) && ImGui::Button(TextLabel(Text::RulerPerspectiveCreate))) {
+                    AppRulerPerspectiveCreate(window);
                 }
             }
             ImGui::PushTextWrapPos(0.0f);
@@ -1048,9 +1102,21 @@ void ToolWindow(Window window, ToolsState& tools) noexcept {
                         const bool isSym = RulerIsSymmetry(ruler.kind);
                         ImGui::PushID(static_cast<int>(ruler.id));
                         if (ImGui::Checkbox("##enabled", &ruler.enabled)) {
+                            std::vector<Ruler> before = canvas->rulers;
+                            before[i].enabled = !ruler.enabled;
                             if (isSym) {
+                                before[i].selected = !ruler.enabled;
                                 ruler.selected = ruler.enabled;
+                            } else if (ruler.kind == RulerKind::Perspective && ruler.enabled) {
+                                for (Ruler& other : canvas->rulers) {
+                                    if (other.kind == RulerKind::Perspective && other.id != ruler.id) {
+                                        other.enabled = false;
+                                        other.selected = false;
+                                    }
+                                }
+                                ruler.selected = true;
                             }
+                            AppRulerHistoryPush(*canvas, std::move(before));
                             canvas->modified = true;
                         }
                         ImGui::SameLine();
@@ -1062,6 +1128,15 @@ void ToolWindow(Window window, ToolsState& tools) noexcept {
                         } else if (ruler.kind == RulerKind::SymmetryAxial) {
                             std::snprintf(nameBuf, sizeof(nameBuf), TextGet(Text::RulerAxialName), ruler.id);
                             rowLabel = std::format("{}  ({:.1f} deg)", nameBuf, RulerLineAngleDegrees(ruler.line));
+                        } else if (ruler.kind == RulerKind::Perspective) {
+                            std::snprintf(nameBuf, sizeof(nameBuf), TextGet(Text::RulerPerspectiveName), ruler.id);
+                            const char* modeTag = ruler.perspective.mode == PerspectiveMode::OnePoint   ? "1P"
+                                                : ruler.perspective.mode == PerspectiveMode::TwoPoint   ? "2P"
+                                                                                                        : "3P";
+                            const char* axisTag =
+                                TextGet(kPerspectiveAxisTexts[std::min<std::size_t>(ruler.perspective.selectedAxis,
+                                                                                    kPerspectiveAxesMax)]);
+                            rowLabel = std::format("{}  ({} / {})", nameBuf, modeTag, axisTag);
                         } else {
                             std::snprintf(nameBuf, sizeof(nameBuf), TextGet(Text::RulerLineName), ruler.id);
                             rowLabel = std::format("{}  ({:.1f} deg)", nameBuf, RulerLineAngleDegrees(ruler.line));
@@ -1072,10 +1147,18 @@ void ToolWindow(Window window, ToolsState& tools) noexcept {
                             std::max(1.0f, ImGui::GetContentRegionAvail().x - deleteWidth - ImGui::GetStyle().ItemSpacing.x);
                         if (ImGui::Selectable(rowLabel.c_str(), ruler.selected, ImGuiSelectableFlags_None,
                                               ImVec2(selectableWidth, 0.0f))) {
+                            const bool isPersp = ruler.kind == RulerKind::Perspective;
                             if (ImGui::GetIO().KeyCtrl) {
                                 ruler.selected = !ruler.selected;
                                 if (isSym) {
                                     ruler.enabled = ruler.selected;
+                                    canvas->modified = true;
+                                } else if (isPersp && ruler.selected) {
+                                    for (Ruler& other : canvas->rulers) {
+                                        if (other.kind == RulerKind::Perspective) {
+                                            other.enabled = other.id == ruler.id;
+                                        }
+                                    }
                                     canvas->modified = true;
                                 }
                             } else {
@@ -1084,10 +1167,12 @@ void ToolWindow(Window window, ToolsState& tools) noexcept {
                                         other.selected = other.id == ruler.id;
                                         if (isSym) {
                                             other.enabled = other.selected;
+                                        } else if (isPersp && other.kind == RulerKind::Perspective) {
+                                            other.enabled = other.id == ruler.id;
                                         }
                                     }
                                 }
-                                if (isSym) {
+                                if (isSym || isPersp) {
                                     canvas->modified = true;
                                 }
                             }
@@ -1114,27 +1199,176 @@ void ToolWindow(Window window, ToolsState& tools) noexcept {
                     }
                     if (selectedCount == 1 && onlySelected) {
                         ImGui::Separator();
+                        static std::vector<Ruler> sRulerEditSnapshot;
+                        const auto trackContinuousUndo = [&]() {
+                            if (ImGui::IsItemActivated()) {
+                                sRulerEditSnapshot = canvas->rulers;
+                            }
+                            if (ImGui::IsItemDeactivatedAfterEdit() && !sRulerEditSnapshot.empty()) {
+                                AppRulerHistoryPush(*canvas, std::move(sRulerEditSnapshot));
+                                sRulerEditSnapshot.clear();
+                            }
+                        };
+                        const auto editRulerColor = [&](const char* label, RulerColor& target,
+                                                        RulerColor fallback) -> bool {
+                            const RulerColor cur = target.a != 0 ? target : fallback;
+                            float rgb[3] = {
+                                static_cast<float>(cur.r) / 255.0f,
+                                static_cast<float>(cur.g) / 255.0f,
+                                static_cast<float>(cur.b) / 255.0f,
+                            };
+                            const bool edited = ImGui::ColorEdit3(label, rgb, ImGuiColorEditFlags_NoInputs);
+                            trackContinuousUndo();
+                            if (edited) {
+                                target = RulerColor{
+                                    .r = static_cast<std::uint8_t>(std::round(std::clamp(rgb[0], 0.0f, 1.0f) * 255.0f)),
+                                    .g = static_cast<std::uint8_t>(std::round(std::clamp(rgb[1], 0.0f, 1.0f) * 255.0f)),
+                                    .b = static_cast<std::uint8_t>(std::round(std::clamp(rgb[2], 0.0f, 1.0f) * 255.0f)),
+                                    .a = 255,
+                                };
+                                canvas->modified = true;
+                            }
+                            return edited;
+                        };
                         if (onlySelected->kind == RulerKind::SymmetryRadial) {
+                            editRulerColor(TextLabel(Text::RulerColor), onlySelected->color,
+                                           kRulerColorSymmetryDefault);
                             int count = static_cast<int>(onlySelected->radial.count);
-                            if (ImGui::SliderInt(TextLabel(Text::RulerRadialCount), &count,
-                                                 static_cast<int>(kRadialSymmetryMin),
-                                                 static_cast<int>(kRadialSymmetryMax), "%d",
-                                                 ImGuiSliderFlags_AlwaysClamp)) {
+                            const bool countEdited = ImGui::SliderInt(
+                                TextLabel(Text::RulerRadialCount), &count, static_cast<int>(kRadialSymmetryMin),
+                                static_cast<int>(kRadialSymmetryMax), "%d", ImGuiSliderFlags_AlwaysClamp);
+                            trackContinuousUndo();
+                            if (countEdited) {
                                 onlySelected->radial.count = static_cast<std::uint32_t>(count);
                                 canvas->modified = true;
                             }
                             auto angleDeg =
                                 static_cast<float>(onlySelected->radial.angle * (180.0 / std::numbers::pi));
-                            if (ImGui::DragFloat(TextLabel(Text::RulerAngle), &angleDeg, 0.5f, -180.0f, 180.0f,
-                                                 "%.1f\xC2\xB0")) {
+                            const bool angleEdited = ImGui::DragFloat(TextLabel(Text::RulerAngle), &angleDeg, 0.5f,
+                                                                      -180.0f, 180.0f, "%.1f\xC2\xB0");
+                            trackContinuousUndo();
+                            if (angleEdited) {
                                 onlySelected->radial.angle =
                                     static_cast<double>(angleDeg) * (std::numbers::pi / 180.0);
                                 canvas->modified = true;
                             }
+                        } else if (onlySelected->kind == RulerKind::Perspective) {
+                            PerspectiveRuler& rig = onlySelected->perspective;
+                            editRulerColor(TextLabel(Text::RulerColor), onlySelected->color, kRulerColorLineDefault);
+                            const auto axisNames = TextsGet(kPerspectiveAxisTexts);
+                            int activeAxis = static_cast<int>(rig.selectedAxis);
+                            if (ImGui::Combo(TextLabel(Text::RulerPerspectiveAxis), &activeAxis, axisNames.data(),
+                                             static_cast<int>(axisNames.size()))) {
+                                rig.selectedAxis = static_cast<std::uint8_t>(activeAxis);
+                            }
+                            for (std::uint8_t a = 0; a < kPerspectiveAxesMax; ++a) {
+                                if (a > 0) {
+                                    ImGui::SameLine();
+                                }
+                                ImGui::PushID(a);
+                                const std::vector<Ruler> preToggle = canvas->rulers;
+                                if (ImGui::Checkbox(TextGet(kPerspectiveAxisTexts[a + 1]), &rig.axes[a].enabled)) {
+                                    AppRulerHistoryPush(*canvas, preToggle);
+                                    if (!rig.axes[a].enabled && rig.selectedAxis == a + 1) {
+                                        rig.selectedAxis = 0;
+                                    }
+                                    canvas->modified = true;
+                                }
+                                ImGui::SameLine(0.0f, 4.0f);
+                                editRulerColor("##axisColor", rig.axes[a].color, PerspectiveAxisDefaultColor(a));
+                                ImGui::PopID();
+                            }
+                            const auto modeNames = TextsGet(kPerspectiveModeTexts);
+                            int mode = std::to_underlying(rig.mode);
+                            bool rebuild = false;
+                            const std::vector<Ruler> preMode = canvas->rulers;
+                            if (ImGui::Combo(TextGet(Text::RulerPerspectiveMode), &mode, modeNames.data(),
+                                             static_cast<int>(modeNames.size()))) {
+                                AppRulerHistoryPush(*canvas, preMode);
+                                rig.mode = static_cast<PerspectiveMode>(mode);
+                                rebuild = true;
+                            }
+                            auto fov = static_cast<float>(rig.fovDegrees);
+                            const bool fovEdited = ImGui::SliderFloat(
+                                TextGet(Text::RulerPerspectiveFov), &fov, static_cast<float>(kPerspectiveFovMin),
+                                static_cast<float>(kPerspectiveFovMax), "%.0f\xC2\xB0", ImGuiSliderFlags_AlwaysClamp);
+                            trackContinuousUndo();
+                            if (fovEdited) {
+                                rig.fovDegrees = static_cast<double>(fov);
+                                rebuild = true;
+                            }
+                            if (rig.mode == PerspectiveMode::ThreePoint) {
+                                auto pitch = static_cast<float>(rig.pitchDegrees);
+                                const bool pitchEdited = ImGui::SliderFloat(
+                                    TextGet(Text::RulerPerspectivePitch), &pitch,
+                                    static_cast<float>(kPerspectivePitchMin), static_cast<float>(kPerspectivePitchMax),
+                                    "%.1f\xC2\xB0", ImGuiSliderFlags_AlwaysClamp);
+                                trackContinuousUndo();
+                                if (pitchEdited) {
+                                    rig.pitchDegrees = static_cast<double>(pitch);
+                                    rebuild = true;
+                                }
+                            } else {
+                                auto horizonPct = static_cast<float>(rig.horizonOffset * 100.0);
+                                const bool horizonEdited =
+                                    ImGui::SliderFloat(TextGet(Text::RulerPerspectiveHorizon), &horizonPct, -50.0f,
+                                                       50.0f, "%.0f%%", ImGuiSliderFlags_AlwaysClamp);
+                                trackContinuousUndo();
+                                if (horizonEdited) {
+                                    rig.horizonOffset = static_cast<double>(horizonPct) * 0.01;
+                                    rebuild = true;
+                                }
+                            }
+                            auto roll = static_cast<float>(rig.rollDegrees);
+                            const bool rollEdited = ImGui::SliderFloat(
+                                TextGet(Text::RulerPerspectiveRoll), &roll, static_cast<float>(kPerspectiveRollMin),
+                                static_cast<float>(kPerspectiveRollMax), "%.1f\xC2\xB0", ImGuiSliderFlags_AlwaysClamp);
+                            trackContinuousUndo();
+                            if (rollEdited) {
+                                rig.rollDegrees = static_cast<double>(roll);
+                                rebuild = true;
+                            }
+                            auto yaw = static_cast<float>(rig.yawDegrees);
+                            const bool yawEdited = ImGui::SliderFloat(
+                                TextGet(Text::RulerPerspectiveYaw), &yaw, static_cast<float>(kPerspectiveYawMin),
+                                static_cast<float>(kPerspectiveYawMax), "%.1f\xC2\xB0", ImGuiSliderFlags_AlwaysClamp);
+                            trackContinuousUndo();
+                            if (yawEdited) {
+                                rig.yawDegrees = static_cast<double>(yaw);
+                                rebuild = true;
+                            }
+                            auto fisheyePct = static_cast<float>(rig.fisheye * 100.0);
+                            const bool fisheyeEdited =
+                                ImGui::SliderFloat(TextLabel(Text::RulerPerspectiveFisheye), &fisheyePct, 0.0f, 100.0f,
+                                                   "%.0f%%", ImGuiSliderFlags_AlwaysClamp);
+                            trackContinuousUndo();
+                            if (fisheyeEdited) {
+                                rig.fisheye = static_cast<double>(fisheyePct) * 0.01;
+                                rebuild = true;
+                            }
+                            auto gridDensity = static_cast<float>(rig.gridDensity);
+                            const char* gridFmt = gridDensity <= 0.01f ? "Off" : "%.1fx";
+                            const bool gridEdited = ImGui::SliderFloat(
+                                TextLabel(Text::RulerPerspectiveGrid), &gridDensity,
+                                static_cast<float>(kPerspectiveGridDensityMin),
+                                static_cast<float>(kPerspectiveGridDensityMax), gridFmt, ImGuiSliderFlags_AlwaysClamp);
+                            trackContinuousUndo();
+                            if (gridEdited) {
+                                rig.gridDensity = static_cast<double>(gridDensity);
+                                canvas->modified = true;
+                            }
+                            if (rebuild) {
+                                PerspectiveRigRebuild(rig);
+                                canvas->modified = true;
+                            }
                         } else {
+                            editRulerColor(TextLabel(Text::RulerColor), onlySelected->color,
+                                           RulerDefaultColor(onlySelected->kind));
                             auto angleDeg = static_cast<float>(RulerLineAngleDegrees(onlySelected->line));
-                            if (ImGui::DragFloat(TextLabel(Text::RulerAngle), &angleDeg, 0.5f, -180.0f, 180.0f,
-                                                 "%.1f\xC2\xB0")) {
+                            const bool angleEdited = ImGui::DragFloat(TextLabel(Text::RulerAngle), &angleDeg, 0.5f,
+                                                                      -180.0f, 180.0f, "%.1f\xC2\xB0");
+                            trackContinuousUndo();
+                            if (angleEdited) {
                                 const double rad = static_cast<double>(angleDeg) * (std::numbers::pi / 180.0);
                                 const double midX = (onlySelected->line.ax + onlySelected->line.bx) * 0.5;
                                 const double midY = (onlySelected->line.ay + onlySelected->line.by) * 0.5;
@@ -1219,6 +1453,20 @@ void ToolWindow(Window window, ToolsState& tools) noexcept {
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
                     ImGui::SetTooltip("%s", TextGet(Text::RulerSymmetryTip));
                 }
+                if (Ruler* persp = AppActivePerspectiveRuler(*canvas)) {
+                    constexpr std::array<Text, kPerspectiveAxesMax + 1> kAxisTexts = {
+                        Text::RulerPerspectiveAxisAuto,
+                        Text::RulerPerspectiveAxisVp1,
+                        Text::RulerPerspectiveAxisVp2,
+                        Text::RulerPerspectiveAxisVp3,
+                    };
+                    const auto axisNames = TextsGet(kAxisTexts);
+                    int activeAxis = static_cast<int>(persp->perspective.selectedAxis);
+                    if (ImGui::Combo(TextLabel(Text::RulerPerspectiveAxis), &activeAxis, axisNames.data(),
+                                     static_cast<int>(axisNames.size()))) {
+                        persp->perspective.selectedAxis = static_cast<std::uint8_t>(activeAxis);
+                    }
+                }
                 ImGui::Separator();
             }
             const auto shapeNames = TextsGet(kShapeTexts);
@@ -1263,6 +1511,30 @@ void ToolWindow(Window window, ToolsState& tools) noexcept {
                     ImGui::Checkbox(TextLabel(Text::RulerSymmetry), &canvas->symmetryEnabled);
                     if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip)) {
                         ImGui::SetTooltip("%s", TextGet(Text::RulerSymmetryTip));
+                    }
+                    if (Ruler* persp = AppActivePerspectiveRuler(*canvas)) {
+                        if (tool.shape == ToolShape::Box) {
+                            constexpr std::array<const char*, std::to_underlying(PerspectivePlane::Count_)>
+                                kPlaneNames = {"2D", "XY", "XZ", "YZ"};
+                            int plane = std::to_underlying(canvas->selectionPlane);
+                            if (ImGui::Combo(TextLabel(Text::RulerPerspectiveAxis), &plane, kPlaneNames.data(),
+                                             static_cast<int>(kPlaneNames.size()))) {
+                                canvas->selectionPlane = static_cast<PerspectivePlane>(plane);
+                            }
+                        } else if (tool.shape == ToolShape::Lasso) {
+                            constexpr std::array<Text, kPerspectiveAxesMax + 1> kAxisTexts = {
+                                Text::RulerPerspectiveAxisAuto,
+                                Text::RulerPerspectiveAxisVp1,
+                                Text::RulerPerspectiveAxisVp2,
+                                Text::RulerPerspectiveAxisVp3,
+                            };
+                            const auto axisNames = TextsGet(kAxisTexts);
+                            int activeAxis = static_cast<int>(persp->perspective.selectedAxis);
+                            if (ImGui::Combo(TextLabel(Text::RulerPerspectiveAxis), &activeAxis, axisNames.data(),
+                                             static_cast<int>(axisNames.size()))) {
+                                persp->perspective.selectedAxis = static_cast<std::uint8_t>(activeAxis);
+                            }
+                        }
                     }
                     ImGui::Separator();
                 }
@@ -1956,6 +2228,10 @@ void ExportZonesOverlay(const CanvasViewState* view, const WindowState& windowSt
 // - Symmetry axes (axial & radial): always visible in yellow (1px) when active; inactive ones shown dimmed in the Ruler
 //   tool. Behind the UI windows.
 void RulersOverlay(const CanvasViewState* view, const WindowState& windowState, const ToolsState& tools) noexcept {
+    const StrokeState& stroke = gAppState.stroke;
+    if (stroke.canvas == view->canvas && !stroke.ended) {
+        return;
+    }
     const CanvasState& canvas = gAppState.canvases[view->canvas];
     const bool toolActive = ToolCurrent(tools).target == ToolTarget::Ruler;
     const RulerDragState& drag = gAppState.rulerDrag;
@@ -1969,11 +2245,8 @@ void RulersOverlay(const CanvasViewState* view, const WindowState& windowState, 
     const float fontSize = ImGui::GetFontSize() * 0.85f;
     const float dpi = windowState.dpiScale;
 
-    constexpr ImU32 kPurpleActive = IM_COL32(168, 85, 247, 130);
-    constexpr ImU32 kPurpleBright = IM_COL32(200, 120, 255, 180);
-    constexpr ImU32 kPurpleMuted = IM_COL32(168, 85, 247, 50);
-    constexpr ImU32 kYellowActive = IM_COL32(250, 204, 21, 175);
-    constexpr ImU32 kYellowMuted = IM_COL32(250, 204, 21, 55);
+    constexpr ImU32 kPurpleBright = IM_COL32(200, 120, 255, 127);
+    constexpr ImU32 kYellowActive = IM_COL32(250, 204, 21, 127);
     constexpr ImU32 kBadgeBg = IM_COL32(24, 18, 34, 215);
 
     const double minX = static_cast<double>(view->rect.x);
@@ -1981,13 +2254,13 @@ void RulersOverlay(const CanvasViewState* view, const WindowState& windowState, 
     const double maxX = static_cast<double>(view->rect.x + view->rect.width);
     const double maxY = static_cast<double>(view->rect.y + view->rect.height);
 
-    // Hide a guide ruler while actively stroking along it; highlight the snapped guide ruler on hover.
-    const StrokeState& stroke = gAppState.stroke;
-    const std::uint32_t drawingRulerId =
-        (stroke.canvas == view->canvas && !stroke.ended) ? gAppState.strokeRulerId : 0;
+    // Highlight the snapped guide ruler on hover (for Paint/Erase Path and Selection Lasso).
     std::uint32_t hoveredSnapRulerId = 0;
-    if (drawingRulerId == 0 && !toolActive && canvas.rulerSnap && ToolCurrent(tools).target == ToolTarget::Layer
-        && ToolCurrent(tools).shape == ToolShape::Path && !AppEyedropperActive()) {
+    const ToolState& curTool = ToolCurrent(tools);
+    const bool snapToolActive =
+        (curTool.target == ToolTarget::Layer && curTool.shape == ToolShape::Path)
+        || (curTool.target == ToolTarget::Selection && curTool.shape == ToolShape::Lasso);
+    if (!toolActive && canvas.rulerSnap && snapToolActive && !AppEyedropperActive()) {
         const ImVec2 mouse = ImGui::GetMousePos();
         if (ImGui::IsMousePosValid() && !ImGui::IsWindowHovered(ImGuiHoveredFlags_AnyWindow)
             && !ImGui::IsAnyItemActive() && mouse.x >= static_cast<float>(view->rect.x)
@@ -2011,8 +2284,31 @@ void RulersOverlay(const CanvasViewState* view, const WindowState& windowState, 
         drawList->AddText(font, fontSize, ImVec2(bgMin.x + padX, bgMin.y + padY), IM_COL32_WHITE, caption.c_str());
     };
 
+    const auto colorWithAlpha = [](RulerColor c, std::uint8_t alpha) noexcept -> ImU32 {
+        return IM_COL32(c.r, c.g, c.b, alpha);
+    };
+
+    const auto drawDashedLine = [&](ImVec2 a, ImVec2 b, ImU32 color, float thickness) {
+        const float dx = b.x - a.x;
+        const float dy = b.y - a.y;
+        const float len = std::hypot(dx, dy);
+        if (len <= 0.5f) {
+            return;
+        }
+        const float ux = dx / len;
+        const float uy = dy / len;
+        const float dashLen = std::max(6.0f * dpi, 4.0f);
+        const float gapLen = std::max(4.0f * dpi, 3.0f);
+        const float step = dashLen + gapLen;
+        for (float d = 0.0f; d < len; d += step) {
+            const float end = std::min(d + dashLen, len);
+            drawList->AddLine(ImVec2(a.x + (ux * d), a.y + (uy * d)), ImVec2(a.x + (ux * end), a.y + (uy * end)), color,
+                              thickness);
+        }
+    };
+
     const auto drawLine = [&](const LineRuler& line, ImU32 color, ImU32 handleColor, bool selected, bool showHandles,
-                              bool showAngle, ImVec2 angleAnchor) {
+                              bool showAngle, ImVec2 angleAnchor, bool dashed = false) {
         const ImVec2 pA = CanvasToScreen(*view, dpi, line.ax, line.ay);
         const ImVec2 pB = CanvasToScreen(*view, dpi, line.bx, line.by);
         double x0 = 0.0;
@@ -2020,8 +2316,13 @@ void RulersOverlay(const CanvasViewState* view, const WindowState& windowState, 
         double x1 = 0.0;
         double y1 = 0.0;
         if (RulerLineClipToRect(pA.x, pA.y, pB.x, pB.y, minX, minY, maxX, maxY, x0, y0, x1, y1)) {
-            drawList->AddLine(ImVec2(static_cast<float>(x0), static_cast<float>(y0)),
-                              ImVec2(static_cast<float>(x1), static_cast<float>(y1)), color, 1.0f);
+            const ImVec2 s0(static_cast<float>(x0), static_cast<float>(y0));
+            const ImVec2 s1(static_cast<float>(x1), static_cast<float>(y1));
+            if (dashed) {
+                drawDashedLine(s0, s1, color, 1.0f);
+            } else {
+                drawList->AddLine(s0, s1, color, 1.0f);
+            }
         }
         if (showHandles) {
             const float radius = (selected ? 5.0f : 3.5f) * dpi;
@@ -2038,8 +2339,8 @@ void RulersOverlay(const CanvasViewState* view, const WindowState& windowState, 
     };
 
     const double invZoom = 1.0 / std::max(static_cast<double>(std::abs(view->viewport.zoomX)), 1e-6);
-    const auto drawRadial = [&](const RadialSymmetry& radial, ImU32 color, bool selected, bool showHandles,
-                                bool showBadge) {
+    const auto drawRadial = [&](const RadialSymmetry& radial, ImU32 color, ImU32 handleColor, bool selected,
+                                bool showHandles, bool showBadge) {
         const ImVec2 center = CanvasToScreen(*view, dpi, radial.cx, radial.cy);
         const std::uint32_t count = std::clamp(radial.count, kRadialSymmetryMin, kRadialSymmetryMax);
         const double step = (2.0 * std::numbers::pi) / static_cast<double>(count);
@@ -2052,14 +2353,14 @@ void RulersOverlay(const CanvasViewState* view, const WindowState& windowState, 
             double y1 = 0.0;
             if (RulerRayClipToRect(center.x, center.y, static_cast<double>(dirPt.x - center.x),
                                    static_cast<double>(dirPt.y - center.y), minX, minY, maxX, maxY, x0, y0, x1, y1)) {
-                drawList->AddLine(ImVec2(static_cast<float>(x0), static_cast<float>(y0)),
-                                  ImVec2(static_cast<float>(x1), static_cast<float>(y1)), color, 1.0f);
+                drawDashedLine(ImVec2(static_cast<float>(x0), static_cast<float>(y0)),
+                               ImVec2(static_cast<float>(x1), static_cast<float>(y1)), color, 1.0f);
             }
         }
         if (showHandles) {
             const float radius = (selected ? 5.0f : 3.5f) * dpi;
-            const ImU32 fill = selected ? IM_COL32_WHITE : kYellowActive;
-            const ImU32 ring = selected ? kYellowActive : IM_COL32(30, 26, 12, 220);
+            const ImU32 fill = selected ? IM_COL32_WHITE : handleColor;
+            const ImU32 ring = selected ? handleColor : IM_COL32(30, 26, 12, 220);
             drawList->AddCircleFilled(center, radius, fill);
             drawList->AddCircle(center, radius, ring, 0, 1.0f);
             const double handleDist = kRulerRadialHandleDips * invZoom;
@@ -2069,16 +2370,14 @@ void RulersOverlay(const CanvasViewState* view, const WindowState& windowState, 
             drawList->AddCircleFilled(rotHandle, radius * 0.8f, fill);
             drawList->AddCircle(rotHandle, radius * 0.8f, ring, 0, 1.0f);
             if (showBadge) {
-                drawBadge(center, std::format("{}x", count), kYellowActive);
+                drawBadge(center, std::format("{}x", count), handleColor);
             }
         }
     };
 
     for (const Ruler& ruler : canvas.rulers) {
+        const RulerColor baseColor = ruler.color.a != 0 ? ruler.color : RulerDefaultColor(ruler.kind);
         if (ruler.kind == RulerKind::Line) {
-            if (ruler.id == drawingRulerId) {
-                continue;
-            }
             const bool isSnapped = ruler.id == hoveredSnapRulerId;
             if (!toolActive && !isSnapped) {
                 continue;
@@ -2088,11 +2387,11 @@ void RulersOverlay(const CanvasViewState* view, const WindowState& windowState, 
             const ImVec2 pA = CanvasToScreen(*view, dpi, ruler.line.ax, ruler.line.ay);
             const ImVec2 pB = CanvasToScreen(*view, dpi, ruler.line.bx, ruler.line.by);
             const ImVec2 anchor = draggingThis && drag.handleIndex == 0 ? pA : pB;
-            const ImU32 color = (isSnapped || (ruler.selected && toolActive)) ? kPurpleBright
-                              : (ruler.enabled && canvas.rulerSnap)           ? kPurpleActive
-                                                                              : kPurpleMuted;
-            drawLine(ruler.line, color, kPurpleBright, ruler.selected, toolActive, ruler.selected || draggingThis,
-                     anchor);
+            const ImU32 handleCol = colorWithAlpha(baseColor, 200);
+            const ImU32 color = (isSnapped || (ruler.selected && toolActive)) ? colorWithAlpha(baseColor, 127)
+                              : (ruler.enabled && canvas.rulerSnap)           ? colorWithAlpha(baseColor, 96)
+                                                                              : colorWithAlpha(baseColor, 40);
+            drawLine(ruler.line, color, handleCol, ruler.selected, toolActive, ruler.selected || draggingThis, anchor);
         } else if (ruler.kind == RulerKind::SymmetryAxial) {
             const bool active = ruler.enabled && canvas.symmetryEnabled;
             if (!active && !toolActive) {
@@ -2103,8 +2402,9 @@ void RulersOverlay(const CanvasViewState* view, const WindowState& windowState, 
             const ImVec2 pA = CanvasToScreen(*view, dpi, ruler.line.ax, ruler.line.ay);
             const ImVec2 pB = CanvasToScreen(*view, dpi, ruler.line.bx, ruler.line.by);
             const ImVec2 anchor = draggingThis && drag.handleIndex == 0 ? pA : pB;
-            drawLine(ruler.line, active ? kYellowActive : kYellowMuted, kYellowActive, ruler.selected, toolActive,
-                     ruler.selected || draggingThis, anchor);
+            const ImU32 lineCol = active ? colorWithAlpha(baseColor, 127) : colorWithAlpha(baseColor, 45);
+            drawLine(ruler.line, lineCol, colorWithAlpha(baseColor, 195), ruler.selected, toolActive,
+                     ruler.selected || draggingThis, anchor, true);
         } else if (ruler.kind == RulerKind::SymmetryRadial) {
             const bool active = ruler.enabled && canvas.symmetryEnabled;
             if (!active && !toolActive) {
@@ -2112,14 +2412,303 @@ void RulersOverlay(const CanvasViewState* view, const WindowState& windowState, 
             }
             const bool draggingThis =
                 drag.mode == RulerDragMode::Handle && drag.rulerId == ruler.id && drag.view == view->id;
-            drawRadial(ruler.radial, active ? kYellowActive : kYellowMuted, ruler.selected, toolActive,
+            const ImU32 lineCol = active ? colorWithAlpha(baseColor, 127) : colorWithAlpha(baseColor, 45);
+            drawRadial(ruler.radial, lineCol, colorWithAlpha(baseColor, 195), ruler.selected, toolActive,
                        ruler.selected || draggingThis);
+        } else if (ruler.kind == RulerKind::Perspective) {
+            const PerspectiveRuler& rig = ruler.perspective;
+            const bool activeRig = ruler.enabled && canvas.rulerSnap;
+            if (!toolActive && !activeRig) {
+                continue;
+            }
+            std::array<ImU32, kPerspectiveAxesMax> axisBright{};
+            std::array<ImU32, kPerspectiveAxesMax> axisNormal{};
+            std::array<ImU32, kPerspectiveAxesMax> axisDim{};
+            for (std::uint8_t a = 0; a < kPerspectiveAxesMax; ++a) {
+                const RulerColor ac = rig.axes[a].color.a != 0 ? rig.axes[a].color : PerspectiveAxisDefaultColor(a);
+                axisBright[a] = colorWithAlpha(ac, 127);
+                axisNormal[a] = colorWithAlpha(ac, 96);
+                axisDim[a] = colorWithAlpha(ac, 38);
+            }
+            constexpr std::array<const char*, kPerspectiveAxesMax> kAxisLabels = {"X", "Y", "Z"};
+            const ImU32 horizonBright = colorWithAlpha(baseColor, 120);
+            const ImU32 horizonActive = colorWithAlpha(baseColor, 88);
+            const ImU32 horizonMuted = colorWithAlpha(baseColor, 40);
+
+            // 1. Horizon line (full viewport when selected, +/-100 px around the rig's horizon center when unselected).
+            const LineRuler horizon = PerspectiveHorizonLine(rig);
+            const ImVec2 hA = CanvasToScreen(*view, dpi, horizon.ax, horizon.ay);
+            const ImVec2 hB = CanvasToScreen(*view, dpi, horizon.bx, horizon.by);
+            const ImU32 hCol = toolActive ? (ruler.selected ? horizonBright : horizonActive) : horizonMuted;
+            if (ruler.selected) {
+                double hx0 = 0.0;
+                double hy0 = 0.0;
+                double hx1 = 0.0;
+                double hy1 = 0.0;
+                if (RulerLineClipToRect(hA.x, hA.y, hB.x, hB.y, minX, minY, maxX, maxY, hx0, hy0, hx1, hy1)) {
+                    drawList->AddLine(ImVec2(static_cast<float>(hx0), static_cast<float>(hy0)),
+                                      ImVec2(static_cast<float>(hx1), static_cast<float>(hy1)), hCol, 1.0f);
+                }
+            } else {
+                const float dx = hB.x - hA.x;
+                const float dy = hB.y - hA.y;
+                const float len = std::hypot(dx, dy);
+                if (len > 1e-4f) {
+                    const float ux = dx / len;
+                    const float uy = dy / len;
+                    const ImVec2 center = CanvasToScreen(*view, dpi, rig.centerX, rig.centerY);
+                    const float proj = ((center.x - hA.x) * ux) + ((center.y - hA.y) * uy);
+                    const float mx = hA.x + (ux * proj);
+                    const float my = hA.y + (uy * proj);
+                    const float halfLen = 100.0f * dpi;
+                    drawList->AddLine(ImVec2(mx - (ux * halfLen), my - (uy * halfLen)),
+                                      ImVec2(mx + (ux * halfLen), my + (uy * halfLen)), hCol, 1.0f);
+                }
+            }
+
+            // 2. Taut-string knot: auto-follows cursor on hover.
+            bool hasKnot = false;
+            double knotX = rig.centerX;
+            double knotY = rig.centerY;
+            if (AppActivePerspectiveRuler(canvas) == &ruler && drag.mode == RulerDragMode::None
+                && !AppEyedropperActive()) {
+                const ImVec2 mouse = ImGui::GetMousePos();
+                if (ImGui::IsMousePosValid() && !ImGui::IsWindowHovered(ImGuiHoveredFlags_AnyWindow)
+                    && !ImGui::IsAnyItemActive() && mouse.x >= static_cast<float>(view->rect.x)
+                    && mouse.x < static_cast<float>(view->rect.x + view->rect.width)
+                    && mouse.y >= static_cast<float>(view->rect.y)
+                    && mouse.y < static_cast<float>(view->rect.y + view->rect.height)) {
+                    const TagPoint pt = ScreenToCanvas(*view, dpi, mouse);
+                    knotX = pt.x;
+                    knotY = pt.y;
+                    hasKnot = true;
+                }
+            }
+
+            if (hasKnot) {
+                const bool boxSelectPlane = curTool.target == ToolTarget::Selection && curTool.shape == ToolShape::Box
+                                         && canvas.selectionPlane != PerspectivePlane::None;
+                const std::uint8_t lockedAxis =
+                    (!boxSelectPlane && rig.selectedAxis != 0 && rig.selectedAxis <= kPerspectiveAxesMax)
+                        ? static_cast<std::uint8_t>(rig.selectedAxis - 1)
+                        : kPerspectiveAxisNone;
+                const auto axisInSelectPlane = [&](std::uint8_t a) noexcept -> bool {
+                    switch (canvas.selectionPlane) {
+                        case PerspectivePlane::XY:
+                            return a == 0 || a == 1;
+                        case PerspectivePlane::XZ:
+                            return a == 0 || a == 2;
+                        case PerspectivePlane::YZ:
+                            return a == 1 || a == 2;
+                        case PerspectivePlane::None:
+                        case PerspectivePlane::Count_:
+                            return false;
+                    }
+                    return false;
+                };
+                const ImVec2 knotScreen = CanvasToScreen(*view, dpi, knotX, knotY);
+                std::vector<PerspectiveGuideSegment> segments;
+                std::vector<ImVec2> screenPts;
+                for (std::uint8_t a = 0; a < kPerspectiveAxesMax; ++a) {
+                    if (!rig.axes[a].enabled) {
+                        continue;
+                    }
+                    const bool isLocked = boxSelectPlane ? axisInSelectPlane(a) : (lockedAxis == a);
+                    const bool anyLocked = boxSelectPlane || lockedAxis != kPerspectiveAxisNone;
+                    const float armScreen = (!anyLocked ? 40.0f : isLocked ? 64.0f : 28.0f) * dpi;
+                    const double armCanvas = (static_cast<double>(armScreen) / static_cast<double>(dpi)) * invZoom;
+                    PerspectiveEvaluateCurve(rig, a, knotX, knotY, knotX - armCanvas, knotY - armCanvas,
+                                             knotX + armCanvas, knotY + armCanvas, segments);
+                    const ImU32 lineCol = !anyLocked ? axisNormal[a] : isLocked ? axisBright[a] : axisDim[a];
+                    const float thickness = isLocked ? 1.5f : 1.0f;
+                    for (const PerspectiveGuideSegment& seg : segments) {
+                        if (seg.points.size() < 2) {
+                            continue;
+                        }
+                        if (seg.points.size() == 2) {
+                            // Trim linear segment to an exact symmetric radius around the cursor knot.
+                            const ImVec2 p0 = CanvasToScreen(*view, dpi, seg.points[0].x, seg.points[0].y);
+                            const ImVec2 p1 = CanvasToScreen(*view, dpi, seg.points[1].x, seg.points[1].y);
+                            const float dx = p1.x - p0.x;
+                            const float dy = p1.y - p0.y;
+                            const float len = std::hypot(dx, dy);
+                            if (len > 1e-4f) {
+                                const float ux = dx / len;
+                                const float uy = dy / len;
+                                drawList->AddLine(
+                                    ImVec2(knotScreen.x - (ux * armScreen), knotScreen.y - (uy * armScreen)),
+                                    ImVec2(knotScreen.x + (ux * armScreen), knotScreen.y + (uy * armScreen)), lineCol,
+                                    thickness);
+                            }
+                            continue;
+                        }
+                        // Clip the curved polyline cleanly to the disk of radius `armScreen` around `knotScreen`.
+                        const auto clipCircle = [&](ImVec2 aPt, ImVec2 bPt, ImVec2& outPt, bool takeFirst) noexcept {
+                            const float dx = bPt.x - aPt.x;
+                            const float dy = bPt.y - aPt.y;
+                            const float fx = aPt.x - knotScreen.x;
+                            const float fy = aPt.y - knotScreen.y;
+                            const float qa = (dx * dx) + (dy * dy);
+                            if (qa < 1e-8f) {
+                                outPt = aPt;
+                                return;
+                            }
+                            const float qb = 2.0f * ((fx * dx) + (fy * dy));
+                            const float qc = ((fx * fx) + (fy * fy)) - (armScreen * armScreen);
+                            const float disc = std::max(0.0f, (qb * qb) - (4.0f * qa * qc));
+                            const float sd = std::sqrt(disc);
+                            const float t =
+                                std::clamp(takeFirst ? ((-qb - sd) / (2.0f * qa)) : ((-qb + sd) / (2.0f * qa)), 0.0f,
+                                           1.0f);
+                            outPt = ImVec2(aPt.x + (t * dx), aPt.y + (t * dy));
+                        };
+                        screenPts.clear();
+                        screenPts.reserve(seg.points.size() + 2);
+                        bool prevIn = false;
+                        ImVec2 prevSp{};
+                        for (std::size_t pi = 0; pi < seg.points.size(); ++pi) {
+                            const ImVec2 sp = CanvasToScreen(*view, dpi, seg.points[pi].x, seg.points[pi].y);
+                            const bool in = std::hypot(sp.x - knotScreen.x, sp.y - knotScreen.y) <= armScreen;
+                            if (pi == 0) {
+                                if (in) {
+                                    screenPts.push_back(sp);
+                                }
+                            } else if (in && prevIn) {
+                                screenPts.push_back(sp);
+                            } else if (in && !prevIn) {
+                                ImVec2 entry{};
+                                clipCircle(prevSp, sp, entry, true);
+                                screenPts.push_back(entry);
+                                screenPts.push_back(sp);
+                            } else if (!in && prevIn) {
+                                ImVec2 exitPt{};
+                                clipCircle(prevSp, sp, exitPt, false);
+                                screenPts.push_back(exitPt);
+                                if (screenPts.size() >= 2) {
+                                    drawList->AddPolyline(screenPts.data(), static_cast<int>(screenPts.size()), lineCol,
+                                                          thickness, ImDrawFlags_None);
+                                }
+                                screenPts.clear();
+                            }
+                            prevSp = sp;
+                            prevIn = in;
+                        }
+                        if (screenPts.size() >= 2) {
+                            drawList->AddPolyline(screenPts.data(), static_cast<int>(screenPts.size()), lineCol,
+                                                  thickness, ImDrawFlags_None);
+                        }
+                    }
+                }
+                const ImU32 knotCol = lockedAxis < kPerspectiveAxesMax ? axisBright[lockedAxis] : horizonBright;
+                drawList->AddCircle(knotScreen, 3.5f * dpi, knotCol, 0, 1.0f);
+                if (boxSelectPlane) {
+                    const char* planeLabel = canvas.selectionPlane == PerspectivePlane::XY ? "XY"
+                                           : canvas.selectionPlane == PerspectivePlane::XZ ? "XZ"
+                                                                                           : "YZ";
+                    drawBadge(knotScreen, planeLabel, horizonBright);
+                } else if (lockedAxis < kPerspectiveAxesMax) {
+                    drawBadge(knotScreen, kAxisLabels[lockedAxis], axisBright[lockedAxis]);
+                }
+            }
+
+            // 3. Vanishing point markers (displays finite VPs in linear mode and opposite VPs in gradual/full fisheye).
+            std::vector<PerspectivePoint> axisVps;
+            for (std::uint8_t a = 0; a < kPerspectiveAxesMax; ++a) {
+                PerspectiveCollectVps(rig, a, axisVps);
+                for (const PerspectivePoint& vpCanvas : axisVps) {
+                    const ImVec2 vp = CanvasToScreen(*view, dpi, vpCanvas.x, vpCanvas.y);
+                    if (vp.x < minX - 32.0 || vp.x > maxX + 32.0 || vp.y < minY - 32.0 || vp.y > maxY + 32.0) {
+                        continue;
+                    }
+                    const float r = (toolActive ? 5.5f : 4.0f) * dpi;
+                    const float arm = r + (3.5f * dpi);
+                    const ImU32 col = toolActive ? axisBright[a] : axisNormal[a];
+                    drawList->AddLine(ImVec2(vp.x - arm, vp.y), ImVec2(vp.x + arm, vp.y), col, 1.0f);
+                    drawList->AddLine(ImVec2(vp.x, vp.y - arm), ImVec2(vp.x, vp.y + arm), col, 1.0f);
+                    drawList->AddCircleFilled(vp, r * 0.65f, toolActive && ruler.selected ? IM_COL32_WHITE : col);
+                    drawList->AddCircle(vp, r * 0.65f, col, 0, 1.0f);
+                    if (toolActive) {
+                        drawBadge(vp, kAxisLabels[a], axisBright[a]);
+                    }
+                }
+            }
+
+            // 4. Edit handles in Ruler tool: rig center + two converging guide legs per axis when selected.
+            if (toolActive) {
+                const ImVec2 center = CanvasToScreen(*view, dpi, rig.centerX, rig.centerY);
+                const float cr = (ruler.selected ? 5.0f : 3.5f) * dpi;
+                drawList->AddCircleFilled(center, cr, ruler.selected ? IM_COL32_WHITE : horizonActive);
+                drawList->AddCircle(center, cr, horizonBright, 0, 1.0f);
+                if (ruler.selected) {
+                    // 3D axial preview grid (X, Y, Z) with foreshortening-aware opacity fade so lines that bunch
+                    // together near the horizon or vanishing points fade out cleanly.
+                    if (rig.gridDensity > 1e-3) {
+                        const TagPoint c00 = ScreenToCanvas(*view, dpi, ImVec2(static_cast<float>(minX), static_cast<float>(minY)));
+                        const TagPoint c10 = ScreenToCanvas(*view, dpi, ImVec2(static_cast<float>(maxX), static_cast<float>(minY)));
+                        const TagPoint c11 = ScreenToCanvas(*view, dpi, ImVec2(static_cast<float>(maxX), static_cast<float>(maxY)));
+                        const TagPoint c01 = ScreenToCanvas(*view, dpi, ImVec2(static_cast<float>(minX), static_cast<float>(maxY)));
+                        const double cMinX = std::min({c00.x, c10.x, c01.x, c11.x});
+                        const double cMaxX = std::max({c00.x, c10.x, c01.x, c11.x});
+                        const double cMinY = std::min({c00.y, c10.y, c01.y, c11.y});
+                        const double cMaxY = std::max({c00.y, c10.y, c01.y, c11.y});
+                        const double canvasToDips = std::max(static_cast<double>(std::abs(view->viewport.zoomX)), 1e-6);
+                        std::vector<PerspectiveGridSegment> gridSegs;
+                        PerspectiveBuildAxialGrid(rig, cMinX, cMinY, cMaxX, cMaxY, canvasToDips, gridSegs);
+                        std::array<RulerColor, kPerspectiveAxesMax> axisBaseColors{};
+                        for (std::uint8_t a = 0; a < kPerspectiveAxesMax; ++a) {
+                            axisBaseColors[a] =
+                                rig.axes[a].color.a != 0 ? rig.axes[a].color : PerspectiveAxisDefaultColor(a);
+                        }
+                        for (const PerspectiveGridSegment& seg : gridSegs) {
+                            const auto alpha =
+                                static_cast<std::uint8_t>(std::clamp(std::lround(seg.opacity * 64.0f), 0l, 127l));
+                            if (alpha == 0) {
+                                continue;
+                            }
+                            const ImVec2 s0 = CanvasToScreen(*view, dpi, seg.x0, seg.y0);
+                            const ImVec2 s1 = CanvasToScreen(*view, dpi, seg.x1, seg.y1);
+                            drawList->AddLine(s0, s1, colorWithAlpha(axisBaseColors[seg.axis], alpha), 1.0f);
+                        }
+                    }
+
+                    const float hr = 4.0f * dpi;
+                    for (std::uint8_t a = 0; a < kPerspectiveAxesMax; ++a) {
+                        const PerspectiveAxis& axis = rig.axes[a];
+                        if (!axis.enabled) {
+                            continue;
+                        }
+                        for (const LineRuler& leg : {axis.guideA, axis.guideB}) {
+                            const ImVec2 pA = CanvasToScreen(*view, dpi, leg.ax, leg.ay);
+                            const ImVec2 pB = CanvasToScreen(*view, dpi, leg.bx, leg.by);
+                            double lx0 = 0.0;
+                            double ly0 = 0.0;
+                            double lx1 = 0.0;
+                            double ly1 = 0.0;
+                            if (RulerLineClipToRect(pA.x, pA.y, pB.x, pB.y, minX, minY, maxX, maxY, lx0, ly0, lx1,
+                                                    ly1)) {
+                                drawList->AddLine(ImVec2(static_cast<float>(lx0), static_cast<float>(ly0)),
+                                                  ImVec2(static_cast<float>(lx1), static_cast<float>(ly1)), axisDim[a],
+                                                  1.0f);
+                            }
+                            drawList->AddLine(pA, pB, axisBright[a], 1.5f);
+                            for (const ImVec2 pt : {pA, pB}) {
+                                drawList->AddCircleFilled(pt, hr, IM_COL32_WHITE);
+                                drawList->AddCircle(pt, hr, axisBright[a], 0, 1.0f);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
     if (creating) {
         const ToolState& tool = ToolCurrent(tools);
-        if (tool.rulerKind == RulerKind::SymmetryRadial) {
+        if (tool.rulerKind == RulerKind::Perspective) {
+            const ImVec2 center = CanvasToScreen(*view, dpi, drag.startX, drag.startY);
+            drawList->AddCircleFilled(center, 5.0f * dpi, IM_COL32_WHITE);
+            drawList->AddCircle(center, 5.0f * dpi, kPurpleBright, 0, 1.0f);
+        } else if (tool.rulerKind == RulerKind::SymmetryRadial) {
             const double dist = std::hypot(drag.currentX - drag.startX, drag.currentY - drag.startY);
             const double angle =
                 dist * std::abs(view->viewport.zoomX) >= 3.0
@@ -2127,13 +2716,13 @@ void RulersOverlay(const CanvasViewState* view, const WindowState& windowState, 
                     : 0.0;
             const RadialSymmetry preview{
                 .cx = drag.startX, .cy = drag.startY, .angle = angle, .count = tool.radialCount};
-            drawRadial(preview, kYellowActive, true, true, true);
+            drawRadial(preview, kYellowActive, kYellowActive, true, true, true);
         } else {
             const bool isSym = tool.rulerKind == RulerKind::SymmetryAxial;
             const LineRuler preview{.ax = drag.startX, .ay = drag.startY, .bx = drag.currentX, .by = drag.currentY};
             const ImVec2 pB = CanvasToScreen(*view, dpi, preview.bx, preview.by);
             drawLine(preview, isSym ? kYellowActive : kPurpleBright, isSym ? kYellowActive : kPurpleBright, true, true,
-                     true, pB);
+                     true, pB, isSym);
         }
     }
 }
@@ -2156,18 +2745,267 @@ void TransformOverlay(Window window, const WindowState& windowState) noexcept {
     ImDrawList* drawList = ImGui::GetBackgroundDrawList();
     // An accent rather than white or black, so it shows over light and dark paint alike.
     const ImU32 accent = ImGui::GetColorU32(ImGuiCol_CheckMark);
-    drawList->AddQuad(at(-1.0, -1.0), at(1.0, -1.0), at(1.0, 1.0), at(-1.0, 1.0), accent, 1.0f);
-    const float half = std::round(4.0f * windowState.dpiScale);
-    for (int y = -1; y <= 1; ++y) {
-        for (int x = -1; x <= 1; ++x) {
-            if (x == 0 && y == 0) {
-                continue;
+    const float dpi = windowState.dpiScale;
+    const float half = std::round(4.0f * dpi);
+    ImVec2 topMid = at(0.0, -1.0);
+
+    if (box->warp.active) {
+        std::array<ImVec2, 16> spts{};
+        for (std::size_t i = 0; i < 16; ++i) {
+            spts[i] = CanvasToScreen(*view, dpi, box->warp.pts[i].x, box->warp.pts[i].y);
+        }
+        const StrokeTransformPoint topMidPt = StrokeBezierWarpEval(box->warp, 0.5, 0.0);
+        topMid = CanvasToScreen(*view, dpi, topMidPt.x, topMidPt.y);
+
+        // Subtle 3x3 interior mesh lines showing surface curvature.
+        const ImVec4 accVec = ImGui::GetStyleColorVec4(ImGuiCol_CheckMark);
+        const ImU32 meshCol = ImGui::GetColorU32(ImVec4(accVec.x, accVec.y, accVec.z, 0.35f));
+        const ImU32 stemCol = ImGui::GetColorU32(ImVec4(accVec.x, accVec.y, accVec.z, 0.65f));
+        constexpr int kWarpCurveSamples = 20;
+        std::array<ImVec2, kWarpCurveSamples + 1> curvePts{};
+        for (const double tFixed : {1.0 / 3.0, 2.0 / 3.0}) {
+            for (int s = 0; s <= kWarpCurveSamples; ++s) {
+                const double t = static_cast<double>(s) / static_cast<double>(kWarpCurveSamples);
+                const StrokeTransformPoint p = StrokeBezierWarpEval(box->warp, t, tFixed);
+                curvePts[static_cast<std::size_t>(s)] = CanvasToScreen(*view, dpi, p.x, p.y);
             }
-            const ImVec2 handle = at(x, y);
-            const ImVec2 min(handle.x - half, handle.y - half);
-            const ImVec2 max(handle.x + half, handle.y + half);
+            drawList->AddPolyline(curvePts.data(), kWarpCurveSamples + 1, meshCol, 1.0f, ImDrawFlags_None);
+            for (int s = 0; s <= kWarpCurveSamples; ++s) {
+                const double t = static_cast<double>(s) / static_cast<double>(kWarpCurveSamples);
+                const StrokeTransformPoint p = StrokeBezierWarpEval(box->warp, tFixed, t);
+                curvePts[static_cast<std::size_t>(s)] = CanvasToScreen(*view, dpi, p.x, p.y);
+            }
+            drawList->AddPolyline(curvePts.data(), kWarpCurveSamples + 1, meshCol, 1.0f, ImDrawFlags_None);
+        }
+
+        // Four outer cubic Bezier boundaries.
+        drawList->AddBezierCubic(spts[0], spts[1], spts[2], spts[3], accent, 1.5f);
+        drawList->AddBezierCubic(spts[3], spts[7], spts[11], spts[15], accent, 1.5f);
+        drawList->AddBezierCubic(spts[15], spts[14], spts[13], spts[12], accent, 1.5f);
+        drawList->AddBezierCubic(spts[12], spts[8], spts[4], spts[0], accent, 1.5f);
+
+        // Corner-to-tangent handle stems.
+        constexpr std::array<std::pair<std::size_t, std::size_t>, 8> kStems = {
+            {{0, 1}, {0, 4}, {3, 2}, {3, 7}, {12, 8}, {12, 13}, {15, 11}, {15, 14}}};
+        for (const auto& [a, b] : kStems) {
+            drawList->AddLine(spts[a], spts[b], stemCol, 1.0f);
+        }
+
+        // Interior control points (small circles), edge tangent handles (circles), and corners (squares).
+        constexpr std::array<std::size_t, 4> kInterior = {5, 6, 9, 10};
+        for (const std::size_t idx : kInterior) {
+            drawList->AddCircleFilled(spts[idx], half * 0.75f, IM_COL32_WHITE);
+            drawList->AddCircle(spts[idx], half * 0.75f, stemCol, 0, 1.0f);
+        }
+        constexpr std::array<std::size_t, 8> kEdgeHandles = {1, 2, 4, 7, 8, 11, 13, 14};
+        for (const std::size_t idx : kEdgeHandles) {
+            drawList->AddCircleFilled(spts[idx], half * 0.9f, IM_COL32_WHITE);
+            drawList->AddCircle(spts[idx], half * 0.9f, accent, 0, 1.0f);
+        }
+        constexpr std::array<std::size_t, 4> kCorners = {0, 3, 12, 15};
+        for (const std::size_t idx : kCorners) {
+            const ImVec2 min(spts[idx].x - half, spts[idx].y - half);
+            const ImVec2 max(spts[idx].x + half, spts[idx].y + half);
             drawList->AddRectFilled(min, max, IM_COL32_WHITE);
             drawList->AddRect(min, max, accent, 0.0f, 1.0f);
+        }
+    } else if (box->cageWarp.active) {
+        std::array<ImVec2, 16> spts{};
+        for (std::size_t i = 0; i < 16; ++i) {
+            spts[i] = CanvasToScreen(*view, dpi, box->cageWarp.pts[i].x, box->cageWarp.pts[i].y);
+        }
+        const StrokeTransformPoint topMidPt = StrokeBezierWarpEval(box->cageWarp, 0.5, 0.0);
+        topMid = CanvasToScreen(*view, dpi, topMidPt.x, topMidPt.y);
+
+        // Four curved cubic Bezier boundaries following the fisheye perspective rails.
+        drawList->AddBezierCubic(spts[0], spts[1], spts[2], spts[3], accent, 1.0f);
+        drawList->AddBezierCubic(spts[3], spts[7], spts[11], spts[15], accent, 1.0f);
+        drawList->AddBezierCubic(spts[15], spts[14], spts[13], spts[12], accent, 1.0f);
+        drawList->AddBezierCubic(spts[12], spts[8], spts[4], spts[0], accent, 1.0f);
+
+        for (int y = -1; y <= 1; ++y) {
+            for (int x = -1; x <= 1; ++x) {
+                if (x == 0 && y == 0) {
+                    continue;
+                }
+                const StrokeTransformPoint wp = StrokeBezierWarpEval(
+                    box->cageWarp, (static_cast<double>(x) + 1.0) * 0.5, (static_cast<double>(y) + 1.0) * 0.5);
+                const ImVec2 handle = CanvasToScreen(*view, dpi, wp.x, wp.y);
+                const ImVec2 min(handle.x - half, handle.y - half);
+                const ImVec2 max(handle.x + half, handle.y + half);
+                drawList->AddRectFilled(min, max, IM_COL32_WHITE);
+                drawList->AddRect(min, max, accent, 0.0f, 1.0f);
+            }
+        }
+    } else {
+        drawList->AddQuad(at(-1.0, -1.0), at(1.0, -1.0), at(1.0, 1.0), at(-1.0, 1.0), accent, 1.0f);
+        for (int y = -1; y <= 1; ++y) {
+            for (int x = -1; x <= 1; ++x) {
+                if (x == 0 && y == 0) {
+                    continue;
+                }
+                const ImVec2 handle = at(x, y);
+                const ImVec2 min(handle.x - half, handle.y - half);
+                const ImVec2 max(handle.x + half, handle.y + half);
+                drawList->AddRectFilled(min, max, IM_COL32_WHITE);
+                drawList->AddRect(min, max, accent, 0.0f, 1.0f);
+            }
+        }
+    }
+
+    if (AppTransforming()) {
+        constexpr std::array<const char*, std::to_underlying(PerspectivePlane::Count_)> kPlaneLabels = {
+            "2D",
+            "XY",
+            "XZ",
+            "YZ",
+        };
+        ImFont* font = ImGui::GetFont();
+        const float fontSize = ImGui::GetFontSize() * 0.85f;
+        const float pillW = std::round(38.0f * dpi);
+        const float warpW = std::round(44.0f * dpi);
+        const float gapW = std::round(6.0f * dpi);
+        const float pillH = std::round(20.0f * dpi);
+        const float rounding = std::round(4.0f * dpi);
+        const float totalW = box->hasPerspective ? (pillW + gapW + warpW) : warpW;
+        const float posX = std::clamp(std::floor(topMid.x - (totalW * 0.5f)), static_cast<float>(view->rect.x) + 8.0f,
+                                      static_cast<float>(view->rect.x + view->rect.width) - totalW - 8.0f);
+        const float posY = std::clamp(std::floor(topMid.y - pillH - (14.0f * dpi)),
+                                      static_cast<float>(view->rect.y) + 8.0f,
+                                      static_cast<float>(view->rect.y + view->rect.height) - pillH - 8.0f);
+
+        static bool sLadderActive = false;
+        static float sLadderAnchorY = 0.0f;
+        static float sLadderWinX = 0.0f;
+        static float sLadderWinY = 0.0f;
+        static int sLadderStartIdx = 0;
+        static bool sLadderDragged = false;
+
+        // Keep the widget anchored at its starting position while actively dragging the ladder pill.
+        const float winX = sLadderActive ? sLadderWinX : posX;
+        const float winY = sLadderActive ? sLadderWinY : posY;
+
+        PerspectivePlane nextPlane = box->plane;
+        bool toggleWarp = false;
+
+        ImGui::SetNextWindowPos(ImVec2(winX, winY), ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+        constexpr ImGuiWindowFlags kLadderWinFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize
+                                                   | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing
+                                                   | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove
+                                                   | ImGuiWindowFlags_NoBackground;
+        if (ImGui::Begin("##TransformPlaneLadder", nullptr, kLadderWinFlags)) {
+            ImDrawList* winDraw = ImGui::GetWindowDrawList();
+            ImDrawList* fgDraw = ImGui::GetForegroundDrawList();
+            const ImU32 bgCol = IM_COL32(24, 18, 34, 225);
+            const ImU32 hoverBg = IM_COL32(42, 32, 58, 240);
+            const ImU32 borderIdle = IM_COL32(130, 120, 155, 180);
+
+            if (box->hasPerspective) {
+                const ImVec2 p0 = ImGui::GetCursorScreenPos();
+                const ImVec2 p1(p0.x + pillW, p0.y + pillH);
+                ImGui::InvisibleButton("##planePill", ImVec2(pillW, pillH));
+                const bool hovered = ImGui::IsItemHovered();
+                const bool active = ImGui::IsItemActive();
+
+                if (ImGui::IsItemActivated()) {
+                    sLadderActive = true;
+                    sLadderAnchorY = ImGui::GetIO().MousePos.y;
+                    sLadderWinX = posX;
+                    sLadderWinY = posY;
+                    sLadderStartIdx = std::to_underlying(box->plane);
+                    sLadderDragged = false;
+                }
+                if (active && sLadderActive) {
+                    const float rowH = pillH + std::round(2.0f * dpi);
+                    const float dy = ImGui::GetIO().MousePos.y - sLadderAnchorY;
+                    const int delta = static_cast<int>(std::round(dy / rowH));
+                    if (delta != 0 || std::abs(dy) > 4.0f * dpi) {
+                        sLadderDragged = true;
+                    }
+                    constexpr int kMaxIdx = static_cast<int>(PerspectivePlane::Count_) - 1;
+                    const int picked = std::clamp(sLadderStartIdx + delta, 0, kMaxIdx);
+                    nextPlane = static_cast<PerspectivePlane>(picked);
+
+                    const float pad = std::round(3.0f * dpi);
+                    const float ladderTop = p0.y - (static_cast<float>(sLadderStartIdx) * rowH) - pad;
+                    const float ladderBottom =
+                        ladderTop + (static_cast<float>(kPlaneLabels.size()) * rowH) + (pad * 2.0f) - (2.0f * dpi);
+                    fgDraw->AddRectFilled(ImVec2(p0.x - pad, ladderTop), ImVec2(p1.x + pad, ladderBottom),
+                                          IM_COL32(18, 14, 26, 245), rounding + (1.0f * dpi));
+                    fgDraw->AddRect(ImVec2(p0.x - pad, ladderTop), ImVec2(p1.x + pad, ladderBottom), accent,
+                                    rounding + (1.0f * dpi), 1.0f);
+                    for (int i = 0; i < static_cast<int>(kPlaneLabels.size()); ++i) {
+                        const float ry0 = p0.y + (static_cast<float>(i - sLadderStartIdx) * rowH);
+                        const float ry1 = ry0 + pillH;
+                        if (i == picked) {
+                            fgDraw->AddRectFilled(ImVec2(p0.x, ry0), ImVec2(p1.x, ry1), accent, rounding);
+                        }
+                        const char* lbl = kPlaneLabels[static_cast<std::size_t>(i)];
+                        const ImVec2 ext = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, lbl);
+                        fgDraw->AddText(font, fontSize,
+                                        ImVec2(std::floor(p0.x + ((pillW - ext.x) * 0.5f)),
+                                               std::floor(ry0 + ((pillH - ext.y) * 0.5f))),
+                                        IM_COL32_WHITE, lbl);
+                    }
+                } else {
+                    if (ImGui::IsItemDeactivated() && sLadderActive) {
+                        if (!sLadderDragged) {
+                            constexpr int kCount = static_cast<int>(PerspectivePlane::Count_);
+                            nextPlane = static_cast<PerspectivePlane>((std::to_underlying(box->plane) + 1) % kCount);
+                        }
+                        sLadderActive = false;
+                    }
+                    if (hovered) {
+                        const float wheel = ImGui::GetIO().MouseWheel;
+                        if (std::abs(wheel) > 0.0f) {
+                            constexpr int kCount = static_cast<int>(PerspectivePlane::Count_);
+                            const int step = wheel > 0.0f ? -1 : 1;
+                            nextPlane = static_cast<PerspectivePlane>((std::to_underlying(box->plane) + step + kCount)
+                                                                      % kCount);
+                        }
+                    }
+                    const ImU32 fill = hovered ? hoverBg : bgCol;
+                    const ImU32 border =
+                        (hovered || (!box->warp.active && box->plane != PerspectivePlane::None)) ? accent : borderIdle;
+                    winDraw->AddRectFilled(p0, p1, fill, rounding);
+                    winDraw->AddRect(p0, p1, border, rounding, 1.0f);
+                    const char* lbl = kPlaneLabels[std::to_underlying(box->plane)];
+                    const ImVec2 ext = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, lbl);
+                    winDraw->AddText(font, fontSize,
+                                     ImVec2(std::floor(p0.x + ((pillW - ext.x) * 0.5f)),
+                                            std::floor(p0.y + ((pillH - ext.y) * 0.5f))),
+                                     IM_COL32_WHITE, lbl);
+                }
+                ImGui::SameLine(0.0f, gapW);
+            }
+
+            // Bezier Warp toggle pill (also toggled with `W` in Transform mode).
+            const ImVec2 w0 = ImGui::GetCursorScreenPos();
+            const ImVec2 w1(w0.x + warpW, w0.y + pillH);
+            if (ImGui::InvisibleButton("##warpPill", ImVec2(warpW, pillH))) {
+                toggleWarp = true;
+            }
+            const bool warpHovered = ImGui::IsItemHovered();
+            const ImU32 warpFill = box->warp.active ? accent : (warpHovered ? hoverBg : bgCol);
+            const ImU32 warpBorder = (box->warp.active || warpHovered) ? accent : borderIdle;
+            winDraw->AddRectFilled(w0, w1, warpFill, rounding);
+            winDraw->AddRect(w0, w1, warpBorder, rounding, 1.0f);
+            const char* warpLbl = "Warp";
+            const ImVec2 warpExt = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, warpLbl);
+            winDraw->AddText(font, fontSize,
+                             ImVec2(std::floor(w0.x + ((warpW - warpExt.x) * 0.5f)),
+                                    std::floor(w0.y + ((pillH - warpExt.y) * 0.5f))),
+                             IM_COL32_WHITE, warpLbl);
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(2);
+
+        if (toggleWarp) {
+            AppTransformToggleWarp(window);
+        } else if (box->hasPerspective && nextPlane != box->plane) {
+            AppTransformSetPlane(window, nextPlane);
         }
     }
 }
@@ -3383,6 +4221,14 @@ void SettingsWindow(Window window) noexcept {
     ImGui::SetItemTooltip("%s", TextGet(Text::ExportZoneFramesShownTip));
     ImGui::Checkbox(TextLabel(Text::TransparentWindow), &gAppState.transparentWindow);
     ImGui::SetItemTooltip("%s", TextGet(Text::TransparentWindowTip));
+    ImGui::Checkbox(TextLabel(Text::Vsync), &gAppState.vsync);
+    ImGui::SetItemTooltip("%s", TextGet(Text::VsyncTip));
+    int maxFps = static_cast<int>(gAppState.maxFps);
+    if (ImGui::SliderInt(TextLabel(Text::MaxFps), &maxFps, 0, 360, maxFps == 0 ? "Unlimited" : "%d FPS",
+                         ImGuiSliderFlags_AlwaysClamp)) {
+        gAppState.maxFps = static_cast<std::uint32_t>(maxFps);
+    }
+    ImGui::SetItemTooltip("%s", TextGet(Text::MaxFpsTip));
     ImGui::SeparatorText(TextGet(Text::SettingsFiles));
     ImGui::Checkbox(TextLabel(Text::ReopenFiles), &gAppState.reopenFiles);
     ImGui::End();
@@ -3559,6 +4405,44 @@ void HelpWindow(Window window, const ToolsState& tools) noexcept {
     }
     if (ImGui::CollapsingHeader(TextLabel(Text::HelpLayers))) {
         HelpTable("layers", {}, ActionContext::Canvas, HelpBindings::Layers);
+    }
+    if (ImGui::CollapsingHeader(TextLabel(Text::HelpAbout))) {
+        ImGui::Text("Midori v%s", MIDORI_VERSION_STRING);
+        ImGui::TextDisabled("Third-party libraries used by Midori:");
+        struct CreditEntry {
+            const char* name;
+            const char* license;
+            const char* role;
+        };
+        constexpr std::array<CreditEntry, 9> kCredits = {{
+            {"Dear ImGui", "MIT", "User interface"},
+            {"DirectX-Headers", "MIT", "Direct3D 12 headers"},
+            {"FreeType", "FTL", "Font rasterization"},
+            {"libmdbx", "Apache 2.0", "Canvas & cache storage"},
+            {"nlohmann/json", "MIT", "Preferences & localization"},
+            {"QOI", "MIT", "Fast lossless tile compression"},
+            {"spdlog", "MIT", "Logging"},
+            {"Tracy Profiler", "BSD-3", "Performance profiling (dev)"},
+            {"Wintab SDK", "Wacom", "Pen tablet input"},
+        }};
+        if (ImGui::BeginTable("credits", 3, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
+            for (const CreditEntry& c : kCredits) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(c.name);
+                ImGui::TableNextColumn();
+                ImGui::TextDisabled("%s", c.license);
+                ImGui::TableNextColumn();
+                ImGui::TextDisabled("%s", c.role);
+            }
+            ImGui::EndTable();
+        }
+        ImGui::Spacing();
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextDisabled(
+            "Portions of this software are copyright (c) The FreeType Project (www.freetype.org). All rights reserved. "
+            "See THIRD_PARTY_LICENSES.txt for full notices.");
+        ImGui::PopTextWrapPos();
     }
     ImGui::End();
 }

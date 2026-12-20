@@ -1,7 +1,7 @@
 ﻿cmake_minimum_required(VERSION 3.26)
 
 project(midori
-    VERSION 0.3.2
+    VERSION 0.3.3
     DESCRIPTION "Infinite rasterized painting app"
     LANGUAGES C CXX
 )
@@ -245,6 +245,7 @@ endif()
 add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/lang $<TARGET_FILE_DIR:${PROJECT_NAME}>/lang
     COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/brushes $<TARGET_FILE_DIR:${PROJECT_NAME}>/brushes
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_LICENSES.txt $<TARGET_FILE_DIR:${PROJECT_NAME}>/THIRD_PARTY_LICENSES.txt
 )
 
 # On-demand Windows installer (`cmake --build --preset <preset> --target midori_installer`), built with NSIS.
