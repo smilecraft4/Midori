@@ -1,0 +1,31 @@
+// textured_pencil.mdsl - External PNG paper_coldpress.png repeating in canvas space + tilt shading.
+
+param float size = 8 range(0.5, 192);
+param float spacing = 0.08 range(0.02, 0.5);
+param float tileSize = 256 range(32, 1024);
+param float grainStrength = 0.8 range(0, 1);
+param float flow = 0.65 range(0, 1);
+param float opacity = 0.95 range(0, 1);
+param texture paper = "paper_coldpress.png";
+
+StampOutput stamp(StampInput input) {
+    StampOutput output;
+    float lean = clamp(length(input.tilt), 0.0, 1.0);
+    float r = size * mix(1.0, 3.0, lean * lean) * (0.4 + 0.6 * input.pressure);
+    output.radius = r;
+    output.spacing = max(0.35, spacing * r * 2.0);
+    return output;
+}
+
+PaintOutput paint(PaintInput input) {
+    PaintOutput output;
+    float tip = smoothstep(1.0, 0.25, length(input.local));
+    vec2 uv = input.position / max(tileSize, 8.0);
+    float tooth = paper(uv).r;
+    float mask = mix(1.0, smoothstep(0.15, 0.85, tooth), grainStrength * (1.0 - 0.45 * input.pressure));
+
+    output.color = input.color.rgb;
+    output.amount = tip * mask * flow * input.pressure;
+    output.opacity = opacity * min(input.radius, 1.0);
+    return output;
+}

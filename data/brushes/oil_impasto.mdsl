@@ -1,0 +1,39 @@
+// oil_impasto.mdsl - Thick directional bristle ridges with warm/cool value variation per bristle.
+
+param float size = 34 range(4, 256);
+param float spacing = 0.07 range(0.02, 0.4);
+param float ridges = 14 range(4, 36);
+param float variation = 0.18 range(0, 0.5);
+param float flow = 0.85 range(0, 1);
+param float opacity = 1 range(0, 1);
+
+StampOutput stamp(StampInput input) {
+    StampOutput output;
+    float r = size * (0.5 + 0.5 * input.pressure);
+    output.radius = r;
+    output.spacing = max(0.5, spacing * r * 2.0);
+    return output;
+}
+
+PaintOutput paint(PaintInput input) {
+    PaintOutput output;
+    vec2 dir = vec2(1.0, 0.0);
+    if (length(input.direction) > 0.01) {
+        dir = normalize(input.direction);
+    }
+    vec2 perp = vec2(-dir.y, dir.x);
+    float u = dot(input.local, dir);
+    float v = dot(input.local, perp);
+
+    float env = smoothstep(1.0, 0.25, length(vec2(u * 1.15, v)));
+    float rid = (v * 0.5 + 0.5) * ridges;
+    float id = floor(rid);
+    float groove = 0.5 + 0.5 * sin(fract(rid) * 6.283185);
+    float shift = (hash(vec2(id, 11.3)) - 0.5) * 2.0 * variation;
+
+    vec3 col = clamp(input.color.rgb + vec3(shift * 0.8, shift * 0.6, -shift * 0.4), 0.0, 1.0);
+    output.color = col;
+    output.amount = env * mix(0.55, 1.0, groove) * flow;
+    output.opacity = opacity;
+    return output;
+}

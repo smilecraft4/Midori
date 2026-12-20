@@ -1,0 +1,33 @@
+// watercolor_wash.mdsl - Pigment-edge watercolor wash with granulation and subtle wet edge pooling.
+
+param float size = 42 range(4, 384);
+param float spacing = 0.14 range(0.03, 0.5);
+param float edgePool = 0.65 range(0, 1);
+param float granulation = 0.55 range(0, 1);
+param float grainScale = 0.05 range(0.01, 0.25);
+param float flow = 0.35 range(0, 1);
+param float opacity = 0.65 range(0, 1);
+
+StampOutput stamp(StampInput input) {
+    StampOutput output;
+    float r = size * (0.5 + 0.5 * input.pressure);
+    output.radius = r;
+    output.spacing = max(0.5, spacing * r * 2.0);
+    return output;
+}
+
+PaintOutput paint(PaintInput input) {
+    PaintOutput output;
+    float n = fbm(input.position * grainScale);
+    float d = length(input.local) + (n - 0.5) * 0.28;
+    float body = smoothstep(1.0, 0.65, d);
+    float ring = smoothstep(0.55, 0.9, d) * smoothstep(1.02, 0.88, d);
+    float gran = mix(1.0, smoothstep(0.15, 0.85, n), granulation);
+
+    // Slightly darken pigment where it pools at the wet edge.
+    vec3 pooledColor = input.color.rgb * mix(1.0, 0.78, ring * edgePool);
+    output.color = pooledColor;
+    output.amount = (body * 0.6 + ring * edgePool * 0.9) * gran * flow;
+    output.opacity = opacity * (0.5 + 0.5 * input.pressure);
+    return output;
+}

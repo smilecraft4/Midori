@@ -2760,20 +2760,26 @@ void TransformHoldEnd() noexcept {
                               : WindowViewUnderPointer(window);
     const auto windowState = WindowGetState(window);
     // A selection has no brush.
+    const bool isLiquifyTool = ToolCurrent(app.tools).target == ToolTarget::Liquify;
     if (view == kCanvasViewInvalid || !windowState || !windowState->hovered || UiCursor(window) || app.spaceDown
         || app.navigate.mode != NavigateMode::None || app.brushAdjust.mode != BrushAdjustMode::None
-        || ((ToolCurrent(app.tools).target != ToolTarget::Layer || AppEyedropperActive())
+        || (((ToolCurrent(app.tools).target != ToolTarget::Layer && !isLiquifyTool) || AppEyedropperActive())
             && app.stroke.canvas == kCanvasInvalid)
         || app.eyedropper.view != kCanvasViewInvalid
-        || (app.stroke.canvas != kCanvasInvalid && app.stroke.shape != StrokeShape::Brush) || AppTransformBox(window)
-        || AppColorAdjusting()) {
+        || (app.stroke.canvas != kCanvasInvalid && app.stroke.shape != StrokeShape::Brush
+            && app.stroke.shape != StrokeShape::Liquify)
+        || AppTransformBox(window) || AppColorAdjusting()) {
         return {};
     }
     const float scale = std::abs(app.canvasViews[view].viewport.zoomX) * windowState->dpiScale;
     const StrokeState& stroke = app.stroke;
     const bool painting = stroke.canvas != kCanvasInvalid && !stroke.ended && stroke.view == view;
     float radius = 0.0f;
-    if (painting) {
+    if (painting && stroke.shape == StrokeShape::Liquify) {
+        radius = stroke.liquifyRadius;
+    } else if (!painting && isLiquifyTool) {
+        radius = ToolCurrent(app.tools).liquifyRadius;
+    } else if (painting) {
         radius =
             StrokeStampAt(app.tools.shaders[stroke.shader].brush, stroke.brush, stroke.curves, stroke.inputs).radius;
     } else {
@@ -2797,7 +2803,9 @@ void TransformHoldEnd() noexcept {
     }
     float outlineX = app.pointerX;
     float outlineY = app.pointerY;
-    const bool pathBrush = painting ? stroke.shape == StrokeShape::Brush : ToolCurrent(app.tools).shape == ToolShape::Path;
+    const bool pathBrush =
+        painting ? stroke.shape == StrokeShape::Brush
+                 : (ToolCurrent(app.tools).target == ToolTarget::Layer && ToolCurrent(app.tools).shape == ToolShape::Path);
     if (pathBrush) {
         if (const auto point = CanvasPointUnderPointer(view, 1.0f)) {
             const RulerSnap snap = AppRulerSnapForView(view, point->x, point->y, painting ? app.strokeRulerId : 0);
@@ -2839,22 +2847,43 @@ void ColorRecentPush(ToolsState& tools, Color::Srgb color) noexcept {
 
 [[nodiscard]] StrokeBeginInfo StrokeBeginInfoFromTool(CanvasView view, StrokePoint point) noexcept {
     const ToolsState& tools = gAppState.tools;
-    const Layer layer = gAppState.canvases[gAppState.canvasViews[view].canvas].activeLayer;
+    const ToolState& tool = ToolCurrent(tools);
+    const CanvasState& canvas = gAppState.canvases[gAppState.canvasViews[view].canvas];
+    if (tool.target == ToolTarget::Liquify) {
+        std::vector<Layer> targets = LayersSelectedPaintable(canvas);
+        const Layer primary = targets.empty() ? canvas.activeLayer : targets.front();
+        return StrokeBeginInfo{
+            .brush = {},
+            .color = Color::Srgb{.r = 1.0f, .g = 1.0f, .b = 1.0f, .a = 1.0f},
+            .point = point,
+            .layer = primary,
+            .layers = std::move(targets),
+            .view = view,
+            .mode = StrokeMode::Paint,
+            .blendMode = BlendMode::Normal,
+            .shape = StrokeShape::Liquify,
+            .liquifyMode = tool.liquifyMode,
+            .liquifyRadius = tool.liquifyRadius,
+            .liquifyStrength = tool.liquifyStrength,
+            .liquifyHardness = tool.liquifyHardness,
+        };
+    }
+    const Layer layer = canvas.activeLayer;
     // Erasing creates no tile where there is none.
-    const bool erase = ToolCurrent(tools).blendMode == BlendMode::Erase;
+    const bool erase = tool.blendMode == BlendMode::Erase;
     constexpr std::array kShapes = {StrokeShape::Brush, StrokeShape::FillRect, StrokeShape::FillLasso};
     return StrokeBeginInfo{
-        .brush = ToolCurrent(tools).brush,
+        .brush = tool.brush,
         .color = erase ? Color::Srgb{.r = 1.0f, .g = 1.0f, .b = 1.0f, .a = 1.0f} : tools.colors[tools.colorSlot],
         .point = point,
-        .smoothing = ToolCurrent(tools).smoothing,
-        .smoothingTail = ToolCurrent(tools).smoothingTail,
+        .smoothing = tool.smoothing,
+        .smoothingTail = tool.smoothingTail,
         .layer = layer,
         .view = view,
         .mode = erase ? StrokeMode::Erase : StrokeMode::Paint,
-        .blendMode = erase ? BlendMode::Normal : ToolCurrent(tools).blendMode,
-        .shape = kShapes[std::to_underlying(ToolCurrent(tools).shape)],
-        .shader = ToolCurrent(tools).shader,
+        .blendMode = erase ? BlendMode::Normal : tool.blendMode,
+        .shape = kShapes[std::to_underlying(tool.shape)],
+        .shader = tool.shader,
     };
 }
 
@@ -6296,9 +6325,12 @@ void EyedropperSample() noexcept {
                 return false;
             }
             const bool selecting = tool.target == ToolTarget::Selection;
+            const bool liquifying = tool.target == ToolTarget::Liquify;
             if (const CanvasState& target = gAppState.canvases[gAppState.canvasViews[view].canvas];
                 target.history.pending != 0 || target.merge.result != kLayerInvalid
-                || (!selecting && (!GraphicsBrushLoaded(tool.shader) || !LayerPaintable(target, target.activeLayer)))) {
+                || (liquifying && LayersSelectedPaintable(target).empty())
+                || (!selecting && !liquifying
+                    && (!GraphicsBrushLoaded(tool.shader) || !LayerPaintable(target, target.activeLayer)))) {
                 return false;
             }
             // The mouse has no pressure: 1 while a button is held.
@@ -6324,7 +6356,8 @@ void EyedropperSample() noexcept {
                         usePerspBoxSelect = true;
                     }
                 }
-            } else if ((!selecting && tool.shape == ToolShape::Path) || (selecting && tool.shape == ToolShape::Lasso)) {
+            } else if ((!selecting && !liquifying && tool.shape == ToolShape::Path)
+                       || (selecting && tool.shape == ToolShape::Lasso)) {
                 const RulerSnap snap = AppRulerSnapForView(view, point->x, point->y, 0);
                 if (snap.snapped) {
                     point->x = snap.x;
@@ -6361,7 +6394,7 @@ void EyedropperSample() noexcept {
                 return false;
             }
             StrokeBegin(*beginInfo);
-            if (!selecting && tool.blendMode != BlendMode::Erase) {
+            if (!selecting && !liquifying && tool.blendMode != BlendMode::Erase) {
                 ColorRecentPush(gAppState.tools, beginInfo->color);
             }
             SelectionBoundsFollow();
@@ -8268,12 +8301,12 @@ Text ActionBlocked(Window window, ActionId action, std::uint32_t arg) noexcept {
             if (app.stroke.canvas != kCanvasInvalid) {
                 return Text::ReasonPainting;
             }
-            if (!LayerPaintable(*canvas, canvas->activeLayer)) {
+            const std::vector<Layer> targets = LayersSelectedPaintable(*canvas);
+            if (targets.empty()) {
                 return Text::ReasonNotPaintable;
             }
-            return TransformTileCount(canvas->selectionBounds) > kStrokeTransformTilesMax
-                     ? Text::ReasonSelectionTooLarge
-                     : Text::Count_;
+            const std::size_t perLayer = ((TransformTileCount(canvas->selectionBounds) + 16u) + 1u) & ~std::size_t{1u};
+            return perLayer * targets.size() > kStrokeTransformTilesMax ? Text::ReasonSelectionTooLarge : Text::Count_;
         }
         case ActionId::SelectionColorAdjust:
         case ActionId::SelectionLevels: {
@@ -8367,13 +8400,19 @@ Result<void> AppTransformMode(Window window) noexcept {
     if (canvas.history.pending != 0) {
         return {};
     }
+    std::vector<Layer> targets = LayersSelectedPaintable(canvas);
+    if (targets.empty()) {
+        return {};
+    }
     const SelectionBounds& source = canvas.selectionBounds;
     gAppState.transform = TransformState{.wasModified = canvas.modified};
+    const Layer primaryLayer = targets.front();
     StrokeBegin(StrokeBeginInfo{
         .brush = {},
         .color = Color::Srgb{.r = 1.0f, .g = 1.0f, .b = 1.0f, .a = 1.0f},
         .point = {.x = (source.minX + source.maxX) * 0.5, .y = (source.minY + source.maxY) * 0.5, .pressure = 1.0f},
-        .layer = canvas.activeLayer,
+        .layer = primaryLayer,
+        .layers = std::move(targets),
         .view = WindowCanvasView(window),
         .mode = StrokeMode::Paint,
         .blendMode = BlendMode::Normal,

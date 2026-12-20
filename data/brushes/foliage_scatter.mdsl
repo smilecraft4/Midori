@@ -1,0 +1,44 @@
+// foliage_scatter.mdsl - Procedural pointed-leaf scatter with random rotation, jitter, and warm/cool tinting.
+
+param float size = 26 range(4, 256);
+param float spacing = 0.55 range(0.1, 2);
+param float scatter = 1.2 range(0, 3);
+param float aspect = 0.45 range(0.2, 1);
+param float colorJitter = 0.22 range(0, 0.5);
+param float flow = 0.95 range(0, 1);
+param float opacity = 1 range(0, 1);
+
+StampOutput stamp(StampInput input) {
+    StampOutput output;
+    float sizeVar = mix(0.6, 1.35, hash(vec2(input.along, input.random * 19.7)));
+    float r = size * sizeVar * (0.4 + 0.6 * input.pressure);
+    float ang = input.random * 6.283185;
+    float dist = hash(vec2(input.random * 73.1, input.time * 13.7)) * scatter * r;
+    output.radius = r;
+    output.spacing = max(1.0, spacing * size * 2.0);
+    output.offset = vec2(cos(ang), sin(ang)) * dist;
+    return output;
+}
+
+PaintOutput paint(PaintInput input) {
+    PaintOutput output;
+    float ang = input.random * 6.283185;
+    float c = cos(ang);
+    float s = sin(ang);
+    vec2 p = vec2(input.local.x * c + input.local.y * s,
+                  -input.local.x * s + input.local.y * c);
+
+    // Pointed leaf SDF: two intersecting circles along Y.
+    float w = max(aspect, 0.15);
+    float d = length(vec2(p.x / w, p.y)) + abs(p.y) * 0.25;
+    float aa = max(1.5 / max(input.radius, 1.0), 0.02);
+    float leaf = smoothstep(0.95 + aa, 0.95 - aa, d);
+
+    float tint = (hash(vec2(input.random * 41.3, 5.1)) - 0.5) * 2.0 * colorJitter;
+    vec3 col = clamp(input.color.rgb + vec3(tint * 0.7, tint * 0.9, -tint * 0.4), 0.0, 1.0);
+
+    output.color = col;
+    output.amount = leaf * flow;
+    output.opacity = opacity;
+    return output;
+}

@@ -657,14 +657,82 @@ void FillTo(StrokeState& stroke, StrokePoint point) noexcept {
     FillTouch(stroke);
 }
 
+void LiquifyEmitDab(StrokeState& stroke, float localX, float localY, float dx, float dy, float strength) noexcept {
+    if (stroke.liquifyDabs.size() >= kLiquifyDabsMax) {
+        return;
+    }
+    const float radius = std::clamp(stroke.liquifyRadius, kLiquifyRadiusMin, kLiquifyRadiusMax);
+    const float maxDisp = radius * 0.45f;
+    const float dispLen = std::hypot(dx, dy);
+    if (dispLen > maxDisp && dispLen > 1e-4f) {
+        const float scale = maxDisp / dispLen;
+        dx *= scale;
+        dy *= scale;
+    }
+    stroke.liquifyDabs.push_back(LiquifyDab{
+        .x = localX,
+        .y = localY,
+        .dx = dx,
+        .dy = dy,
+        .radius = radius,
+        .strength = std::clamp(strength, 0.01f, 1.0f),
+        .hardness = std::clamp(stroke.liquifyHardness, 0.0f, 1.0f),
+        .mode = std::to_underlying(stroke.liquifyMode),
+    });
+    const float reach = (radius * 1.25f) + 2.0f;
+    for (const Layer layer : stroke.layers) {
+        BoxTouch(stroke, layer, localX - reach, localY - reach, localX + reach, localY + reach, 0, true);
+    }
+}
+
+void LiquifyTo(StrokeState& stroke, StrokePoint point) noexcept {
+    const double originX = static_cast<double>(stroke.origin.x) * kTileSize;
+    const double originY = static_cast<double>(stroke.origin.y) * kTileSize;
+    const double dx = point.x - stroke.last.x;
+    const double dy = point.y - stroke.last.y;
+    const double dist = std::hypot(dx, dy);
+    const float pressure = std::clamp(point.pressure, 0.15f, 1.0f);
+    const float strength = stroke.liquifyStrength * pressure;
+    const double step = std::max(static_cast<double>(stroke.liquifyRadius) * 0.2, 2.0);
+    if (stroke.liquifyMode == LiquifyMode::Push) {
+        if (dist < 0.5) {
+            return;
+        }
+        const int steps = std::clamp(static_cast<int>(std::ceil(dist / step)), 1, 32);
+        const float subDx = static_cast<float>((dx / static_cast<double>(steps)) * static_cast<double>(strength));
+        const float subDy = static_cast<float>((dy / static_cast<double>(steps)) * static_cast<double>(strength));
+        for (int i = 1; i <= steps; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(steps);
+            const auto lx = static_cast<float>((stroke.last.x + (dx * t)) - originX);
+            const auto ly = static_cast<float>((stroke.last.y + (dy * t)) - originY);
+            LiquifyEmitDab(stroke, lx, ly, subDx, subDy, strength);
+        }
+    } else if (dist >= step * 0.5) {
+        const int steps = std::clamp(static_cast<int>(std::ceil(dist / step)), 1, 16);
+        for (int i = 1; i <= steps; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(steps);
+            const auto lx = static_cast<float>((stroke.last.x + (dx * t)) - originX);
+            const auto ly = static_cast<float>((stroke.last.y + (dy * t)) - originY);
+            LiquifyEmitDab(stroke, lx, ly, 0.0f, 0.0f, strength);
+        }
+    }
+    stroke.last = point;
+}
+
 void TransformTouchBounds(StrokeState& stroke, const SelectionBounds& box) noexcept {
     const double originX = static_cast<double>(stroke.origin.x) * kTileSize;
     const double originY = static_cast<double>(stroke.origin.y) * kTileSize;
     const Layer selection = gAppState.canvases[stroke.canvas].selection;
-    for (const Layer layer : {stroke.layer, selection}) {
+    const auto touchLayer = [&](Layer layer) noexcept {
         BoxTouch(stroke, layer, static_cast<float>(box.minX - 1.0 - originX),
                  static_cast<float>(box.minY - 1.0 - originY), static_cast<float>(box.maxX + 1.0 - originX),
                  static_cast<float>(box.maxY + 1.0 - originY), 0, true);
+    };
+    for (const Layer layer : stroke.layers) {
+        touchLayer(layer);
+    }
+    if (selection != kLayerInvalid) {
+        touchLayer(selection);
     }
 }
 
@@ -1131,6 +1199,11 @@ void StrokeBegin(const StrokeBeginInfo& beginInfo) noexcept {
     stroke.mode = beginInfo.mode;
     stroke.blendMode = beginInfo.blendMode;
     stroke.shape = beginInfo.shape;
+    stroke.liquifyMode = beginInfo.liquifyMode;
+    stroke.liquifyRadius = beginInfo.liquifyRadius;
+    stroke.liquifyStrength = beginInfo.liquifyStrength;
+    stroke.liquifyHardness = beginInfo.liquifyHardness;
+    stroke.liquifyDabs.clear();
     stroke.transform = {};
     stroke.transformApplied = {};
     stroke.transformDirty = false;
@@ -1138,11 +1211,24 @@ void StrokeBegin(const StrokeBeginInfo& beginInfo) noexcept {
     stroke.ended = false;
     stroke.discard = false;
     const CanvasState& canvas = gAppState.canvases[stroke.canvas];
+    stroke.layers = beginInfo.layers.empty() ? std::vector<Layer>{beginInfo.layer} : beginInfo.layers;
     stroke.selectionBefore = canvas.selectionBounds;
     stroke.symmetries.clear();
     stroke.polygon.clear();
-    if (stroke.shape != StrokeShape::Transform && stroke.shape != StrokeShape::ColorAdjust && canvas.symmetryEnabled) {
+    if (stroke.shape != StrokeShape::Transform && stroke.shape != StrokeShape::ColorAdjust
+        && stroke.shape != StrokeShape::Liquify && canvas.symmetryEnabled) {
         RulerSymmetryCollect(canvas.rulers, stroke.symmetries);
+    }
+    if (stroke.shape == StrokeShape::Liquify) {
+        if (stroke.liquifyMode != LiquifyMode::Push) {
+            const double originX = static_cast<double>(stroke.origin.x) * kTileSize;
+            const double originY = static_cast<double>(stroke.origin.y) * kTileSize;
+            const float pressure = std::clamp(beginInfo.point.pressure, 0.15f, 1.0f);
+            LiquifyEmitDab(stroke, static_cast<float>(beginInfo.point.x - originX),
+                           static_cast<float>(beginInfo.point.y - originY), 0.0f, 0.0f,
+                           stroke.liquifyStrength * pressure);
+        }
+        return;
     }
     if (stroke.shape == StrokeShape::Transform || stroke.shape == StrokeShape::ColorAdjust) {
         const SelectionBounds& source = stroke.selectionBefore;
@@ -1154,7 +1240,8 @@ void StrokeBegin(const StrokeBeginInfo& beginInfo) noexcept {
         for (const TileState& tile : canvas.tiles) {
             const Layer layer = TileKeyLayer(tile.key);
             const TileGridPos gridPos = TileKeyGridPos(tile.key);
-            if ((layer == stroke.layer || (includeSelection && layer == canvas.selection)) && TileKeyMip(tile.key) == 0
+            const bool isTarget = std::ranges::contains(stroke.layers, layer);
+            if ((isTarget || (includeSelection && layer == canvas.selection)) && TileKeyMip(tile.key) == 0
                 && gridPos.x >= tileOf(source.minX) && gridPos.x <= tileOf(source.maxX)
                 && gridPos.y >= tileOf(source.minY) && gridPos.y <= tileOf(source.maxY)) {
                 lifted.push_back(tile.key);
@@ -1202,6 +1289,10 @@ void StrokeTo(StrokePoint point) noexcept {
     ZoneScopedN("StrokeTo");
     StrokeState& stroke = gAppState.stroke;
     MIDORI_ASSERT(stroke.canvas != kCanvasInvalid && !stroke.ended, "no stroke to extend");
+    if (stroke.shape == StrokeShape::Liquify) {
+        LiquifyTo(stroke, point);
+        return;
+    }
     if (stroke.shape == StrokeShape::Rect) {
         RectSet(stroke, point);
         stroke.last = point;
@@ -1507,9 +1598,11 @@ void StrokeRelease() noexcept {
         }
     }
     stroke.dabs.clear();
+    stroke.liquifyDabs.clear();
     stroke.tiles.clear();
     stroke.tileChunkKeys.clear();
     stroke.tileChunks.clear();
+    stroke.layers.clear();
     stroke.symmetries.clear();
     stroke.polygon.clear();
     stroke.canvas = kCanvasInvalid;

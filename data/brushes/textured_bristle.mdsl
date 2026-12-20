@@ -1,0 +1,39 @@
+// textured_bristle.mdsl - Dual-texture brush: rotated bristle_tip.png stamp x repeating canvas_weave.png grain.
+
+param float size = 32 range(2, 384);
+param float spacing = 0.09 range(0.02, 0.5);
+param float weaveScale = 192 range(32, 1024);
+param float weaveStrength = 0.55 range(0, 1);
+param float flow = 0.8 range(0, 1);
+param float opacity = 1 range(0, 1);
+param texture tipTex = "bristle_tip.png";
+param texture weaveTex = "canvas_weave.png";
+
+StampOutput stamp(StampInput input) {
+    StampOutput output;
+    float r = size * (0.45 + 0.55 * input.pressure);
+    output.radius = r;
+    output.spacing = max(0.4, spacing * r * 2.0);
+    return output;
+}
+
+PaintOutput paint(PaintInput input) {
+    PaintOutput output;
+    vec2 dir = vec2(1.0, 0.0);
+    if (length(input.direction) > 0.01) {
+        dir = normalize(input.direction);
+    }
+    vec2 perp = vec2(-dir.y, dir.x);
+    vec2 rotLocal = vec2(dot(input.local, dir), dot(input.local, perp));
+    vec2 stampUv = rotLocal * 0.5 + vec2(0.5, 0.5);
+    float inBounds = step(0.0, stampUv.x) * step(stampUv.x, 1.0) * step(0.0, stampUv.y) * step(stampUv.y, 1.0);
+    float tipAlpha = tipTex(clamp(stampUv, 0.0, 1.0)).a * inBounds;
+
+    float weave = weaveTex(input.position / max(weaveScale, 8.0)).r;
+    float grainMask = mix(1.0, smoothstep(0.1, 0.9, weave), weaveStrength);
+
+    output.color = input.color.rgb;
+    output.amount = tipAlpha * grainMask * flow;
+    output.opacity = opacity;
+    return output;
+}

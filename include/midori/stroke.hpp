@@ -35,6 +35,7 @@ enum struct StrokeShape : std::uint8_t {
                  // four corners after it
     FillLasso,   // the same over the polygon through the points, closed back to the first
     ColorAdjust, // no dab: hue/saturation/contrast and levels applied to the active layer inside the selection
+    Liquify,     // interactive GPU inverse-warp dabs (Push, Bloat, Pinch, Twirl) across target layers
 };
 
 enum struct ColorAdjustMode : std::uint8_t {
@@ -327,6 +328,21 @@ struct StrokePoint {
     float tiltY;
 };
 
+// Packed 32-byte GPU liquify brush dab (mirrors LiquifyDab in liquify.cs.hlsl).
+struct LiquifyDab {
+    float x{};
+    float y{};
+    float dx{};
+    float dy{};
+    float radius{};
+    float strength{};
+    float hardness{};
+    std::uint32_t mode{};
+};
+static_assert(sizeof(LiquifyDab) == 32);
+
+constexpr std::size_t kLiquifyDabsMax = 4096;
+
 struct StrokeBeginInfo {
     BrushState brush;
     Color::Srgb color; // Paint: the paint. Erase: how much of each channel goes, white for all of them
@@ -334,11 +350,16 @@ struct StrokeBeginInfo {
     float smoothing{};
     float smoothingTail{1.0f};
     Layer layer;
+    std::vector<Layer> layers{}; // optional multi-layer target list (Transform); falls back to `{layer}` when empty
     CanvasView view;
     StrokeMode mode;
     BlendMode blendMode; // Paint only
     StrokeShape shape;
     std::uint32_t shader{}; // ToolsState::shaders, whose stamp() places the dabs and whose pipeline paints them
+    LiquifyMode liquifyMode{LiquifyMode::Push};
+    float liquifyRadius{kLiquifyRadiusDefault};
+    float liquifyStrength{0.65f};
+    float liquifyHardness{0.35f};
 };
 
 struct StrokeTile {
@@ -374,9 +395,11 @@ struct StrokeTileChunk {
 // needed, the opacity cap holds over existing paint and nothing accumulates in 8 bits.
 struct StrokeState {
     std::vector<StrokeDab> dabs;
+    std::vector<LiquifyDab> liquifyDabs;
     std::vector<StrokeTile> tiles;
     std::vector<std::uint64_t> tileChunkKeys; // parallel to tileChunks: StrokeChunkKey(layer, gridPos)
     std::vector<StrokeTileChunk> tileChunks;  // 8x8 Morton chunks for O(1) TileKey -> tiles[] lookup
+    std::vector<Layer> layers;                // target layers for multi-layer strokes (Transform); always non-empty
     std::vector<RulerSymmetryTransform> symmetries; // active symmetry transforms captured at StrokeBegin
     std::vector<std::pair<double, double>> polygon; // primary contour vertices in canvas units when symmetries active
     BrushState brush;                             // as the stroke began
@@ -407,6 +430,10 @@ struct StrokeState {
     StrokeMode mode{};
     BlendMode blendMode{};
     StrokeShape shape{};
+    LiquifyMode liquifyMode{LiquifyMode::Push};
+    float liquifyRadius{kLiquifyRadiusDefault};
+    float liquifyStrength{0.65f};
+    float liquifyHardness{0.35f};
     std::uint8_t knotCount{};
     std::uint32_t shader{};   // as StrokeBeginInfo's
     std::uint32_t endFrame{}; // gAppState.frame when it ended

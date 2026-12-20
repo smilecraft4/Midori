@@ -1,0 +1,36 @@
+// calligraphy_nib.mdsl - Chisel / flat-nib calligraphy pen with velocity-driven ink thinning.
+
+param float size = 18 range(1, 256);
+param float spacing = 0.05 range(0.01, 0.4);
+param float nibAngle = 35 range(0, 180);
+param float flatness = 0.22 range(0.05, 1);
+param float speedThin = 0.35 range(0, 0.8);
+param float flow = 0.95 range(0, 1);
+param float opacity = 1 range(0, 1);
+
+StampOutput stamp(StampInput input) {
+    StampOutput output;
+    float speed = clamp(length(input.velocity) / 2000.0, 0.0, 1.0);
+    float r = size * (0.35 + 0.65 * input.pressure) * (1.0 - speedThin * speed);
+    output.radius = r;
+    output.spacing = max(0.3, spacing * r * 2.0);
+    return output;
+}
+
+PaintOutput paint(PaintInput input) {
+    PaintOutput output;
+    float rad = nibAngle * 0.01745329;
+    float c = cos(rad);
+    float s = sin(rad);
+    vec2 p = vec2(input.local.x * c + input.local.y * s,
+                  -input.local.x * s + input.local.y * c);
+    vec2 scaled = vec2(p.x, p.y / max(flatness, 0.05));
+    float dist = length(scaled);
+    float aa = max(1.5 / max(input.radius, 1.0), 0.02);
+    float tip = smoothstep(1.0 + aa, 1.0 - aa, dist);
+
+    output.color = input.color.rgb;
+    output.amount = tip * flow;
+    output.opacity = opacity * min(input.radius, 1.0);
+    return output;
+}

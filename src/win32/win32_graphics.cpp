@@ -34,6 +34,7 @@
 #include "midori/shaders/brush_outline_vs.h"
 #include "midori/shaders/color_adjust_cs.h"
 #include "midori/shaders/history_cs.h"
+#include "midori/shaders/liquify_cs.h"
 #include "midori/shaders/stroke_cs.h"
 #include "midori/shaders/tile_blend_cs.h"
 #include "midori/shaders/tile_mip_cs.h"
@@ -898,12 +899,13 @@ void StrokeDispatch(const StrokeConstants& constants, UINT width, UINT height) n
     const TileGridPos first{.x = tileOf(source.minX), .y = tileOf(source.minY)};
     const auto width = static_cast<std::uint32_t>(tileOf(source.maxX) - first.x + 1);
     const auto height = static_cast<std::uint32_t>(tileOf(source.maxY) - first.y + 1);
+    const std::size_t layerCount = std::max<std::size_t>(stroke.layers.size(), 1u);
     const std::size_t tableEntries = static_cast<std::size_t>(width) * height;
     const std::size_t extraEntries = stroke.warp.active ? 16u : 0u;
-    MIDORI_ASSERT(tableEntries + extraEntries <= kStrokeTransformTilesMax, "{}x{} lifted tiles", width, height);
-    const std::span table(reinterpret_cast<std::uint32_t*>(state.strokeDabsMapped + frameDabs),
-                          (tableEntries + extraEntries) * 2);
-    std::ranges::fill(table.first(tableEntries * 2), kTransformPageNone);
+    // Align each layer's table slice to 16 bytes (2 uint2 entries) so every per-layer SRV base address is aligned.
+    const std::size_t strideEntries = ((tableEntries + extraEntries) + 1u) & ~std::size_t{1u};
+    MIDORI_ASSERT(strideEntries * layerCount <= kStrokeTransformTilesMax, "{}x{} lifted tiles x {} layers", width,
+                  height, layerCount);
     bool waiting = false;
     for (const StrokeTile& tile : stroke.tiles) {
         const TileGridPos gridPos = TileKeyGridPos(tile.key);
@@ -913,15 +915,6 @@ void StrokeDispatch(const StrokeConstants& constants, UINT width, UINT height) n
             continue;
         }
         waiting = waiting || tile.cell == kTileAtlasCellInvalid;
-        if (tile.backupCell == kTileAtlasCellInvalid || tile.backupCell == kTileAtlasCellClear
-            || tile.backupCell == kSelectionCellClear) {
-            continue;
-        }
-        const std::size_t entry = (static_cast<std::size_t>(y) * width) + static_cast<std::size_t>(x);
-        const bool selection = TileKeyLayer(tile.key) == canvas.selection;
-        table[(entry * 2) + (selection ? 1 : 0)] =
-            selection ? std::uint32_t{SelectionCellPage(tile.backupCell)}
-                      : std::uint32_t{TileAtlasCellPage(tile.backupCell)};
     }
     if (waiting) {
         std::ranges::fill(held, true);
@@ -933,12 +926,13 @@ void StrokeDispatch(const StrokeConstants& constants, UINT width, UINT height) n
     const StrokeTransform& t = stroke.transform;
     const double ox = static_cast<double>(stroke.origin.x) * kTileSize;
     const double oy = static_cast<double>(stroke.origin.y) * kTileSize;
+    std::array<std::uint32_t, 32> warpPacked{};
     if (stroke.warp.active) {
         for (std::size_t i = 0; i < 16; ++i) {
             const float px = static_cast<float>(stroke.warp.pts[i].x - ox);
             const float py = static_cast<float>(stroke.warp.pts[i].y - oy);
-            table[(tableEntries + i) * 2] = std::bit_cast<std::uint32_t>(px);
-            table[((tableEntries + i) * 2) + 1] = std::bit_cast<std::uint32_t>(py);
+            warpPacked[i * 2] = std::bit_cast<std::uint32_t>(px);
+            warpPacked[(i * 2) + 1] = std::bit_cast<std::uint32_t>(py);
         }
     }
     const std::array<double, 9> m = {
@@ -985,30 +979,230 @@ void StrokeDispatch(const StrokeConstants& constants, UINT width, UINT height) n
     };
     state.list->SetComputeRootSignature(state.transformRootSignature);
     state.list->SetPipelineState(state.transformPipeline);
-    state.list->SetComputeRootShaderResourceView(kTransformTableRootParameter, state.strokeDabs->GetGPUVirtualAddress()
-                                                                                   + (frameDabs * sizeof(StrokeDab)));
     state.list->SetComputeRootDescriptorTable(kTransformTilePoolRootParameter, ViewGpu(kTilePoolFirstUav));
     state.list->SetComputeRootDescriptorTable(kTransformSelectionPoolRootParameter, ViewGpu(kSelectionPoolFirstUav));
+    auto* const tableBase = reinterpret_cast<std::uint32_t*>(state.strokeDabsMapped + frameDabs);
+    const D3D12_GPU_VIRTUAL_ADDRESS tableBaseGpu =
+        state.strokeDabs->GetGPUVirtualAddress() + (frameDabs * sizeof(StrokeDab));
+
     bool painted = false;
-    for (const StrokeTile& tile : stroke.tiles) {
-        if (tile.backupCell == kTileAtlasCellInvalid || tile.dirtyMinX >= tile.dirtyMaxX) {
-            continue;
+    for (std::size_t li = 0; li < layerCount; ++li) {
+        const Layer targetLayer = stroke.layers.empty() ? stroke.layer : stroke.layers[li];
+        const std::span table(tableBase + (li * strideEntries * 2), (tableEntries + extraEntries) * 2);
+        std::ranges::fill(table.first(tableEntries * 2), kTransformPageNone);
+        for (const StrokeTile& tile : stroke.tiles) {
+            const Layer tileLayer = TileKeyLayer(tile.key);
+            if (tileLayer != targetLayer && tileLayer != canvas.selection) {
+                continue;
+            }
+            const TileGridPos gridPos = TileKeyGridPos(tile.key);
+            const std::int64_t x = std::int64_t{gridPos.x} - first.x;
+            const std::int64_t y = std::int64_t{gridPos.y} - first.y;
+            if (x < 0 || y < 0 || x >= width || y >= height) {
+                continue;
+            }
+            if (tile.backupCell == kTileAtlasCellInvalid || tile.backupCell == kTileAtlasCellClear
+                || tile.backupCell == kSelectionCellClear) {
+                continue;
+            }
+            const std::size_t entry = (static_cast<std::size_t>(y) * width) + static_cast<std::size_t>(x);
+            const bool selection = tileLayer == canvas.selection;
+            table[(entry * 2) + (selection ? 1 : 0)] =
+                selection ? std::uint32_t{SelectionCellPage(tile.backupCell)}
+                          : std::uint32_t{TileAtlasCellPage(tile.backupCell)};
         }
-        painted = true;
-        const TileGridPos gridPos = TileKeyGridPos(tile.key);
-        const bool isSel = TileAtlasCellIsSelection(tile.cell);
-        constants.gridPos = {.x = gridPos.x - stroke.origin.x, .y = gridPos.y - stroke.origin.y};
-        constants.rectOriginX = tile.dirtyMinX;
-        constants.rectOriginY = tile.dirtyMinY;
-        constants.dstPage = isSel ? std::uint32_t{SelectionCellPage(tile.cell)}
-                                  : std::uint32_t{TileAtlasCellPage(tile.cell)};
-        constants.srcPage = isSel ? std::uint32_t{SelectionCellPage(tile.backupCell)}
+        if (stroke.warp.active) {
+            std::ranges::copy(warpPacked, table.subspan(tableEntries * 2, 32).begin());
+        }
+        state.list->SetComputeRootShaderResourceView(kTransformTableRootParameter,
+                                                     tableBaseGpu + (li * strideEntries * 2 * sizeof(std::uint32_t)));
+        for (const StrokeTile& tile : stroke.tiles) {
+            if (tile.backupCell == kTileAtlasCellInvalid || tile.dirtyMinX >= tile.dirtyMaxX) {
+                continue;
+            }
+            const Layer tileLayer = TileKeyLayer(tile.key);
+            const bool isSel = tileLayer == canvas.selection;
+            if (tileLayer != targetLayer && !(li == 0 && isSel)) {
+                continue;
+            }
+            painted = true;
+            const TileGridPos gridPos = TileKeyGridPos(tile.key);
+            constants.gridPos = {.x = gridPos.x - stroke.origin.x, .y = gridPos.y - stroke.origin.y};
+            constants.rectOriginX = tile.dirtyMinX;
+            constants.rectOriginY = tile.dirtyMinY;
+            constants.dstPage = isSel ? std::uint32_t{SelectionCellPage(tile.cell)}
+                                      : std::uint32_t{TileAtlasCellPage(tile.cell)};
+            constants.srcPage = isSel ? std::uint32_t{SelectionCellPage(tile.backupCell)}
+                                      : std::uint32_t{TileAtlasCellPage(tile.backupCell)};
+            constants.selection = isSel ? 1u : 0u;
+            state.list->SetComputeRoot32BitConstants(kTransformConstantsRootParameter, kTransformConstantCount,
+                                                     &constants, 0);
+            state.list->Dispatch((tile.dirtyMaxX - tile.dirtyMinX + kTransformGroupSize - 1) / kTransformGroupSize,
+                                 (tile.dirtyMaxY - tile.dirtyMinY + kTransformGroupSize - 1) / kTransformGroupSize, 1);
+        }
+    }
+    return painted;
+}
+
+constexpr std::uint32_t kLiquifyConstantsRootParameter = 0;
+constexpr std::uint32_t kLiquifyTableRootParameter = 1;
+constexpr std::uint32_t kLiquifyDabsRootParameter = 2;
+constexpr std::uint32_t kLiquifyTilePoolRootParameter = 3;
+constexpr std::uint32_t kLiquifySelectionPoolRootParameter = 4;
+constexpr std::uint32_t kLiquifyGroupSize = 8;
+
+struct LiquifyConstants {
+    std::uint32_t dstPage;
+    std::uint32_t srcPage;
+    std::uint32_t dabCount;
+    std::uint32_t hasSelection;
+    TileGridPos tileGridPos;
+    TileGridPos tableOrigin;
+    std::uint32_t tableWidth;
+    std::uint32_t tableHeight;
+    std::uint32_t rectOriginX;
+    std::uint32_t rectOriginY;
+};
+constexpr std::uint32_t kLiquifyConstantCount = sizeof(LiquifyConstants) / sizeof(std::uint32_t);
+static_assert(kLiquifyConstantCount == 12);
+
+[[nodiscard]] bool RecordLiquify(std::vector<bool>& held, std::size_t frameDabs) noexcept {
+    ZoneScopedN("RecordLiquify");
+    GraphicsState& state = gGraphicsState;
+    TracyD3D12NamedZone(state.gpuProfiler, gpuLiquifyZone, state.list, "GpuStrokeLiquify", true);
+    const StrokeState& stroke = gAppState.stroke;
+    if (stroke.liquifyDabs.empty() || stroke.tiles.empty()) {
+        return false;
+    }
+    const CanvasState& canvas = gAppState.canvases[stroke.canvas];
+    bool waiting = false;
+    TileAxis minX = std::numeric_limits<TileAxis>::max();
+    TileAxis minY = std::numeric_limits<TileAxis>::max();
+    TileAxis maxX = std::numeric_limits<TileAxis>::lowest();
+    TileAxis maxY = std::numeric_limits<TileAxis>::lowest();
+    for (const StrokeTile& tile : stroke.tiles) {
+        waiting = waiting || tile.cell == kTileAtlasCellInvalid;
+        const TileGridPos gp = TileKeyGridPos(tile.key);
+        minX = std::min(minX, gp.x);
+        minY = std::min(minY, gp.y);
+        maxX = std::max(maxX, gp.x);
+        maxY = std::max(maxY, gp.y);
+    }
+    if (waiting || minX > maxX || minY > maxY) {
+        std::ranges::fill(held, true);
+        return false;
+    }
+    // Expand by 1 tile on every side so pixels pulled from adjacent untouched tiles stay seamless.
+    const TileGridPos first{.x = minX - 1, .y = minY - 1};
+    const auto width = static_cast<std::uint32_t>((maxX + 1) - first.x + 1);
+    const auto height = static_cast<std::uint32_t>((maxY + 1) - first.y + 1);
+    const std::size_t tableEntries = static_cast<std::size_t>(width) * height;
+    const std::size_t strideEntries = (tableEntries + 1u) & ~std::size_t{1u};
+    const std::size_t layerCount = std::max<std::size_t>(stroke.layers.size(), 1u);
+    const std::size_t dabsBytes = stroke.liquifyDabs.size() * sizeof(LiquifyDab);
+    const std::size_t tablesBytes = strideEntries * layerCount * 2 * sizeof(std::uint32_t);
+    const std::size_t capacityBytes = static_cast<std::size_t>(kStrokeDabMax) * sizeof(StrokeDab);
+    if (dabsBytes + tablesBytes > capacityBytes) {
+        return false;
+    }
+
+    auto* const baseBytes = reinterpret_cast<std::byte*>(state.strokeDabsMapped + frameDabs);
+    std::memcpy(baseBytes, stroke.liquifyDabs.data(), dabsBytes);
+    auto* const tableBase = reinterpret_cast<std::uint32_t*>(baseBytes + dabsBytes);
+    const D3D12_GPU_VIRTUAL_ADDRESS dabsGpu = state.strokeDabs->GetGPUVirtualAddress() + (frameDabs * sizeof(StrokeDab));
+    const D3D12_GPU_VIRTUAL_ADDRESS tableBaseGpu = dabsGpu + dabsBytes;
+
+    const bool hasSelection =
+        canvas.selection != kLayerInvalid && !SelectionEmpty(canvas.selectionBounds);
+
+    LiquifyConstants constants{
+        .dstPage = 0,
+        .srcPage = kTransformPageNone,
+        .dabCount = static_cast<std::uint32_t>(stroke.liquifyDabs.size()),
+        .hasSelection = hasSelection ? 1u : 0u,
+        .tileGridPos = {},
+        .tableOrigin = {.x = first.x - stroke.origin.x, .y = first.y - stroke.origin.y},
+        .tableWidth = width,
+        .tableHeight = height,
+        .rectOriginX = 0,
+        .rectOriginY = 0,
+    };
+
+    state.list->SetComputeRootSignature(state.liquifyRootSignature);
+    state.list->SetPipelineState(state.liquifyPipeline);
+    state.list->SetComputeRootShaderResourceView(kLiquifyDabsRootParameter, dabsGpu);
+    state.list->SetComputeRootDescriptorTable(kLiquifyTilePoolRootParameter, ViewGpu(kTilePoolFirstUav));
+    state.list->SetComputeRootDescriptorTable(kLiquifySelectionPoolRootParameter, ViewGpu(kSelectionPoolFirstUav));
+
+    bool painted = false;
+    for (std::size_t li = 0; li < layerCount; ++li) {
+        const Layer targetLayer = stroke.layers.empty() ? stroke.layer : stroke.layers[li];
+        const std::span table(tableBase + (li * strideEntries * 2), tableEntries * 2);
+        std::ranges::fill(table, kTransformPageNone);
+
+        // Seed table with loaded tiles (including untouched neighbor tiles) and selection masks.
+        for (std::uint32_t ty = 0; ty < height; ++ty) {
+            for (std::uint32_t tx = 0; tx < width; ++tx) {
+                const TileGridPos gp{.x = first.x + static_cast<TileAxis>(tx),
+                                     .y = first.y + static_cast<TileAxis>(ty)};
+                const std::size_t entry = (static_cast<std::size_t>(ty) * width) + tx;
+                if (const auto found = canvas.tileIndices.find(TileKeyMake(targetLayer, 0, gp));
+                    found != canvas.tileIndices.end()) {
+                    const TileState& ts = canvas.tiles[found->second];
+                    if (ts.cell != kTileAtlasCellInvalid && HasAnyFlag(ts.flags, TileFlags::Loaded)) {
+                        table[entry * 2] = std::uint32_t{TileAtlasCellPage(ts.cell)};
+                    }
+                }
+                if (hasSelection) {
+                    if (const auto found = canvas.tileIndices.find(TileKeyMake(canvas.selection, 0, gp));
+                        found != canvas.tileIndices.end()) {
+                        const TileState& ts = canvas.tiles[found->second];
+                        if (ts.cell != kTileAtlasCellInvalid && ts.cell != kSelectionCellClear
+                            && HasAnyFlag(ts.flags, TileFlags::Loaded)) {
+                            table[(entry * 2) + 1] = std::uint32_t{SelectionCellPage(ts.cell)};
+                        }
+                    }
+                }
+            }
+        }
+        // Override modified tiles with their pre-stroke backup pages so resampling never blurs.
+        for (const StrokeTile& tile : stroke.tiles) {
+            if (TileKeyLayer(tile.key) != targetLayer) {
+                continue;
+            }
+            const TileGridPos gp = TileKeyGridPos(tile.key);
+            const std::int64_t x = std::int64_t{gp.x} - first.x;
+            const std::int64_t y = std::int64_t{gp.y} - first.y;
+            if (x < 0 || y < 0 || x >= width || y >= height) {
+                continue;
+            }
+            const std::size_t entry = (static_cast<std::size_t>(y) * width) + static_cast<std::size_t>(x);
+            table[entry * 2] = (tile.backupCell == kTileAtlasCellInvalid || tile.backupCell == kTileAtlasCellClear)
+                                 ? kTransformPageNone
+                                 : std::uint32_t{TileAtlasCellPage(tile.backupCell)};
+        }
+
+        state.list->SetComputeRootShaderResourceView(kLiquifyTableRootParameter,
+                                                     tableBaseGpu + (li * strideEntries * 2 * sizeof(std::uint32_t)));
+        for (const StrokeTile& tile : stroke.tiles) {
+            if (TileKeyLayer(tile.key) != targetLayer || tile.backupCell == kTileAtlasCellInvalid
+                || tile.dirtyMinX >= tile.dirtyMaxX) {
+                continue;
+            }
+            painted = true;
+            const TileGridPos gp = TileKeyGridPos(tile.key);
+            constants.tileGridPos = {.x = gp.x - stroke.origin.x, .y = gp.y - stroke.origin.y};
+            constants.rectOriginX = tile.dirtyMinX;
+            constants.rectOriginY = tile.dirtyMinY;
+            constants.dstPage = std::uint32_t{TileAtlasCellPage(tile.cell)};
+            constants.srcPage = tile.backupCell == kTileAtlasCellClear
+                                  ? kTransformPageNone
                                   : std::uint32_t{TileAtlasCellPage(tile.backupCell)};
-        constants.selection = isSel ? 1u : 0u;
-        state.list->SetComputeRoot32BitConstants(kTransformConstantsRootParameter, kTransformConstantCount, &constants,
-                                                 0);
-        state.list->Dispatch((tile.dirtyMaxX - tile.dirtyMinX + kTransformGroupSize - 1) / kTransformGroupSize,
-                             (tile.dirtyMaxY - tile.dirtyMinY + kTransformGroupSize - 1) / kTransformGroupSize, 1);
+            state.list->SetComputeRoot32BitConstants(kLiquifyConstantsRootParameter, kLiquifyConstantCount, &constants,
+                                                     0);
+            state.list->Dispatch((tile.dirtyMaxX - tile.dirtyMinX + kLiquifyGroupSize - 1) / kLiquifyGroupSize,
+                                 (tile.dirtyMaxY - tile.dirtyMinY + kLiquifyGroupSize - 1) / kLiquifyGroupSize, 1);
+        }
     }
     return painted;
 }
@@ -1103,6 +1297,8 @@ void RecordStroke() noexcept {
     bool painted = false;
     if (stroke.shape == StrokeShape::Transform) {
         painted = RecordTransform(held, frameDabs);
+    } else if (stroke.shape == StrokeShape::Liquify) {
+        painted = RecordLiquify(held, frameDabs);
     } else if (stroke.shape == StrokeShape::ColorAdjust) {
         painted = RecordColorAdjust(held, brushOffset);
     } else {
@@ -2351,6 +2547,23 @@ Result<void> GraphicsInit(GraphicsInitInfo initInfo) noexcept {
     }
 
     {
+        ZoneScopedN("CreateLiquifyPipeline");
+        if (const HRESULT hr = state.device->CreateRootSignature(0, liquify_cs, sizeof(liquify_cs),
+                                                                 IID_PPV_ARGS(&state.liquifyRootSignature));
+            FAILED(hr)) {
+            return fail("ID3D12Device::CreateRootSignature", hr);
+        }
+        const D3D12_COMPUTE_PIPELINE_STATE_DESC desc{
+            .pRootSignature = state.liquifyRootSignature,
+            .CS = {.pShaderBytecode = liquify_cs, .BytecodeLength = sizeof(liquify_cs)},
+        };
+        if (const HRESULT hr = state.device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&state.liquifyPipeline));
+            FAILED(hr)) {
+            return fail("ID3D12Device::CreateComputePipelineState", hr);
+        }
+    }
+
+    {
         ZoneScopedN("CreateColorAdjustPipeline");
         if (const HRESULT hr = state.device->CreateRootSignature(0, color_adjust_cs, sizeof(color_adjust_cs),
                                                                  IID_PPV_ARGS(&state.colorAdjustRootSignature));
@@ -2446,6 +2659,8 @@ void GraphicsTerminate() noexcept {
     }
     Release(state.transformPipeline);
     Release(state.transformRootSignature);
+    Release(state.liquifyPipeline);
+    Release(state.liquifyRootSignature);
     Release(state.colorAdjustPipeline);
     Release(state.colorAdjustRootSignature);
     if (gTilePoolPrefetch.thread.joinable()) {

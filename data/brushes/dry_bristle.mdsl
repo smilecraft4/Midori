@@ -1,0 +1,44 @@
+// dry_bristle.mdsl - Directional multi-bristle rake that runs dry along long strokes.
+
+param float size = 28 range(2, 256);
+param float spacing = 0.06 range(0.02, 0.4);
+param float bristles = 18 range(4, 48);
+param float dryness = 0.6 range(0, 1);
+param float inkLength = 900 range(100, 4000);
+param float flow = 0.75 range(0, 1);
+param float opacity = 0.95 range(0, 1);
+
+StampOutput stamp(StampInput input) {
+    StampOutput output;
+    float r = size * (0.45 + 0.55 * input.pressure);
+    output.radius = r;
+    output.spacing = max(0.4, spacing * r * 2.0);
+    return output;
+}
+
+PaintOutput paint(PaintInput input) {
+    PaintOutput output;
+    vec2 dir = vec2(1.0, 0.0);
+    if (length(input.direction) > 0.01) {
+        dir = normalize(input.direction);
+    }
+    vec2 perp = vec2(-dir.y, dir.x);
+    float u = dot(input.local, dir);
+    float v = dot(input.local, perp);
+
+    float env = smoothstep(1.0, 0.15, length(vec2(u * 1.35, v)));
+    float strandCoord = (v * 0.5 + 0.5) * bristles;
+    float strandId = floor(strandCoord);
+    float strandPhase = abs(fract(strandCoord) - 0.5) * 2.0;
+    float strandWidth = mix(0.35, 0.85, hash(vec2(strandId, 3.7)));
+    float strand = smoothstep(strandWidth, strandWidth * 0.35, strandPhase);
+
+    float deplete = clamp(input.along / inkLength, 0.0, 1.0);
+    float tooth = noise(input.position * 0.12 + vec2(strandId * 2.1, 0.0));
+    float dryMask = smoothstep(dryness * (0.3 + 0.7 * deplete), 1.0, tooth + 0.35 * input.pressure);
+
+    output.color = input.color.rgb;
+    output.amount = env * strand * dryMask * flow;
+    output.opacity = opacity;
+    return output;
+}

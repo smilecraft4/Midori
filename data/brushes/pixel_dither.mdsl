@@ -1,0 +1,36 @@
+// pixel_dither.mdsl - Crisp canvas-snapped pixel brush with 4x4 ordered Bayer dithering.
+
+param float size = 16 range(1, 256);
+param float spacing = 0.15 range(0.02, 1);
+param float pixelSize = 4 range(1, 32);
+param float ditherStrength = 0.85 range(0, 1);
+param float flow = 1 range(0, 1);
+param float opacity = 1 range(0, 1);
+
+StampOutput stamp(StampInput input) {
+    StampOutput output;
+    output.radius = size;
+    output.spacing = max(0.5, spacing * size * 2.0);
+    return output;
+}
+
+PaintOutput paint(PaintInput input) {
+    PaintOutput output;
+    float ps = max(floor(pixelSize + 0.5), 1.0);
+    vec2 cell = floor(input.position / ps);
+    float ix = fract(cell.x * 0.25) * 4.0;
+    float iy = fract(cell.y * 0.25) * 4.0;
+    // Fast procedural 4x4 Bayer-like threshold matrix.
+    float bx = fract(ix * 0.5) * 2.0;
+    float by = fract(iy * 0.5) * 2.0;
+    float bayer = (bx * 0.5 + by * 0.25 + floor(ix * 0.5) * 0.125 + floor(iy * 0.5) * 0.0625);
+
+    float tip = step(length(input.local), 1.0);
+    float density = mix(1.0, input.pressure * flow, ditherStrength);
+    float mask = tip * step(bayer, density);
+
+    output.color = input.color.rgb;
+    output.amount = mask;
+    output.opacity = opacity;
+    return output;
+}

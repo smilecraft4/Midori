@@ -1,0 +1,31 @@
+// marble_veins.mdsl - Domain-warped FBM marble/cloud texture fill (pushes GPU shader math in Lasso/Rect Paint!).
+
+param float size = 64 range(4, 512);
+param float spacing = 0.25 range(0.05, 1);
+param float scale = 0.012 range(0.002, 0.08);
+param float warpStrength = 3.5 range(0, 8);
+param float contrast = 1.4 range(0.5, 4);
+param float flow = 0.9 range(0, 1);
+param float opacity = 1 range(0, 1);
+
+StampOutput stamp(StampInput input) {
+    StampOutput output;
+    output.radius = size;
+    output.spacing = max(1.0, spacing * size * 2.0);
+    return output;
+}
+
+PaintOutput paint(PaintInput input) {
+    PaintOutput output;
+    vec2 p = input.position * scale;
+    float w1 = fbm(p);
+    float w2 = fbm(p + vec2(w1 * warpStrength, -w1 * warpStrength * 0.7));
+    float veins = 0.5 + 0.5 * sin((p.x + p.y + w2 * warpStrength) * 4.0);
+    float mask = clamp(pow(veins, contrast), 0.0, 1.0);
+    float tip = smoothstep(1.0, 0.7, length(input.local));
+
+    output.color = mix(input.color.rgb * 0.45, input.color.rgb, mask);
+    output.amount = mask * tip * flow;
+    output.opacity = opacity;
+    return output;
+}

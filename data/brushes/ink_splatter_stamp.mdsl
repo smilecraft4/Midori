@@ -1,0 +1,37 @@
+// ink_splatter_stamp.mdsl - Randomly rotated splatter_stamp.png PNG stamp with scatter jitter.
+
+param float size = 44 range(4, 384);
+param float spacing = 0.45 range(0.08, 2);
+param float scatter = 0.85 range(0, 2.5);
+param float flow = 0.9 range(0, 1);
+param float opacity = 1 range(0, 1);
+param texture splatterTex = "splatter_stamp.png";
+
+StampOutput stamp(StampInput input) {
+    StampOutput output;
+    float sizeVar = mix(0.55, 1.35, hash(vec2(input.along, input.random * 29.3)));
+    float r = size * sizeVar * (0.4 + 0.6 * input.pressure);
+    float ang = input.random * 6.283185;
+    float dist = hash(vec2(input.random * 61.7, input.time * 11.1)) * scatter * r;
+    output.radius = r;
+    output.spacing = max(1.0, spacing * size * 2.0);
+    output.offset = vec2(cos(ang), sin(ang)) * dist;
+    return output;
+}
+
+PaintOutput paint(PaintInput input) {
+    PaintOutput output;
+    float ang = input.random * 6.283185;
+    float c = cos(ang);
+    float s = sin(ang);
+    vec2 p = vec2(input.local.x * c + input.local.y * s,
+                  -input.local.x * s + input.local.y * c);
+    vec2 uv = p * 0.5 + vec2(0.5, 0.5);
+    float inBounds = step(0.0, uv.x) * step(uv.x, 1.0) * step(0.0, uv.y) * step(uv.y, 1.0);
+    float alpha = splatterTex(clamp(uv, 0.0, 1.0)).a * inBounds;
+
+    output.color = input.color.rgb;
+    output.amount = alpha * flow;
+    output.opacity = opacity;
+    return output;
+}

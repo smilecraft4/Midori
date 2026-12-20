@@ -44,6 +44,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     the `W` key, with coupled corner/tangent-handle editing (`Ctrl` for independent handles, `Alt` for axis lock), and
     integrated it directly into fisheye perspective-plane transforms (`XY`/`XZ`/`YZ`) so moving, scaling, and rotating
     bend pixels and the transform cage along the exact curved fisheye rails.
+  - Added multi-layer selection transform (`Ctrl+T` / `Ctrl`-drag): selecting multiple paint layers or folders
+    transforms, perspective-transforms, fisheye-warps, and Bezier-warps all selected paintable layers together in
+    lockstep as a single undoable step.
+  - Added a GPU Liquify tool (`ToolTarget::Liquify`, `liquify.cs.hlsl`) with Push, Bloat, Pinch, Twirl CW, and Twirl
+    CCW modes, Size/Strength/Hardness controls, pen-pressure modulation, selection-mask clipping, zero-blur resampling
+    from pre-stroke backups, and full multi-layer / folder support.
   - Added backward-compatible binary serialization for perspective rulers and custom ruler colors in canvas files,
     French/Japanese translations, and unit tests in `tests/test_ruler.cpp`.
 

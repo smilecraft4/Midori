@@ -1000,8 +1000,42 @@ void ToolWindow(Window window, ToolsState& tools) noexcept {
         if (ImGui::RadioButton(TextLabel(Text::TargetRuler), tool.target == ToolTarget::Ruler)) {
             tool.target = ToolTarget::Ruler;
         }
+        ImGui::SameLine();
+        if (ImGui::RadioButton(TextLabel(Text::TargetLiquify), tool.target == ToolTarget::Liquify)) {
+            tool.target = ToolTarget::Liquify;
+        }
         ImGui::Separator();
-        if (tool.target == ToolTarget::Ruler) {
+        if (tool.target == ToolTarget::Liquify) {
+            constexpr std::array<Text, std::to_underlying(LiquifyMode::Count_)> kLiquifyModeTexts = {
+                Text::LiquifyModePush,
+                Text::LiquifyModeBloat,
+                Text::LiquifyModePinch,
+                Text::LiquifyModeTwirlCw,
+                Text::LiquifyModeTwirlCcw,
+            };
+            if (ImGui::BeginCombo(TextLabel(Text::LiquifyModeLabel),
+                                  TextGet(kLiquifyModeTexts[std::to_underlying(tool.liquifyMode)]))) {
+                for (std::size_t i = 0; i < kLiquifyModeTexts.size(); ++i) {
+                    const auto mode = static_cast<LiquifyMode>(i);
+                    if (ImGui::Selectable(TextLabel(kLiquifyModeTexts[i]), tool.liquifyMode == mode)) {
+                        tool.liquifyMode = mode;
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::SliderFloat(TextLabel(Text::LiquifySize), &tool.liquifyRadius, kLiquifyRadiusMin, kLiquifyRadiusMax,
+                               "%.0f px", ImGuiSliderFlags_AlwaysClamp);
+            float strengthPct = tool.liquifyStrength * 100.0f;
+            if (ImGui::SliderFloat(TextLabel(Text::LiquifyStrength), &strengthPct, 5.0f, 100.0f, "%.0f%%",
+                                   ImGuiSliderFlags_AlwaysClamp)) {
+                tool.liquifyStrength = strengthPct * 0.01f;
+            }
+            float hardnessPct = tool.liquifyHardness * 100.0f;
+            if (ImGui::SliderFloat(TextLabel(Text::LiquifyHardness), &hardnessPct, 0.0f, 100.0f, "%.0f%%",
+                                   ImGuiSliderFlags_AlwaysClamp)) {
+                tool.liquifyHardness = hardnessPct * 0.01f;
+            }
+        } else if (tool.target == ToolTarget::Ruler) {
             constexpr std::array<Text, std::to_underlying(RulerKind::Count_)> kRulerKindTexts = {
                 Text::RulerKindLine,
                 Text::RulerKindSymmetryAxial,
@@ -1619,6 +1653,8 @@ void SlotKeysEdit(Window window, std::uint32_t slot) noexcept {
             return "\xEE\xA2\x98"; // Upload / Export
         case ToolTarget::Ruler:
             return "\xEE\xB5\x9E"; // Ruler (U+ED5E)
+        case ToolTarget::Liquify:
+            return "\xEE\x9F\x84"; // Liquify / Brush swirl
     }
     return "";
 }
@@ -1641,6 +1677,8 @@ void SlotKeysEdit(Window window, std::uint32_t slot) noexcept {
             return "Eyedropper";
         case ToolTarget::Ruler:
             return "Ruler";
+        case ToolTarget::Liquify:
+            return "Liquify";
     }
     return "";
 }

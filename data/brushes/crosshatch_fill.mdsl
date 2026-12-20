@@ -1,0 +1,41 @@
+// crosshatch_fill.mdsl - Hand-drawn ink crosshatching in canvas space (ideal for Lasso/Rect Paint & shading).
+
+param float size = 40 range(2, 512);
+param float spacing = 0.2 range(0.05, 1);
+param float lineSpacing = 10 range(3, 48);
+param float lineWidth = 0.22 range(0.05, 0.6);
+param float angleDeg = 35 range(0, 180);
+param float cross = 1 range(0, 1);
+param float wobble = 1.8 range(0, 8);
+param float opacity = 1 range(0, 1);
+
+float hatchLayer(vec2 pos, float deg, float sp, float lw, float wob) {
+    float r = deg * 0.01745329;
+    float c = cos(r);
+    float s = sin(r);
+    vec2 q = vec2(pos.x * c + pos.y * s, -pos.x * s + pos.y * c);
+    float n = (noise(pos * 0.05) - 0.5) * wob;
+    float f = abs(fract((q.y + n) / max(sp, 2.0)) - 0.5) * 2.0;
+    float aa = 1.5 / max(sp, 2.0);
+    return smoothstep(lw + aa, max(lw - aa, 0.0), f);
+}
+
+StampOutput stamp(StampInput input) {
+    StampOutput output;
+    output.radius = size;
+    output.spacing = max(1.0, spacing * size * 2.0);
+    return output;
+}
+
+PaintOutput paint(PaintInput input) {
+    PaintOutput output;
+    float h1 = hatchLayer(input.position, angleDeg, lineSpacing, lineWidth, wobble);
+    float h2 = hatchLayer(input.position, angleDeg + 90.0, lineSpacing, lineWidth, wobble) * cross;
+    float mask = clamp(max(h1, h2), 0.0, 1.0);
+    float tip = smoothstep(1.0, 0.85, length(input.local));
+
+    output.color = input.color.rgb;
+    output.amount = mask * tip;
+    output.opacity = opacity;
+    return output;
+}

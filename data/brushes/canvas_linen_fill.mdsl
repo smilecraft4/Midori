@@ -1,0 +1,32 @@
+// canvas_linen_fill.mdsl - Dual-PNG canvas_weave + paper_coldpress textured fill for Lasso Paint & Rectangle Paint.
+
+param float size = 64 range(4, 512);
+param float spacing = 0.25 range(0.05, 1);
+param float weaveTile = 160 range(32, 1024);
+param float paperTile = 320 range(32, 1024);
+param float weaveMix = 0.6 range(0, 1);
+param float contrast = 1.2 range(0.2, 3);
+param float opacity = 1 range(0, 1);
+param texture weaveTex = "canvas_weave.png";
+param texture paperTex = "paper_coldpress.png";
+
+StampOutput stamp(StampInput input) {
+    StampOutput output;
+    output.radius = size;
+    output.spacing = max(1.0, spacing * size * 2.0);
+    return output;
+}
+
+PaintOutput paint(PaintInput input) {
+    PaintOutput output;
+    float w = weaveTex(input.position / max(weaveTile, 8.0)).r;
+    float p = paperTex(input.position / max(paperTile, 8.0)).r;
+    float combined = mix(p, w, weaveMix);
+    float mask = clamp(pow(combined, contrast), 0.0, 1.0);
+    float tip = smoothstep(1.0, 0.8, length(input.local));
+
+    output.color = input.color.rgb;
+    output.amount = mask * tip;
+    output.opacity = opacity;
+    return output;
+}

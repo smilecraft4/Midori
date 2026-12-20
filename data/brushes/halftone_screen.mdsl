@@ -1,0 +1,38 @@
+// halftone_screen.mdsl - Classic comic/manga halftone dot screen (great for Lasso Paint & Rectangle Paint!).
+
+param float size = 48 range(2, 512);
+param float spacing = 0.2 range(0.05, 1);
+param float dotSpacing = 12 range(3, 64);
+param float screenAngle = 45 range(0, 90);
+param float dotFill = 0.55 range(0.05, 1);
+param float wear = 0.15 range(0, 0.5);
+param float opacity = 1 range(0, 1);
+
+StampOutput stamp(StampInput input) {
+    StampOutput output;
+    output.radius = size;
+    output.spacing = max(1.0, spacing * size * 2.0);
+    return output;
+}
+
+PaintOutput paint(PaintInput input) {
+    PaintOutput output;
+    float rad = screenAngle * 0.01745329;
+    float c = cos(rad);
+    float s = sin(rad);
+    vec2 rp = vec2(input.position.x * c + input.position.y * s,
+                   -input.position.x * s + input.position.y * c);
+    vec2 cell = fract(rp / max(dotSpacing, 2.0)) - vec2(0.5, 0.5);
+    float dist = length(cell) * 2.0;
+
+    float paperWear = (noise(input.position * 0.08) - 0.5) * wear;
+    float r = clamp(dotFill * input.pressure + paperWear, 0.0, 1.25);
+    float aa = 2.0 / max(dotSpacing, 2.0);
+    float dotMask = smoothstep(r + aa, r - aa, dist);
+    float tip = smoothstep(1.0, 0.85, length(input.local));
+
+    output.color = input.color.rgb;
+    output.amount = dotMask * tip;
+    output.opacity = opacity;
+    return output;
+}

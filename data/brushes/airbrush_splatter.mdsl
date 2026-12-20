@@ -1,0 +1,34 @@
+// airbrush_splatter.mdsl - Fine airbrush mist + velocity-spread micro-droplet splatter.
+
+param float size = 48 range(4, 384);
+param float spacing = 0.18 range(0.04, 0.8);
+param float spread = 0.85 range(0, 2);
+param float dropletScale = 0.18 range(0.04, 0.6);
+param float dropletThreshold = 0.28 range(0.05, 0.7);
+param float flow = 0.5 range(0, 1);
+param float opacity = 0.9 range(0, 1);
+
+StampOutput stamp(StampInput input) {
+    StampOutput output;
+    float speed = clamp(length(input.velocity) / 1500.0, 0.0, 1.0);
+    float r = size * (0.6 + 0.4 * input.pressure) * (1.0 + 0.5 * speed);
+    float ang = input.random * 6.283185;
+    float dist = hash(vec2(input.time * 17.3, input.random * 53.1)) * spread * r;
+    output.radius = r;
+    output.spacing = max(1.0, spacing * r * 2.0);
+    output.offset = vec2(cos(ang), sin(ang)) * dist;
+    return output;
+}
+
+PaintOutput paint(PaintInput input) {
+    PaintOutput output;
+    float env = smoothstep(1.0, 0.0, length(input.local));
+    float c = cells(input.position * dropletScale + vec2(input.random * 37.0, input.along * 0.03));
+    float drops = smoothstep(dropletThreshold, dropletThreshold * 0.45, c);
+    float mist = env * env * 0.25;
+
+    output.color = input.color.rgb;
+    output.amount = clamp((mist + drops * env) * flow * input.pressure, 0.0, 1.0);
+    output.opacity = opacity;
+    return output;
+}

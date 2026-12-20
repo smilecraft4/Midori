@@ -1,0 +1,36 @@
+// checker_grid_mask.mdsl - Geometric checkerboard / stripe mask generator in canvas space (ideal for selections & fills).
+
+param float size = 64 range(4, 512);
+param float spacing = 0.25 range(0.05, 1);
+param float cellSize = 32 range(4, 256);
+param float angleDeg = 0 range(0, 90);
+param float mode = 0 range(0, 1);
+param float opacity = 1 range(0, 1);
+
+StampOutput stamp(StampInput input) {
+    StampOutput output;
+    output.radius = size;
+    output.spacing = max(1.0, spacing * size * 2.0);
+    return output;
+}
+
+PaintOutput paint(PaintInput input) {
+    PaintOutput output;
+    float rad = angleDeg * 0.01745329;
+    float c = cos(rad);
+    float s = sin(rad);
+    vec2 rp = vec2(input.position.x * c + input.position.y * s,
+                   -input.position.x * s + input.position.y * c);
+    vec2 g = floor(rp / max(cellSize, 2.0));
+    float cx = step(0.5, fract(g.x * 0.5));
+    float cy = step(0.5, fract(g.y * 0.5));
+    float checker = abs(cx - cy);
+    float stripes = cx;
+    float pat = mix(checker, stripes, step(0.5, mode));
+    float tip = step(length(input.local), 1.0);
+
+    output.color = input.color.rgb;
+    output.amount = pat * tip;
+    output.opacity = opacity;
+    return output;
+}

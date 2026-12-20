@@ -198,6 +198,39 @@ std::vector<Layer> LayersSelected(const CanvasState& canvas) noexcept {
     return selected;
 }
 
+std::vector<Layer> LayersSelectedPaintable(const CanvasState& canvas) noexcept {
+    const std::vector<Layer> selected = LayersSelected(canvas);
+    std::vector<Layer> paintable;
+    const auto addUnique = [&](Layer layer) noexcept {
+        if (LayerPaintable(canvas, layer) && !std::ranges::contains(paintable, layer)) {
+            paintable.push_back(layer);
+        }
+    };
+    for (const Layer layer : selected) {
+        if (LayerPaintable(canvas, layer)) {
+            addUnique(layer);
+            continue;
+        }
+        if (!HasAnyFlag(canvas.layers[layer].flags, LayerFlags::Folder)
+            || HasAnyFlag(canvas.layers[layer].flags, LayerFlags::Hidden | LayerFlags::Locked)) {
+            continue;
+        }
+        for (const Layer candidate : canvas.layersOrder) {
+            if (!LayerPaintable(canvas, candidate)) {
+                continue;
+            }
+            for (Layer parent = canvas.layerParents[candidate]; parent != kLayerInvalid;
+                 parent = canvas.layerParents[parent]) {
+                if (parent == layer) {
+                    addUnique(candidate);
+                    break;
+                }
+            }
+        }
+    }
+    return paintable;
+}
+
 bool LayerOpsBlocked(const CanvasState& canvas) noexcept {
     return canvas.merge.result != kLayerInvalid || gAppState.stroke.canvas == canvas.id || canvas.history.pending != 0;
 }

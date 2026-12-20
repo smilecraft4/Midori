@@ -1,0 +1,36 @@
+// chromatic_ribbon.mdsl - Iridescent hue-cycling ribbon driven by stroke length and pressure.
+
+param float size = 22 range(1, 256);
+param float spacing = 0.06 range(0.01, 0.4);
+param float cycleLength = 600 range(50, 3000);
+param float chromaMix = 0.75 range(0, 1);
+param float hardness = 0.85 range(0, 1);
+param float flow = 0.85 range(0, 1);
+param float opacity = 1 range(0, 1);
+
+vec3 rainbow(float t) {
+    vec3 p = fract(vec3(t, t, t) + vec3(0.0, 0.3333, 0.6667));
+    vec3 k = clamp(abs(p * 6.0 - 3.0) - 1.0, 0.0, 1.0);
+    return k * k * (3.0 - 2.0 * k);
+}
+
+StampOutput stamp(StampInput input) {
+    StampOutput output;
+    float r = size * (0.3 + 0.7 * input.pressure);
+    output.radius = r;
+    output.spacing = max(0.35, spacing * r * 2.0);
+    return output;
+}
+
+PaintOutput paint(PaintInput input) {
+    PaintOutput output;
+    float edge = max((1.0 - hardness) * input.radius, 1.0);
+    float tip = smoothstep(0.0, 1.0, (1.0 - length(input.local)) * input.radius / edge);
+
+    float phase = input.along / cycleLength + input.pressure * 0.25;
+    vec3 irid = rainbow(phase);
+    output.color = mix(input.color.rgb, irid, chromaMix);
+    output.amount = tip * flow;
+    output.opacity = opacity * min(input.radius, 1.0);
+    return output;
+}

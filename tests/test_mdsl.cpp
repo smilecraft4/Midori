@@ -2,7 +2,11 @@
 
 #include "midori/embed/round_mdsl.h"
 #include "midori/mdsl.hpp"
+#include "midori/platform.hpp"
 #include "midori/tool.hpp"
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 
 namespace Midori {
 
@@ -41,6 +45,33 @@ void TestMdsl(TestContext& t) noexcept {
                                         "    return o;\n"
                                         "}\n");
     MIDORI_CHECK(t, textured.has_value());
+
+    // Every shipped .mdsl brush in brushes/ next to the executable (or data/brushes in repo) must translate cleanly.
+    std::filesystem::path brushesDir;
+    if (const auto exeDir = PlatformExecutableFolder(); exeDir && std::filesystem::exists(*exeDir / "brushes")) {
+        brushesDir = *exeDir / "brushes";
+    } else if (std::filesystem::exists("data/brushes")) {
+        brushesDir = "data/brushes";
+    }
+    if (!brushesDir.empty()) {
+        std::error_code ec;
+        std::size_t brushCount = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(brushesDir, ec)) {
+            if (entry.path().extension() != ".mdsl") {
+                continue;
+            }
+            ++brushCount;
+            std::ifstream in(entry.path(), std::ios::binary);
+            std::ostringstream ss;
+            ss << in.rdbuf();
+            const auto res = MdslTranslate(ss.str());
+            if (!MIDORI_CHECK(t, res.has_value())) {
+                std::println("       {} ({}:{}): {}", entry.path().filename().string(), res.error().line,
+                             res.error().column, res.error().message);
+            }
+        }
+        MIDORI_CHECK(t, brushCount >= 20);
+    }
 }
 
 } // namespace Midori

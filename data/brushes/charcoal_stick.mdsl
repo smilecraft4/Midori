@@ -1,0 +1,37 @@
+// charcoal_stick.mdsl - Heavy toothy charcoal with crumble edges, scatter jitter, and cellular tooth.
+
+param float size = 24 range(2, 256);
+param float spacing = 0.12 range(0.03, 0.6);
+param float jitter = 0.25 range(0, 1);
+param float grainScale = 0.09 range(0.02, 0.4);
+param float crumble = 0.65 range(0, 1);
+param float flow = 0.7 range(0, 1);
+param float opacity = 0.95 range(0, 1);
+
+StampOutput stamp(StampInput input) {
+    StampOutput output;
+    float lean = clamp(length(input.tilt), 0.0, 1.0);
+    float r = size * mix(0.7, 1.8, lean) * (0.4 + 0.6 * input.pressure);
+    float ang = input.random * 6.283185;
+    float rad = hash(vec2(input.along, input.random * 91.7)) * jitter * r;
+    output.radius = r;
+    output.spacing = max(0.5, spacing * r * 2.0);
+    output.offset = vec2(cos(ang), sin(ang)) * rad;
+    return output;
+}
+
+PaintOutput paint(PaintInput input) {
+    PaintOutput output;
+    float warp = (fbm(input.position * grainScale * 0.7) - 0.5) * crumble;
+    float d = length(input.local) + warp;
+    float tip = smoothstep(1.0, 0.15, d);
+
+    float paper = fbm(input.position * grainScale * 1.8);
+    float pores = cells(input.position * grainScale * 2.5);
+    float tooth = smoothstep(0.25, 0.8, paper * 0.65 + (1.0 - clamp(pores, 0.0, 1.0)) * 0.35);
+
+    output.color = input.color.rgb;
+    output.amount = tip * tooth * flow * (0.35 + 0.65 * input.pressure);
+    output.opacity = opacity;
+    return output;
+}

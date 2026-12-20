@@ -1,0 +1,29 @@
+// stipple_grain.mdsl - Organic cellular stippling & film-grain fill (works great in Brush, Lasso, and Rect Paint).
+
+param float size = 48 range(2, 512);
+param float spacing = 0.2 range(0.05, 1);
+param float scale = 0.28 range(0.04, 1);
+param float density = 0.35 range(0.05, 0.85);
+param float crispness = 0.75 range(0.1, 1);
+param float flow = 0.85 range(0, 1);
+param float opacity = 1 range(0, 1);
+
+StampOutput stamp(StampInput input) {
+    StampOutput output;
+    output.radius = size;
+    output.spacing = max(1.0, spacing * size * 2.0);
+    return output;
+}
+
+PaintOutput paint(PaintInput input) {
+    PaintOutput output;
+    float c = cells(input.position * scale);
+    float edge = mix(0.25, 0.02, crispness);
+    float dots = smoothstep(density + edge, max(density - edge, 0.0), c);
+    float tip = smoothstep(1.0, 0.2, length(input.local));
+
+    output.color = input.color.rgb;
+    output.amount = dots * tip * flow * input.pressure;
+    output.opacity = opacity;
+    return output;
+}

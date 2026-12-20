@@ -35,6 +35,8 @@ void LayerCompositesDirty(CanvasState& canvas, Layer folder) noexcept;
 void LayerCompositesTouch(CanvasState& canvas, TileKey key) noexcept;
 // The layers ops act on together: the selected ones still in the order, top first, else the active one, else none.
 [[nodiscard]] std::vector<Layer> LayersSelected(const CanvasState& canvas) noexcept;
+// All paintable layers covered by LayersSelected(canvas), recursively expanding any selected visible/unlocked folders.
+[[nodiscard]] std::vector<Layer> LayersSelectedPaintable(const CanvasState& canvas) noexcept;
 // Layer ops wait for the canvas's merge, its stroke and its pending undo or redo steps.
 [[nodiscard]] bool LayerOpsBlocked(const CanvasState& canvas) noexcept;
 // In the order, and neither it nor any folder around it is hidden or transparent.

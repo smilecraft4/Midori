@@ -93,7 +93,21 @@ enum struct ToolTarget : std::uint8_t {
     Color,      // the current color slot, from the color shown under the pointer: no brush, no shape
     ExportZone, // rectangular regions on the canvas exported to PNG files
     Ruler,      // purple guide lines on the canvas that snap painting strokes
+    Liquify,    // interactive GPU brush-warp (Push, Bloat, Pinch, Twirl) across selected layers
 };
+
+enum struct LiquifyMode : std::uint8_t {
+    Push,
+    Bloat,
+    Pinch,
+    TwirlCw,
+    TwirlCcw,
+    Count_,
+};
+
+constexpr float kLiquifyRadiusMin = 8.0f;
+constexpr float kLiquifyRadiusMax = 512.0f;
+constexpr float kLiquifyRadiusDefault = 64.0f;
 
 // How a new selection, or tagged area, combines with the one before it.
 enum struct SelectionOp : std::uint8_t {
@@ -163,6 +177,10 @@ struct ToolState {
     float perspectiveYaw{static_cast<float>(kPerspectiveYawDefault)};
     float perspectiveFisheye{};
     float perspectiveGridDensity{static_cast<float>(kPerspectiveGridDensityDefault)};
+    LiquifyMode liquifyMode{LiquifyMode::Push};
+    float liquifyRadius{kLiquifyRadiusDefault};
+    float liquifyStrength{0.65f};
+    float liquifyHardness{0.35f};
 };
 
 // A button for one tool, a drawer for more: pressing its key again while it is the active slot picks its next tool.

@@ -1,0 +1,28 @@
+// torn_paper_mask.mdsl - Organic deckled / torn-paper edge brush for painterly masks and selections.
+
+param float size = 48 range(4, 512);
+param float spacing = 0.12 range(0.02, 0.5);
+param float tearScale = 0.045 range(0.005, 0.2);
+param float tearDepth = 0.42 range(0, 0.9);
+param float sharpness = 0.85 range(0.1, 1);
+param float opacity = 1 range(0, 1);
+
+StampOutput stamp(StampInput input) {
+    StampOutput output;
+    output.radius = size;
+    output.spacing = max(0.5, spacing * size * 2.0);
+    return output;
+}
+
+PaintOutput paint(PaintInput input) {
+    PaintOutput output;
+    float edgeNoise = (fbm(input.position * tearScale) - 0.5) * 2.0 * tearDepth;
+    float d = length(input.local) + edgeNoise;
+    float feather = mix(0.35, 0.02, sharpness);
+    float mask = smoothstep(0.85 + feather, 0.85 - feather, d);
+
+    output.color = input.color.rgb;
+    output.amount = mask;
+    output.opacity = opacity;
+    return output;
+}

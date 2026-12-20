@@ -36,8 +36,15 @@ constexpr std::array<std::string_view, std::to_underlying(BlendMode::Count_)> kB
     "normal", "multiply", "add", "screen", "normalOkLab", "erase", "min", "max",
 };
 constexpr std::array<std::string_view, 3> kToolShapeNames = {"path", "box", "lasso"};
-constexpr std::array<std::string_view, 6> kToolTargetNames = {"layer", "selection",  "tags",
-                                                              "color", "exportZone", "ruler"};
+constexpr std::array<std::string_view, 7> kToolTargetNames = {"layer", "selection",  "tags",   "color",
+                                                              "exportZone", "ruler", "liquify"};
+constexpr std::array<std::string_view, std::to_underlying(LiquifyMode::Count_)> kLiquifyModeNames = {
+    "push",
+    "bloat",
+    "pinch",
+    "twirlCw",
+    "twirlCcw",
+};
 constexpr std::array<std::string_view, std::to_underlying(RulerKind::Count_)> kRulerKindNames = {
     "line",
     "symmetryAxial",
@@ -473,6 +480,12 @@ ToolState ReadTool(const Json& json, ToolsState& tools) noexcept {
     }
     Read(json, "radialCount", tool.radialCount);
     tool.radialCount = std::clamp(tool.radialCount, kRadialSymmetryMin, kRadialSymmetryMax);
+    if (const int lqMode = ReadName(json, "liquifyMode", kLiquifyModeNames); lqMode >= 0) {
+        tool.liquifyMode = static_cast<LiquifyMode>(lqMode);
+    }
+    Read(json, "liquifyRadius", tool.liquifyRadius, kLiquifyRadiusMin, kLiquifyRadiusMax);
+    Read(json, "liquifyStrength", tool.liquifyStrength, 0.05f, 1.0f);
+    Read(json, "liquifyHardness", tool.liquifyHardness, 0.0f, 1.0f);
     if (const int perspMode = ReadName(json, "perspectiveMode", kPerspectiveModeNames); perspMode >= 0) {
         tool.perspectiveMode = static_cast<PerspectiveMode>(perspMode);
     }
@@ -507,6 +520,10 @@ Json ToolJson(const ToolState& tool, const ToolsState& tools) noexcept {
         {"target", kToolTargetNames[std::to_underlying(tool.target)]},
         {"rulerKind", kRulerKindNames[std::to_underlying(tool.rulerKind)]},
         {"radialCount", tool.radialCount},
+        {"liquifyMode", kLiquifyModeNames[std::to_underlying(tool.liquifyMode)]},
+        {"liquifyRadius", tool.liquifyRadius},
+        {"liquifyStrength", tool.liquifyStrength},
+        {"liquifyHardness", tool.liquifyHardness},
         {"perspectiveMode", kPerspectiveModeNames[std::to_underlying(tool.perspectiveMode)]},
         {"perspectiveFov", tool.perspectiveFov},
         {"perspectiveHorizon", tool.perspectiveHorizon},
@@ -578,6 +595,7 @@ void ToolsDefault(ToolsState& tools, const Json& preferences) noexcept {
         ToolMake(14, "Perspective Ruler", ToolTarget::Ruler, ToolShape::Path, BlendMode::Normal, tools);
     perspRuler.rulerKind = RulerKind::Perspective;
     tools.library.push_back(perspRuler);
+    tools.library.push_back(ToolMake(15, "Liquify", ToolTarget::Liquify, ToolShape::Path, BlendMode::Normal, tools));
     tools.slots = {
         ToolbarSlot{.tools = {1, 2}, .id = 1, .last = 1},
         ToolbarSlot{.tools = {3, 4}, .id = 2, .last = 3},
@@ -586,6 +604,7 @@ void ToolsDefault(ToolsState& tools, const Json& preferences) noexcept {
         ToolbarSlot{.tools = {9}, .id = 5, .last = 9},
         ToolbarSlot{.tools = {10}, .id = 6, .last = 10},
         ToolbarSlot{.tools = {11, 12, 13, 14}, .id = 7, .last = 11},
+        ToolbarSlot{.tools = {15}, .id = 8, .last = 15},
     };
     tools.current = 1;
     tools.slot = 1;
