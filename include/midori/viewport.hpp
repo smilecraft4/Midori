@@ -5,6 +5,12 @@ namespace Midori {
 // The range the zoom limits of the settings take.
 constexpr float kViewportZoomMin = 1.0f / 64.0f;
 constexpr float kViewportZoomMax = 64.0f;
+// Target canvas DPI and calibrated physical monitor PPI ranges.
+constexpr float kCanvasDpiDefault = 300.0f;
+constexpr float kCanvasDpiMin = 36.0f;
+constexpr float kCanvasDpiMax = 1200.0f;
+constexpr float kDisplayPpiMin = 48.0f;
+constexpr float kDisplayPpiMax = 600.0f;
 // |pos| stays within it: half the tile key's range, so a brush near the limit never reaches a tile it cannot address.
 constexpr double kViewportPosMax = 2147483648.0;
 

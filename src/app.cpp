@@ -349,7 +349,9 @@ void LayersPropertiesEdit(CanvasState& canvas, std::span<const Layer> layers,
             return {};
         }
     }
-    const float zoom = std::clamp(gAppState.zoomDefault, gAppState.zoomMin, gAppState.zoomMax);
+    const auto windowState = WindowGetState(window);
+    const float dpiScale = windowState ? windowState->dpiScale : 1.0f;
+    const float zoom = AppZoomDefault(dpiScale);
     if (ViewTabAdd(window, gAppState.layouts[window].focused, canvas, Viewport{.zoomX = zoom, .zoomY = zoom})
         == kCanvasViewInvalid) {
         if (!CanvasShownElsewhere(canvas, kCanvasViewInvalid)) {
@@ -941,7 +943,7 @@ void ViewReset(Window window) noexcept {
     if (app.navigate.mode == NavigateMode::None) {
         NavigationPush(view, app.canvasViews[view].viewport);
     }
-    const float zoom = std::clamp(app.zoomDefault, app.zoomMin, app.zoomMax);
+    const float zoom = AppZoomDefault(dpiScale);
     app.canvasViews[view].viewport =
         ViewportSnap(ViewportResetZoomRotation(app.canvasViews[view].viewport, zoom), dpiScale);
     if (app.navigate.mode != NavigateMode::None) {
@@ -3373,7 +3375,7 @@ struct ExportRegion {
 
 // ExportUpdate then writes `path` over the next updates, with `background` under it (alpha 0 leaves it transparent).
 void ExportStart(Window window, const CanvasState& canvas, const ExportRegion& region, std::filesystem::path path,
-                 Color::Srgb background) noexcept {
+                 Color::Srgb background, float ppi = 0.0f) noexcept {
     const auto tileOf = [](std::int64_t pos) {
         return static_cast<TileAxis>(pos >= 0 ? pos / kTileSize : ((pos + 1) / kTileSize) - 1);
     };
@@ -3392,6 +3394,7 @@ void ExportStart(Window window, const CanvasState& canvas, const ExportRegion& r
         .window = window,
         .masked = region.masked,
         .crop = region.crop,
+        .ppi = ppi,
     };
     for (TileAxis y = tileOf(region.minY); y <= tileOf(region.maxY - 1); ++y) {
         for (TileAxis x = tileOf(region.minX); x <= tileOf(region.maxX - 1); ++x) {
@@ -3415,7 +3418,8 @@ void ExportQueuePump() noexcept {
             .masked = next.masked,
             .crop = next.crop,
         };
-        ExportStart(next.window, gAppState.canvases[next.canvas], region, std::move(next.path), next.background);
+        ExportStart(next.window, gAppState.canvases[next.canvas], region, std::move(next.path), next.background,
+                    next.ppi);
         break;
     }
 }
@@ -3549,16 +3553,17 @@ void AppExportZoneExport(Window window, std::uint32_t zoneId) noexcept {
         }
     }
     const CanvasState& current = gAppState.canvases[canvasId];
+    const ExportZoneBounds bounds = ExportZoneExportBounds(*zone);
     const ExportRegion region{
-        .minX = zone->x,
-        .minY = zone->y,
-        .maxX = zone->x + static_cast<std::int64_t>(zone->width),
-        .maxY = zone->y + static_cast<std::int64_t>(zone->height),
+        .minX = bounds.x,
+        .minY = bounds.y,
+        .maxX = bounds.x + static_cast<std::int64_t>(bounds.width),
+        .maxY = bounds.y + static_cast<std::int64_t>(bounds.height),
         .masked = false,
         .crop = false,
     };
     ExportStart(window, current, region, ExportZoneResolvePath(zone->path, current.path),
-                zone->background ? current.backgroundColor : Color::Srgb{});
+                zone->background ? current.backgroundColor : Color::Srgb{}, zone->ppi);
 }
 
 void AppExportZoneExportSelected(Window window) noexcept {
@@ -3571,17 +3576,19 @@ void AppExportZoneExportSelected(Window window) noexcept {
         if (!zone.selected) {
             continue;
         }
+        const ExportZoneBounds bounds = ExportZoneExportBounds(zone);
         gAppState.exportQueue.push_back(ExportJob{
             .path = ExportZoneResolvePath(zone.path, canvas.path),
-            .x = zone.x,
-            .y = zone.y,
-            .width = zone.width,
-            .height = zone.height,
+            .x = bounds.x,
+            .y = bounds.y,
+            .width = bounds.width,
+            .height = bounds.height,
             .background = zone.background ? canvas.backgroundColor : Color::Srgb{},
             .canvas = canvas.id,
             .window = window,
             .masked = false,
             .crop = false,
+            .ppi = zone.ppi,
         });
     }
     ExportQueuePump();
@@ -3722,6 +3729,7 @@ void ExportFinish() noexcept {
             PixelOver(image.pixels.data() + i, under);
         }
     }
+    image.ppi = job.ppi;
     const Window window = WindowGetState(job.window) ? job.window : kWindowInvalid;
     const std::filesystem::path path = job.path;
     job = {};
@@ -6030,9 +6038,20 @@ void AppRulerToggleEnabled(Window window, std::uint32_t rulerId) noexcept {
             const ExportZoneHit hit = ExportZoneHitTest(canvas.exportZones, point->x, point->y, reach);
             const bool ctrl = HasAnyFlag(gAppState.keyMods, KeyMod::Ctrl);
             if (hit.mode == ExportZoneDragMode::Resize) {
-                const ExportZone* zone = ExportZoneFind(canvas.exportZones, hit.id);
+                ExportZone* zone = ExportZoneFind(canvas.exportZones, hit.id);
                 if (!zone) {
                     return false;
+                }
+                if (!zone->selected) {
+                    if (!ctrl) {
+                        for (ExportZone& other : canvas.exportZones) {
+                            other.selected = other.id == hit.id;
+                        }
+                    } else {
+                        zone->selected = true;
+                    }
+                    // Require an export zone to be selected before resizing it (prevents accidental stylus drift).
+                    return true;
                 }
                 drag = ExportZoneDragState{
                     .moved = {},
@@ -6056,15 +6075,18 @@ void AppRulerToggleEnabled(Window window, std::uint32_t rulerId) noexcept {
                 if (!zone) {
                     return false;
                 }
+                const bool wasSelected = zone->selected;
                 if (ctrl) {
                     zone->selected = !zone->selected;
-                    if (!zone->selected) {
+                    if (!wasSelected || !zone->selected) {
                         return true;
                     }
-                } else if (!zone->selected) {
+                } else if (!wasSelected) {
                     for (ExportZone& other : canvas.exportZones) {
                         other.selected = other.id == hit.id;
                     }
+                    // Require an export zone to be selected before moving it (prevents accidental stylus drift).
+                    return true;
                 }
                 drag = ExportZoneDragState{
                     .moved = {},
@@ -7164,8 +7186,11 @@ Result<void> AppInit(AppInitInfo initInfo) noexcept {
         gAppState.vsync = preferences->vsync;
         gAppState.maxFps = preferences->maxFps;
         gAppState.zoomDefault = preferences->zoomDefault;
+        gAppState.zoomDefaultTargetDpi = preferences->zoomDefaultTargetDpi;
         gAppState.zoomMin = preferences->zoomMin;
         gAppState.zoomMax = preferences->zoomMax;
+        gAppState.canvasDpi = preferences->canvasDpi;
+        gAppState.displayPpi = preferences->displayPpi;
         gAppState.recentFiles = preferences->recentFiles;
         gAppState.openFiles = preferences->openFiles;
         gAppState.reopenFiles = preferences->reopenFiles;
@@ -7587,8 +7612,11 @@ void AppTerminate() noexcept {
         .historyDiskBudgetMb = gAppState.historyDiskBudgetMb,
         .tileTransferSlots = gAppState.tileTransferSlots,
         .zoomDefault = gAppState.zoomDefault,
+        .zoomDefaultTargetDpi = gAppState.zoomDefaultTargetDpi,
         .zoomMin = gAppState.zoomMin,
         .zoomMax = gAppState.zoomMax,
+        .canvasDpi = gAppState.canvasDpi,
+        .displayPpi = gAppState.displayPpi,
         .recentFiles = gAppState.recentFiles,
         .openFiles = gAppState.openFiles,
         .language = gAppState.language,
@@ -8366,6 +8394,18 @@ Text ActionBlocked(Window window, ActionId action, std::uint32_t arg) noexcept {
         default:
             return Text::Count_;
     }
+}
+
+float AppZoomDefault(float dpiScale) noexcept {
+    float zoom = gAppState.zoomDefault;
+    if (gAppState.zoomDefaultTargetDpi) {
+        const float ppi = gAppState.displayPpi > 0.0f
+                              ? std::clamp(gAppState.displayPpi, kDisplayPpiMin, kDisplayPpiMax)
+                              : std::clamp(96.0f * dpiScale, kDisplayPpiMin, kDisplayPpiMax);
+        const float canvasDpi = std::clamp(gAppState.canvasDpi, kCanvasDpiMin, kCanvasDpiMax);
+        zoom = ppi / (canvasDpi * std::max(0.1f, dpiScale));
+    }
+    return std::clamp(zoom, gAppState.zoomMin, gAppState.zoomMax);
 }
 
 float AppZoomSupported(Window window) noexcept {

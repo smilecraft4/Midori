@@ -30,8 +30,11 @@ struct Preferences {
     std::uint32_t historyDiskBudgetMb{kHistoryDiskBudgetDefaultMb}; // within [kHistoryDiskBudgetMinMb, kHistoryDiskBudgetMaxMb]
     TileTransferSlot tileTransferSlots{kTileTransferSlotsDefault}; // within [kTileTransferSlotsMin, kTileTransferSlotsMax]
     float zoomDefault{1.0f};                        // within [kViewportZoomMin, kViewportZoomMax]
+    bool zoomDefaultTargetDpi{false};               // reset/default zoom uses target canvas DPI instead of pixel zoom
     float zoomMin{kViewportZoomMin};                // within [kViewportZoomMin, kViewportZoomMax], zoomMin <= zoomMax
     float zoomMax{kViewportZoomMax};
+    float canvasDpi{kCanvasDpiDefault};             // within [kCanvasDpiMin, kCanvasDpiMax]
+    float displayPpi{0.0f};                         // calibrated physical monitor PPI; 0 = auto (96 * dpiScale)
     std::vector<std::filesystem::path> recentFiles; // the most recent first, up to kRecentFilesMax
     std::vector<OpenFile> openFiles;                // tabs at the last exit, up to kCanvasViewMax in kWindowMax windows
     std::string language;                           // a code of kLanguages, empty for the system's
@@ -58,5 +61,9 @@ struct Preferences {
 ToolsState ToolsLoad(const MdslBrush& builtIn) noexcept;
 // Each written aside then renamed over its file.
 Result<void> ToolsSave(const ToolsState& tools) noexcept;
+
+// export_presets.json beside preferences.json: user-defined export zone presets.
+[[nodiscard]] std::vector<ExportZonePreset> ExportZonePresetsLoad() noexcept;
+[[nodiscard]] Result<void> ExportZonePresetsSave(std::span<const ExportZonePreset> presets) noexcept;
 
 } // namespace Midori

@@ -247,6 +247,7 @@ struct ExportState {
     Window window{kWindowInvalid}; // the one it was asked from, which shows its errors
     bool masked;                   // times the selection's coverage; else cropped to what is drawn when `crop`
     bool crop{true};               // false keeps the exact width x height bounds (selection and export zones)
+    float ppi{0.0f};               // when > 0, embedded as PNG pHYs resolution metadata
 };
 
 // One queued PNG export, started once `AppState::exporting` finishes (for batch-exporting selected export zones).
@@ -261,6 +262,7 @@ struct ExportJob {
     Window window{kWindowInvalid};
     bool masked{};
     bool crop{true};
+    float ppi{0.0f};
 };
 
 // An interactive create, move or resize of export zones on `view`.
@@ -418,8 +420,11 @@ struct AppState {
     bool vsync{true};                                  // preference: Present(1, 0) vs uncapped Present(0, ALLOW_TEARING)
     std::uint32_t maxFps{0};                           // preference: render FPS cap (0 = unlimited, 30..360)
     float zoomDefault{1.0f};                           // the zoom a new or reset view takes
+    bool zoomDefaultTargetDpi{false};                  // reset/default zoom uses target canvas DPI instead of pixel zoom
     float zoomMin{kViewportZoomMin};                   // the settings' limits of every view
     float zoomMax{kViewportZoomMax};
+    float canvasDpi{kCanvasDpiDefault};                // target canvas DPI for physical scale and grid density
+    float displayPpi{0.0f};                            // calibrated physical monitor PPI; 0 = auto (96 * dpiScale)
     // Shared by every window. Bumped at the start of a frame, right before the views report their visible
     // tile grid positions, so a tile with an older `visibleFrame` is shown nowhere.
     double pointerTime; // the last pointer event's
@@ -549,6 +554,10 @@ void AppRulerRedo(Window window) noexcept;
 
 // Borderless over the window's monitor, or back to how it was.
 [[nodiscard]] Result<void> AppToggleFullscreen(Window window) noexcept;
+
+// The default/reset zoom for a window with `dpiScale`: either `zoomDefault` (pixel mode) or 1:1 physical size at
+// `canvasDpi` (target DPI mode), clamped to [zoomMin, zoomMax].
+[[nodiscard]] float AppZoomDefault(float dpiScale) noexcept;
 
 // The lowest zoom whose tiles the tile atlas holds at the window's size. Lower is allowed, but shows only part of them.
 [[nodiscard]] float AppZoomSupported(Window window) noexcept;

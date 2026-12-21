@@ -1576,7 +1576,8 @@ namespace {
 
 // Straight BGRA as PNG into movable memory, which the caller or the clipboard then owns; `size` is the PNG's, the
 // memory may be larger. Null when WIC fails. COM must be initialized.
-[[nodiscard]] HGLOBAL PngEncode(std::span<std::byte> bgra, UINT width, UINT height, std::size_t& size) noexcept {
+[[nodiscard]] HGLOBAL PngEncode(std::span<std::byte> bgra, UINT width, UINT height, std::size_t& size,
+                                double ppi = 0.0) noexcept {
     ComRef<IWICImagingFactory> factory;
     ComRef<IStream> stream;
     ComRef<IWICBitmapEncoder> encoder;
@@ -1588,7 +1589,9 @@ namespace {
         || FAILED(factory.ptr->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder.ptr))
         || FAILED(encoder.ptr->Initialize(stream.ptr, WICBitmapEncoderNoCache))
         || FAILED(encoder.ptr->CreateNewFrame(&frame.ptr, nullptr)) || FAILED(frame.ptr->Initialize(nullptr))
-        || FAILED(frame.ptr->SetSize(width, height)) || FAILED(frame.ptr->SetPixelFormat(&format))
+        || FAILED(frame.ptr->SetSize(width, height))
+        || (ppi > 0.0 && FAILED(frame.ptr->SetResolution(ppi, ppi)))
+        || FAILED(frame.ptr->SetPixelFormat(&format))
         || format != GUID_WICPixelFormat32bppBGRA
         || FAILED(frame.ptr->WritePixels(height, width * 4, static_cast<UINT>(bgra.size()),
                                          reinterpret_cast<BYTE*>(bgra.data())))
@@ -1706,7 +1709,7 @@ Result<void> PlatformImageWrite(const std::filesystem::path& path, const Platfor
     std::vector<std::byte> bgra = BgraStraight(image);
     const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     std::size_t size = 0;
-    HGLOBAL png = PngEncode(bgra, image.width, image.height, size);
+    HGLOBAL png = PngEncode(bgra, image.width, image.height, size, static_cast<double>(image.ppi));
     if (SUCCEEDED(init)) {
         CoUninitialize();
     }

@@ -91,6 +91,54 @@ void TestExportZone(TestContext& t) noexcept {
     MIDORI_CHECK(t, !ExportZoneFromPoints(10.1, 20.2, 10.2, 20.3, x, y, w, h));
     MIDORI_CHECK(t, ExportZoneFromPoints(200.0, 300.0, 50.0, 100.0, x, y, w, h));
     MIDORI_CHECK(t, x == 50 && y == 100 && w == 150 && h == 200);
+
+    // Unit conversions (mm <-> px at 600 PPI and 300 PPI).
+    const double b5WidthPx600 = ExportZoneUnitToPx(182.0, ExportZoneUnit::Mm, 600.0f);
+    MIDORI_CHECK(t, std::llround(b5WidthPx600) == 4299);
+    const double b5WidthMmBack = ExportZonePxToUnit(b5WidthPx600, ExportZoneUnit::Mm, 600.0f);
+    MIDORI_CHECK(t, std::abs(b5WidthMmBack - 182.0) < 1e-4);
+    MIDORI_CHECK(t, std::abs(ExportZoneUnitToPx(1.0, ExportZoneUnit::In, 300.0f) - 300.0) < 1e-4);
+
+    // Built-in manga preset application, bleed export bounds, and preset capture round-trip.
+    const auto& builtIns = ExportZoneBuiltInPresets();
+    MIDORI_CHECK(t, !builtIns.empty());
+    ExportZone mangaZone{.x = 100, .y = 200, .id = 1};
+    ExportZoneApplyPreset(mangaZone, builtIns[1]); // B5 Manga / Doujinshi (600 PPI)
+    MIDORI_CHECK(t, mangaZone.unit == ExportZoneUnit::Mm);
+    MIDORI_CHECK(t, mangaZone.ppi == 600.0f);
+    MIDORI_CHECK(t, mangaZone.width == 4299 && mangaZone.height == 6071);
+    MIDORI_CHECK(t, !mangaZone.bleed.Empty());
+    MIDORI_CHECK(t, mangaZone.guides.size() == 1);
+
+    const ExportZoneBounds withBleed = ExportZoneExportBounds(mangaZone);
+    MIDORI_CHECK(t, withBleed.x < mangaZone.x && withBleed.y < mangaZone.y);
+    MIDORI_CHECK(t, withBleed.width > mangaZone.width && withBleed.height > mangaZone.height);
+    mangaZone.includeBleedInExport = false;
+    const ExportZoneBounds trimOnly = ExportZoneExportBounds(mangaZone);
+    MIDORI_CHECK(t, trimOnly.x == mangaZone.x && trimOnly.y == mangaZone.y && trimOnly.width == mangaZone.width
+                        && trimOnly.height == mangaZone.height);
+
+    // Locked aspect ratio on ExportZone applies even when Shift (`keepRatio`) is false.
+    ExportZone lockedBase{.x = 0, .y = 0, .width = 400, .height = 200, .id = 1, .lockAspectRatio = true};
+    const ExportZone lockedResized = ExportZoneResize(lockedBase, 1, 0, 800.0, 100.0, false);
+    MIDORI_CHECK(t, lockedResized.width == 800 && lockedResized.height == 400);
+
+    // V2 serialization round-trip with bleed, guides, unit, PPI and flags.
+    mangaZone.includeBleedInExport = true;
+    mangaZone.lockAspectRatio = true;
+    const std::vector<ExportZone> v2List = {mangaZone};
+    const std::vector<std::byte> v2Bytes = ExportZonesSerialize(v2List);
+    std::vector<ExportZone> v2Decoded;
+    MIDORI_CHECK(t, ExportZonesDeserialize(v2Bytes, v2Decoded));
+    MIDORI_CHECK(t, v2Decoded.size() == 1);
+    if (v2Decoded.size() == 1) {
+        MIDORI_CHECK(t, v2Decoded[0].unit == ExportZoneUnit::Mm);
+        MIDORI_CHECK(t, v2Decoded[0].ppi == 600.0f);
+        MIDORI_CHECK(t, v2Decoded[0].lockAspectRatio && v2Decoded[0].includeBleedInExport);
+        MIDORI_CHECK(t, !v2Decoded[0].bleed.Empty());
+        MIDORI_CHECK(t, v2Decoded[0].guides.size() == 1);
+        MIDORI_CHECK(t, v2Decoded[0].guides[0].name == mangaZone.guides[0].name);
+    }
 }
 
 } // namespace Midori

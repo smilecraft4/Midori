@@ -688,10 +688,16 @@ Result<Preferences> PreferencesLoad() noexcept {
     Read(root, "maxFps", maxFps, 0, 360);
     preferences.maxFps = static_cast<std::uint32_t>(maxFps);
     Read(root, "zoomDefault", preferences.zoomDefault, kViewportZoomMin, kViewportZoomMax);
+    Read(root, "zoomDefaultTargetDpi", preferences.zoomDefaultTargetDpi);
     Read(root, "zoomMin", preferences.zoomMin, kViewportZoomMin, kViewportZoomMax);
     Read(root, "zoomMax", preferences.zoomMax, kViewportZoomMin, kViewportZoomMax);
     preferences.zoomMax = std::max(preferences.zoomMax, preferences.zoomMin);
     preferences.zoomDefault = std::clamp(preferences.zoomDefault, preferences.zoomMin, preferences.zoomMax);
+    Read(root, "canvasDpi", preferences.canvasDpi, kCanvasDpiMin, kCanvasDpiMax);
+    Read(root, "displayPpi", preferences.displayPpi, 0.0f, kDisplayPpiMax);
+    if (preferences.displayPpi > 0.0f) {
+        preferences.displayPpi = std::clamp(preferences.displayPpi, kDisplayPpiMin, kDisplayPpiMax);
+    }
     // Version 1 kept the color with the paint tool, then a single color stood for the first slot.
     if (const auto paint = root.find("paint"); paint != root.end() && paint->is_object()) {
         Read(*paint, "color", preferences.colors[0]);
@@ -715,6 +721,15 @@ Result<Preferences> PreferencesLoad() noexcept {
         Read(*ui, "hidden", preferences.ui.hidden);
         Read(*ui, "tagZoneShown", preferences.ui.tagZoneShown);
         Read(*ui, "exportZoneFramesShown", preferences.ui.exportZoneFramesShown);
+        Read(*ui, "exportZoneGuidesShown", preferences.ui.exportZoneGuidesShown);
+        Read(*ui, "moveGridEnabled", preferences.ui.moveGridEnabled);
+        if (const auto d = ui->find("moveGridDensity"); d != ui->end() && d->is_number()) {
+            preferences.ui.moveGridDensity = std::clamp(d->get<float>(), 0.25f, 4.0f);
+        }
+        if (const auto o = ui->find("moveGridOpacity"); o != ui->end() && o->is_number()) {
+            preferences.ui.moveGridOpacity = std::clamp(o->get<float>(), 0.05f, 0.8f);
+        }
+        Read(*ui, "moveGridShowScale", preferences.ui.moveGridShowScale);
         if (const auto settings = ui->find("imguiSettings"); settings != ui->end() && settings->is_string()) {
             preferences.ui.imguiSettings = settings->get_ref<const std::string&>();
         }
@@ -811,8 +826,11 @@ Result<void> PreferencesSave(const Preferences& preferences) noexcept {
         {"vsync", preferences.vsync},
         {"maxFps", preferences.maxFps},
         {"zoomDefault", preferences.zoomDefault},
+        {"zoomDefaultTargetDpi", preferences.zoomDefaultTargetDpi},
         {"zoomMin", preferences.zoomMin},
         {"zoomMax", preferences.zoomMax},
+        {"canvasDpi", preferences.canvasDpi},
+        {"displayPpi", preferences.displayPpi},
         {"colors", ColorsJson(preferences.colors)},
         {"colorSlot", preferences.colorSlot},
         {"recentColors", ColorsJson(preferences.recentColors)},
@@ -831,6 +849,11 @@ Result<void> PreferencesSave(const Preferences& preferences) noexcept {
              {"hidden", preferences.ui.hidden},
              {"tagZoneShown", preferences.ui.tagZoneShown},
              {"exportZoneFramesShown", preferences.ui.exportZoneFramesShown},
+             {"exportZoneGuidesShown", preferences.ui.exportZoneGuidesShown},
+             {"moveGridEnabled", preferences.ui.moveGridEnabled},
+             {"moveGridDensity", preferences.ui.moveGridDensity},
+             {"moveGridOpacity", preferences.ui.moveGridOpacity},
+             {"moveGridShowScale", preferences.ui.moveGridShowScale},
              {"imguiSettings", preferences.ui.imguiSettings},
          }},
         {"window", windowJson},
@@ -931,6 +954,158 @@ Result<void> ToolsSave(const ToolsState& tools) noexcept {
     const auto arranged =
         JsonFileWrite(*workspacePath, Json{{"version", kToolsVersion}, {"slot", tools.slot}, {"toolbar", slots}});
     return saved ? arranged : saved;
+}
+
+namespace {
+
+constexpr int kExportPresetsVersion = 1;
+constexpr std::array<std::string_view, 4> kExportUnitNames = {"px", "mm", "cm", "in"};
+
+[[nodiscard]] ExportZoneUnit ExportUnitFromName(std::string_view name) noexcept {
+    for (std::size_t i = 0; i < kExportUnitNames.size(); ++i) {
+        if (kExportUnitNames[i] == name) {
+            return static_cast<ExportZoneUnit>(i);
+        }
+    }
+    return ExportZoneUnit::Px;
+}
+
+[[nodiscard]] bool ReadFloat(const Json& obj, const char* key, float& out) noexcept {
+    if (const auto it = obj.find(key); it != obj.end() && it->is_number()) {
+        out = it->get<float>();
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] bool ReadString(const Json& obj, const char* key, std::string& out) noexcept {
+    if (const auto it = obj.find(key); it != obj.end() && it->is_string()) {
+        out = it->get<std::string>();
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] Json InsetsToJson(const ExportZoneInsets& insets) noexcept {
+    return Json{{"top", insets.top}, {"right", insets.right}, {"bottom", insets.bottom}, {"left", insets.left}};
+}
+
+void InsetsFromJson(const Json& obj, ExportZoneInsets& insets) noexcept {
+    if (!obj.is_object()) {
+        return;
+    }
+    static_cast<void>(ReadFloat(obj, "top", insets.top));
+    static_cast<void>(ReadFloat(obj, "right", insets.right));
+    static_cast<void>(ReadFloat(obj, "bottom", insets.bottom));
+    static_cast<void>(ReadFloat(obj, "left", insets.left));
+    insets.top = std::max(0.0f, insets.top);
+    insets.right = std::max(0.0f, insets.right);
+    insets.bottom = std::max(0.0f, insets.bottom);
+    insets.left = std::max(0.0f, insets.left);
+}
+
+} // namespace
+
+std::vector<ExportZonePreset> ExportZonePresetsLoad() noexcept {
+    ZoneScopedN("ExportZonePresetsLoad");
+    std::vector<ExportZonePreset> presets;
+    const auto path = SettingsPath("export_presets.json");
+    if (!path) {
+        return presets;
+    }
+    const Json root = JsonFileRead(*path);
+    if (!root.is_object()) {
+        return presets;
+    }
+    const auto items = root.find("presets");
+    if (items == root.end() || !items->is_array()) {
+        return presets;
+    }
+    for (const Json& entry : *items) {
+        if (!entry.is_object()) {
+            continue;
+        }
+        ExportZonePreset preset{};
+        static_cast<void>(ReadString(entry, "name", preset.name));
+        if (preset.name.empty()) {
+            continue;
+        }
+        std::string unitName;
+        if (ReadString(entry, "unit", unitName)) {
+            preset.unit = ExportUnitFromName(unitName);
+        }
+        static_cast<void>(ReadFloat(entry, "width", preset.width));
+        static_cast<void>(ReadFloat(entry, "height", preset.height));
+        static_cast<void>(ReadFloat(entry, "ppi", preset.ppi));
+        preset.width = std::max(1.0f, preset.width);
+        preset.height = std::max(1.0f, preset.height);
+        preset.ppi = ExportZoneClampPpi(preset.ppi);
+        if (const auto bleed = entry.find("bleed"); bleed != entry.end()) {
+            InsetsFromJson(*bleed, preset.bleed);
+        }
+        if (const auto guides = entry.find("guides"); guides != entry.end() && guides->is_array()) {
+            for (const Json& g : *guides) {
+                if (!g.is_object()) {
+                    continue;
+                }
+                ExportZoneGuide guide{};
+                static_cast<void>(ReadString(g, "name", guide.name));
+                if (const auto insets = g.find("insets"); insets != g.end()) {
+                    InsetsFromJson(*insets, guide.insets);
+                }
+                if (const auto color = g.find("color"); color != g.end() && color->is_array() && color->size() == 4) {
+                    if ((*color)[0].is_number() && (*color)[1].is_number() && (*color)[2].is_number()
+                        && (*color)[3].is_number()) {
+                        guide.color.r = std::clamp((*color)[0].get<float>(), 0.0f, 1.0f);
+                        guide.color.g = std::clamp((*color)[1].get<float>(), 0.0f, 1.0f);
+                        guide.color.b = std::clamp((*color)[2].get<float>(), 0.0f, 1.0f);
+                        guide.color.a = std::clamp((*color)[3].get<float>(), 0.0f, 1.0f);
+                    }
+                }
+                Read(g, "visible", guide.visible);
+                Read(g, "dashed", guide.dashed);
+                preset.guides.push_back(std::move(guide));
+            }
+        }
+        preset.builtIn = false;
+        presets.push_back(std::move(preset));
+    }
+    return presets;
+}
+
+Result<void> ExportZonePresetsSave(std::span<const ExportZonePreset> presets) noexcept {
+    ZoneScopedN("ExportZonePresetsSave");
+    const auto path = SettingsPath("export_presets.json");
+    if (!path) {
+        return std::unexpected(path.error());
+    }
+    Json items = Json::array();
+    for (const ExportZonePreset& preset : presets) {
+        if (preset.builtIn || preset.name.empty()) {
+            continue;
+        }
+        Json guides = Json::array();
+        for (const ExportZoneGuide& g : preset.guides) {
+            guides.push_back(Json{
+                {"name", g.name},
+                {"insets", InsetsToJson(g.insets)},
+                {"color", Json::array({g.color.r, g.color.g, g.color.b, g.color.a})},
+                {"visible", g.visible},
+                {"dashed", g.dashed},
+            });
+        }
+        const auto unitIdx = std::min<std::size_t>(static_cast<std::size_t>(preset.unit), kExportUnitNames.size() - 1);
+        items.push_back(Json{
+            {"name", preset.name},
+            {"unit", kExportUnitNames[unitIdx]},
+            {"width", preset.width},
+            {"height", preset.height},
+            {"ppi", ExportZoneClampPpi(preset.ppi)},
+            {"bleed", InsetsToJson(preset.bleed)},
+            {"guides", std::move(guides)},
+        });
+    }
+    return JsonFileWrite(*path, Json{{"version", kExportPresetsVersion}, {"presets", std::move(items)}});
 }
 
 } // namespace Midori

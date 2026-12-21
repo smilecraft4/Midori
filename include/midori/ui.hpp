@@ -46,6 +46,11 @@ struct UiPreferences {
         false}; // the tags panel's selected tag's tiles over the canvas, while the Tag tool is not current
     bool exportZoneFramesShown{
         true}; // export zone frames and labels over the canvas, while the Export zone tool is not current
+    bool exportZoneGuidesShown{true}; // export zone bleed and inner guides over the canvas
+    bool moveGridEnabled{true};       // canvas-aligned reference grid shown only while moving the viewport
+    float moveGridDensity{1.0f};      // density multiplier (0.25..4.0; 2.0 = 2x denser)
+    float moveGridOpacity{0.25f};     // peak opacity while moving (0.05..0.8)
+    bool moveGridShowScale{true};     // show cell pixel size and zoom readout while moving
 };
 
 // One Dear ImGui context per window: its own input state, style, font atlas and draw data. Owned by

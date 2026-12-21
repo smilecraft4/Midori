@@ -6,6 +6,7 @@
 #include "midori/job.hpp"
 #include "midori/layer.hpp"
 #include "midori/log.hpp"
+#include "midori/preferences.hpp"
 #include "midori/text.hpp"
 #include "midori/tile.hpp"
 #include "midori/tool.hpp"
@@ -715,27 +716,354 @@ void TagsWindow(Window window) noexcept {
     return name.empty() ? TextFormat(Text::ExportZoneName, zone.id) : name;
 }
 
-// Edits one export zone's resolution, position, output path and background toggle.
+[[nodiscard]] std::vector<ExportZonePreset>& CustomExportPresets() noexcept {
+    static bool loaded = false;
+    static std::vector<ExportZonePreset> presets;
+    if (!loaded) {
+        presets = ExportZonePresetsLoad();
+        loaded = true;
+    }
+    return presets;
+}
+
+[[nodiscard]] const char* ExportUnitSuffix(ExportZoneUnit unit) noexcept {
+    switch (unit) {
+        case ExportZoneUnit::Px:
+            return "px";
+        case ExportZoneUnit::Mm:
+            return "mm";
+        case ExportZoneUnit::Cm:
+            return "cm";
+        case ExportZoneUnit::In:
+            return "in";
+    }
+    return "px";
+}
+
+[[nodiscard]] std::string ExportZoneDimensionSummary(const ExportZone& zone) noexcept {
+    if (zone.unit == ExportZoneUnit::Px) {
+        return std::format("{}x{} px", zone.width, zone.height);
+    }
+    const double w = ExportZonePxToUnit(zone.width, zone.unit, zone.ppi);
+    const double h = ExportZonePxToUnit(zone.height, zone.unit, zone.ppi);
+    return std::format("{:.1f}x{:.1f} {} @ {:.0f} PPI", w, h, ExportUnitSuffix(zone.unit), zone.ppi);
+}
+
+// Edits 4-sided insets (in canvas pixels on `insets`, displayed in `unit` via `ppi`). Returns true on edit.
+bool ExportZoneInsetsEditor(const char* idPrefix, ExportZoneInsets& insets, ExportZoneUnit unit, float ppi,
+                            bool& linked) noexcept {
+    ImGui::PushID(idPrefix);
+    bool changed = false;
+    const float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
+    const float halfWidth = std::max(1.0f, (ImGui::GetContentRegionAvail().x - spacing) * 0.5f);
+    const bool isPx = unit == ExportZoneUnit::Px;
+    const float speed = isPx ? 1.0f : 0.1f;
+    const char* fmt = isPx ? "%.0f" : "%.2f";
+
+    ImGui::Checkbox(TextLabel(Text::ExportZoneLinkSides), &linked);
+
+    auto editSide = [&](const char* label, float& pxVal, float width) -> bool {
+        float val = static_cast<float>(ExportZonePxToUnit(pxVal, unit, ppi));
+        ImGui::SetNextItemWidth(width);
+        const std::string fieldFmt = std::format("{} {}", label, fmt);
+        if (ImGui::DragFloat(std::format("##{}", label).c_str(), &val, speed, 0.0f, 10000.0f, fieldFmt.c_str(),
+                             ImGuiSliderFlags_AlwaysClamp)) {
+            const float newPx = std::max(0.0f, static_cast<float>(ExportZoneUnitToPx(val, unit, ppi)));
+            if (linked) {
+                insets.top = newPx;
+                insets.right = newPx;
+                insets.bottom = newPx;
+                insets.left = newPx;
+            } else {
+                pxVal = newPx;
+            }
+            return true;
+        }
+        return false;
+    };
+
+    changed |= editSide("T", insets.top, halfWidth);
+    ImGui::SameLine(0.0f, spacing);
+    changed |= editSide("B", insets.bottom, halfWidth);
+    changed |= editSide("L", insets.left, halfWidth);
+    ImGui::SameLine(0.0f, spacing);
+    changed |= editSide("R", insets.right, halfWidth);
+    ImGui::PopID();
+    return changed;
+}
+
+// Edits one export zone's preset, resolution/units/PPI, bleed, inner guides, position, output path and background.
 void ExportZoneInspector(Window window, CanvasState& canvas, ExportZone& zone) noexcept {
     ImGui::PushID(static_cast<int>(zone.id));
     const float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
     const float halfWidth = std::max(1.0f, (ImGui::GetContentRegionAvail().x - spacing) * 0.5f);
 
+    // Presets (built-in + custom)
+    ImGui::TextUnformatted(TextGet(Text::ExportZonePreset));
+    auto& customPresets = CustomExportPresets();
+    const auto& builtInPresets = ExportZoneBuiltInPresets();
+    const float saveBtnWidth =
+        ImGui::CalcTextSize(TextGet(Text::ExportZonePresetSave)).x + (ImGui::GetStyle().FramePadding.x * 2.0f);
+    ImGui::SetNextItemWidth(std::max(1.0f, ImGui::GetContentRegionAvail().x - saveBtnWidth - spacing));
+    if (ImGui::BeginCombo("##preset", TextGet(Text::ExportZonePreset))) {
+        for (const ExportZonePreset& preset : builtInPresets) {
+            if (ImGui::Selectable(preset.name.c_str())) {
+                ExportZoneApplyPreset(zone, preset);
+                canvas.modified = true;
+            }
+        }
+        if (!customPresets.empty()) {
+            ImGui::Separator();
+            std::size_t removeIdx = customPresets.size();
+            for (std::size_t i = 0; i < customPresets.size(); ++i) {
+                ImGui::PushID(static_cast<int>(i));
+                const float delW = ImGui::CalcTextSize("X").x + (ImGui::GetStyle().FramePadding.x * 2.0f);
+                if (ImGui::Selectable(customPresets[i].name.c_str(), false, ImGuiSelectableFlags_AllowOverlap,
+                                      ImVec2(std::max(1.0f, ImGui::GetContentRegionAvail().x - delW - spacing), 0.0f))) {
+                    ExportZoneApplyPreset(zone, customPresets[i]);
+                    canvas.modified = true;
+                }
+                ImGui::SameLine(0.0f, spacing);
+                if (ImGui::SmallButton("X")) {
+                    removeIdx = i;
+                }
+                ImGui::PopID();
+            }
+            if (removeIdx < customPresets.size()) {
+                customPresets.erase(customPresets.begin() + static_cast<std::ptrdiff_t>(removeIdx));
+                static_cast<void>(ExportZonePresetsSave(customPresets));
+            }
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine(0.0f, spacing);
+    if (ImGui::Button(TextLabel(Text::ExportZonePresetSave))) {
+        ImGui::OpenPopup("##savePresetPopup");
+    }
+    if (ImGui::BeginPopup("##savePresetPopup")) {
+        static std::array<char, 128> presetNameBuf{};
+        ImGui::SetNextItemWidth(180.0f);
+        const bool enter = ImGui::InputTextWithHint("##presetName", TextGet(Text::ExportZonePresetNameHint),
+                                                    presetNameBuf.data(), presetNameBuf.size(),
+                                                    ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SameLine();
+        const bool clicked = ImGui::Button(TextLabel(Text::ExportZonePresetSave));
+        if ((enter || clicked) && presetNameBuf[0] != '\0') {
+            std::string name(presetNameBuf.data());
+            ExportZonePreset captured = ExportZonePresetFromZone(zone, name);
+            auto existing = std::ranges::find(customPresets, name, &ExportZonePreset::name);
+            if (existing != customPresets.end()) {
+                *existing = std::move(captured);
+            } else {
+                customPresets.push_back(std::move(captured));
+            }
+            static_cast<void>(ExportZonePresetsSave(customPresets));
+            presetNameBuf = {};
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
+    // Resolution, units, PPI & aspect ratio lock
     ImGui::TextUnformatted(TextGet(Text::ExportZoneResolution));
-    int width = static_cast<int>(zone.width);
-    int height = static_cast<int>(zone.height);
+    constexpr std::array<const char*, 4> kUnitLabels = {"px", "mm", "cm", "in"};
+    int unitIdx = static_cast<int>(zone.unit);
     ImGui::SetNextItemWidth(halfWidth);
-    if (ImGui::DragInt("##width", &width, 1.0f, 1, static_cast<int>(kPlatformImageSideMax), "W %d",
-                       ImGuiSliderFlags_AlwaysClamp)) {
-        zone.width = static_cast<std::uint32_t>(std::clamp(width, 1, static_cast<int>(kPlatformImageSideMax)));
+    if (ImGui::Combo("##unit", &unitIdx, kUnitLabels.data(), static_cast<int>(kUnitLabels.size()))) {
+        zone.unit = static_cast<ExportZoneUnit>(unitIdx);
         canvas.modified = true;
     }
     ImGui::SameLine(0.0f, spacing);
+    float ppi = zone.ppi;
     ImGui::SetNextItemWidth(halfWidth);
-    if (ImGui::DragInt("##height", &height, 1.0f, 1, static_cast<int>(kPlatformImageSideMax), "H %d",
-                       ImGuiSliderFlags_AlwaysClamp)) {
-        zone.height = static_cast<std::uint32_t>(std::clamp(height, 1, static_cast<int>(kPlatformImageSideMax)));
+    if (ImGui::DragFloat("##ppi", &ppi, 1.0f, kExportZonePpiMin, kExportZonePpiMax, "%.0f PPI",
+                         ImGuiSliderFlags_AlwaysClamp)) {
+        const float newPpi = ExportZoneClampPpi(ppi);
+        if (zone.unit != ExportZoneUnit::Px && newPpi != zone.ppi) {
+            // Keep physical dimensions constant when changing PPI in physical units.
+            const double ratio = static_cast<double>(newPpi) / static_cast<double>(zone.ppi);
+            const auto scalePx = [&](double px) {
+                return std::clamp(static_cast<std::int64_t>(std::llround(px * ratio)), std::int64_t{1},
+                                  static_cast<std::int64_t>(kPlatformImageSideMax));
+            };
+            zone.width = static_cast<std::uint32_t>(scalePx(zone.width));
+            zone.height = static_cast<std::uint32_t>(scalePx(zone.height));
+            zone.bleed.top = static_cast<float>(zone.bleed.top * ratio);
+            zone.bleed.right = static_cast<float>(zone.bleed.right * ratio);
+            zone.bleed.bottom = static_cast<float>(zone.bleed.bottom * ratio);
+            zone.bleed.left = static_cast<float>(zone.bleed.left * ratio);
+            for (ExportZoneGuide& g : zone.guides) {
+                g.insets.top = static_cast<float>(g.insets.top * ratio);
+                g.insets.right = static_cast<float>(g.insets.right * ratio);
+                g.insets.bottom = static_cast<float>(g.insets.bottom * ratio);
+                g.insets.left = static_cast<float>(g.insets.left * ratio);
+            }
+        }
+        zone.ppi = newPpi;
         canvas.modified = true;
+    }
+
+    const double aspect = static_cast<double>(zone.width) / std::max(1.0, static_cast<double>(zone.height));
+    if (zone.unit == ExportZoneUnit::Px) {
+        int width = static_cast<int>(zone.width);
+        int height = static_cast<int>(zone.height);
+        ImGui::SetNextItemWidth(halfWidth);
+        if (ImGui::DragInt("##width", &width, 1.0f, 1, static_cast<int>(kPlatformImageSideMax), "W %d",
+                           ImGuiSliderFlags_AlwaysClamp)) {
+            zone.width = static_cast<std::uint32_t>(std::clamp(width, 1, static_cast<int>(kPlatformImageSideMax)));
+            if (zone.lockAspectRatio) {
+                zone.height = static_cast<std::uint32_t>(
+                    std::clamp(static_cast<std::int64_t>(std::llround(static_cast<double>(zone.width) / aspect)),
+                               std::int64_t{1}, static_cast<std::int64_t>(kPlatformImageSideMax)));
+            }
+            canvas.modified = true;
+        }
+        ImGui::SameLine(0.0f, spacing);
+        ImGui::SetNextItemWidth(halfWidth);
+        if (ImGui::DragInt("##height", &height, 1.0f, 1, static_cast<int>(kPlatformImageSideMax), "H %d",
+                           ImGuiSliderFlags_AlwaysClamp)) {
+            zone.height = static_cast<std::uint32_t>(std::clamp(height, 1, static_cast<int>(kPlatformImageSideMax)));
+            if (zone.lockAspectRatio) {
+                zone.width = static_cast<std::uint32_t>(
+                    std::clamp(static_cast<std::int64_t>(std::llround(static_cast<double>(zone.height) * aspect)),
+                               std::int64_t{1}, static_cast<std::int64_t>(kPlatformImageSideMax)));
+            }
+            canvas.modified = true;
+        }
+    } else {
+        float wUnit = static_cast<float>(ExportZonePxToUnit(zone.width, zone.unit, zone.ppi));
+        float hUnit = static_cast<float>(ExportZonePxToUnit(zone.height, zone.unit, zone.ppi));
+        const float maxUnit = static_cast<float>(ExportZonePxToUnit(kPlatformImageSideMax, zone.unit, zone.ppi));
+        const std::string wFmt = std::format("W %.2f {}", ExportUnitSuffix(zone.unit));
+        const std::string hFmt = std::format("H %.2f {}", ExportUnitSuffix(zone.unit));
+        ImGui::SetNextItemWidth(halfWidth);
+        if (ImGui::DragFloat("##widthUnit", &wUnit, 0.5f, 0.1f, maxUnit, wFmt.c_str(), ImGuiSliderFlags_AlwaysClamp)) {
+            zone.width = static_cast<std::uint32_t>(
+                std::clamp(static_cast<std::int64_t>(std::llround(ExportZoneUnitToPx(wUnit, zone.unit, zone.ppi))),
+                           std::int64_t{1}, static_cast<std::int64_t>(kPlatformImageSideMax)));
+            if (zone.lockAspectRatio) {
+                zone.height = static_cast<std::uint32_t>(
+                    std::clamp(static_cast<std::int64_t>(std::llround(static_cast<double>(zone.width) / aspect)),
+                               std::int64_t{1}, static_cast<std::int64_t>(kPlatformImageSideMax)));
+            }
+            canvas.modified = true;
+        }
+        ImGui::SameLine(0.0f, spacing);
+        ImGui::SetNextItemWidth(halfWidth);
+        if (ImGui::DragFloat("##heightUnit", &hUnit, 0.5f, 0.1f, maxUnit, hFmt.c_str(), ImGuiSliderFlags_AlwaysClamp)) {
+            zone.height = static_cast<std::uint32_t>(
+                std::clamp(static_cast<std::int64_t>(std::llround(ExportZoneUnitToPx(hUnit, zone.unit, zone.ppi))),
+                           std::int64_t{1}, static_cast<std::int64_t>(kPlatformImageSideMax)));
+            if (zone.lockAspectRatio) {
+                zone.width = static_cast<std::uint32_t>(
+                    std::clamp(static_cast<std::int64_t>(std::llround(static_cast<double>(zone.height) * aspect)),
+                               std::int64_t{1}, static_cast<std::int64_t>(kPlatformImageSideMax)));
+            }
+            canvas.modified = true;
+        }
+    }
+
+    if (ImGui::Checkbox(TextLabel(Text::ExportZoneLockAspect), &zone.lockAspectRatio)) {
+        canvas.modified = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton(TextLabel(Text::ExportZoneSwapOrientation))) {
+        std::swap(zone.width, zone.height);
+        canvas.modified = true;
+    }
+
+    if (zone.unit != ExportZoneUnit::Px || (!zone.bleed.Empty() && zone.includeBleedInExport)) {
+        const ExportZoneBounds finalBounds = ExportZoneExportBounds(zone);
+        if (finalBounds.width != zone.width || finalBounds.height != zone.height) {
+            ImGui::TextDisabled("Trim: %ux%u px  |  Export: %ux%u px", zone.width, zone.height, finalBounds.width,
+                                finalBounds.height);
+        } else {
+            ImGui::TextDisabled("Trim: %ux%u px", zone.width, zone.height);
+        }
+    }
+
+    // Bleed (outward from trim)
+    if (ImGui::CollapsingHeader(TextLabel(Text::ExportZoneBleed))) {
+        static bool bleedLinked = true;
+        if (ExportZoneInsetsEditor("bleed", zone.bleed, zone.unit, zone.ppi, bleedLinked)) {
+            canvas.modified = true;
+        }
+        if (ImGui::Checkbox(TextLabel(Text::ExportZoneIncludeBleed), &zone.includeBleedInExport)) {
+            canvas.modified = true;
+        }
+    }
+
+    // Inner guides (safe space, inner frame / kihon-waku, etc.)
+    if (ImGui::CollapsingHeader(TextLabel(Text::ExportZoneGuides))) {
+        if (ImGui::SmallButton(TextLabel(Text::ExportZoneGuideSafeSpace))) {
+            const float insetPx = static_cast<float>(ExportZoneUnitToPx(
+                zone.unit == ExportZoneUnit::Px ? 40.0 : (zone.unit == ExportZoneUnit::Mm ? 10.0 : 0.4), zone.unit,
+                zone.ppi));
+            zone.guides.push_back(ExportZoneGuide{
+                .name = TextGet(Text::ExportZoneGuideSafeSpace),
+                .insets = {.top = insetPx, .right = insetPx, .bottom = insetPx, .left = insetPx},
+                .color = {.r = 0.25f, .g = 0.85f, .b = 0.55f, .a = 0.85f},
+                .visible = true,
+                .dashed = true,
+            });
+            canvas.modified = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton(TextLabel(Text::ExportZoneGuideInnerFrame))) {
+            const float insetPx = static_cast<float>(ExportZoneUnitToPx(
+                zone.unit == ExportZoneUnit::Px ? 80.0 : (zone.unit == ExportZoneUnit::Mm ? 18.0 : 0.7), zone.unit,
+                zone.ppi));
+            zone.guides.push_back(ExportZoneGuide{
+                .name = TextGet(Text::ExportZoneGuideInnerFrame),
+                .insets = {.top = insetPx, .right = insetPx, .bottom = insetPx, .left = insetPx},
+                .color = {.r = 0.25f, .g = 0.72f, .b = 0.95f, .a = 0.85f},
+                .visible = true,
+                .dashed = false,
+            });
+            canvas.modified = true;
+        }
+
+        std::size_t removeGuide = zone.guides.size();
+        for (std::size_t i = 0; i < zone.guides.size(); ++i) {
+            ExportZoneGuide& g = zone.guides[i];
+            ImGui::PushID(static_cast<int>(i));
+            ImGui::Separator();
+            if (ImGui::Checkbox("##vis", &g.visible)) {
+                canvas.modified = true;
+            }
+            ImGui::SameLine(0.0f, spacing);
+            std::array<float, 4> col{g.color.r, g.color.g, g.color.b, g.color.a};
+            if (ImGui::ColorEdit4("##col", col.data(),
+                                  ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_AlphaBar)) {
+                g.color = Color::Srgb{.r = col[0], .g = col[1], .b = col[2], .a = col[3]};
+                canvas.modified = true;
+            }
+            ImGui::SameLine(0.0f, spacing);
+            std::array<char, 64> nameBuf{};
+            std::copy_n(g.name.begin(), std::min(g.name.size(), nameBuf.size() - 1), nameBuf.begin());
+            const float delW = ImGui::CalcTextSize("X").x + (ImGui::GetStyle().FramePadding.x * 2.0f);
+            ImGui::SetNextItemWidth(std::max(1.0f, ImGui::GetContentRegionAvail().x - delW - spacing));
+            if (ImGui::InputText("##gname", nameBuf.data(), nameBuf.size())) {
+                g.name = nameBuf.data();
+                canvas.modified = true;
+            }
+            ImGui::SameLine(0.0f, spacing);
+            if (ImGui::SmallButton("X")) {
+                removeGuide = i;
+            }
+            if (ImGui::Checkbox(TextLabel(Text::ExportZoneGuideDashed), &g.dashed)) {
+                canvas.modified = true;
+            }
+            static bool guideLinked = false;
+            if (ExportZoneInsetsEditor("ginsets", g.insets, zone.unit, zone.ppi, guideLinked)) {
+                canvas.modified = true;
+            }
+            ImGui::PopID();
+        }
+        if (removeGuide < zone.guides.size()) {
+            zone.guides.erase(zone.guides.begin() + static_cast<std::ptrdiff_t>(removeGuide));
+            canvas.modified = true;
+        }
     }
 
     ImGui::TextUnformatted(TextGet(Text::ExportZonePosition));
@@ -832,6 +1160,7 @@ void ExportZonesWindow(Window window) noexcept {
     }
     ImGui::Checkbox(TextLabel(Text::ExportZoneFramesShown), &gUiState.preferences.exportZoneFramesShown);
     ImGui::SetItemTooltip("%s", TextGet(Text::ExportZoneFramesShownTip));
+    ImGui::Checkbox(TextLabel(Text::ExportZoneGuidesShown), &gUiState.preferences.exportZoneGuidesShown);
     ImGui::Separator();
 
     if (canvas->exportZones.empty()) {
@@ -846,7 +1175,7 @@ void ExportZonesWindow(Window window) noexcept {
         ImGui::PushID(static_cast<int>(zone.id));
         ImGui::Checkbox("##sel", &zone.selected);
         ImGui::SameLine();
-        const std::string label = std::format("{}  {}x{}", ExportZoneLabel(zone), zone.width, zone.height);
+        const std::string label = std::format("{}  {}", ExportZoneLabel(zone), ExportZoneDimensionSummary(zone));
         const float rowWidth = std::max(1.0f, ImGui::GetContentRegionAvail().x - exportWidth - spacing);
         const bool clicked =
             ImGui::Selectable(label.c_str(), zone.selected, ImGuiSelectableFlags_AllowDoubleClick, ImVec2(rowWidth, 0));
@@ -2153,15 +2482,181 @@ void SelectionSizeOverlay(const CanvasViewState* view, const WindowState& window
                       text.data());
 }
 
+[[nodiscard]] float EffectiveDisplayPpi(float dpiScale) noexcept {
+    if (gAppState.displayPpi > 0.0f) {
+        return std::clamp(gAppState.displayPpi, kDisplayPpiMin, kDisplayPpiMax);
+    }
+    return std::clamp(96.0f * dpiScale, kDisplayPpiMin, kDisplayPpiMax);
+}
+
+// Canvas-aligned reference grid shown only while the viewport is moving (pan, zoom or rotate), colored by a zoom
+// heat gradient relative to the target canvas DPI, with power-of-2 LOD subdivision and crossfade between LODn and
+// LODn+1.
+void MoveGridOverlay(const CanvasViewState* view, const WindowState& windowState) noexcept {
+    if (!gUiState.preferences.moveGridEnabled) {
+        return;
+    }
+    struct ViewGridTrack {
+        Viewport last{};
+        float alpha{0.0f};
+        bool initialized{false};
+    };
+    static std::array<ViewGridTrack, kCanvasViewMax> tracks{};
+    if (view->id >= kCanvasViewMax) {
+        return;
+    }
+    ViewGridTrack& track = tracks[view->id];
+    const Viewport& vp = view->viewport;
+    const bool navigating =
+        gAppState.navigate.mode != NavigateMode::None && gAppState.navigate.view == view->id;
+    const bool changed = track.initialized
+                      && (vp.posX != track.last.posX || vp.posY != track.last.posY || vp.zoomX != track.last.zoomX
+                          || vp.zoomY != track.last.zoomY || vp.rot != track.last.rot);
+    track.last = vp;
+    track.initialized = true;
+
+    const float dt = std::clamp(ImGui::GetIO().DeltaTime, 1.0f / 240.0f, 0.1f);
+    if (navigating || changed) {
+        track.alpha = std::min(1.0f, track.alpha + (dt / 0.08f));
+    } else {
+        track.alpha = std::max(0.0f, track.alpha - (dt / 0.35f));
+    }
+    if (track.alpha <= 0.001f) {
+        return;
+    }
+
+    ZoneScopedN("MoveGridOverlay");
+    const float dpi = windowState.dpiScale;
+    const float effectivePpi = EffectiveDisplayPpi(dpi);
+    const float canvasDpi = std::clamp(gAppState.canvasDpi, kCanvasDpiMin, kCanvasDpiMax);
+    const float density = std::clamp(gUiState.preferences.moveGridDensity, 0.25f, 4.0f);
+    const float zoom = std::max(1e-6f, 0.5f * (std::abs(vp.zoomX) + std::abs(vp.zoomY)));
+    const double screenPxPerCanvasPx = static_cast<double>(zoom) * static_cast<double>(dpi);
+
+    const float baseOpacity = track.alpha * std::clamp(gUiState.preferences.moveGridOpacity, 0.05f, 0.8f);
+    if (baseOpacity <= 0.002f) {
+        return;
+    }
+
+    // Power-of-2 LOD anchored to canvasDpi (1 canvas inch), targeting ~0.5 physical inch / density on screen.
+    const double baseCanvasSpacing = static_cast<double>(canvasDpi);
+    const double targetScreenSpacing = (static_cast<double>(effectivePpi) * 0.5) / static_cast<double>(density);
+    const double idealCanvasSpacing = targetScreenSpacing / screenPxPerCanvasPx;
+    const double lodFloat = std::log2(std::max(1e-9, idealCanvasSpacing / baseCanvasSpacing));
+    const double lodN = std::floor(lodFloat);
+    const float frac = std::clamp(static_cast<float>(lodFloat - lodN), 0.0f, 1.0f);
+    const float smoothFrac = frac * frac * (3.0f - (2.0f * frac));
+    const double spacingN = baseCanvasSpacing * std::pow(2.0, lodN);
+
+    // Zoom heat gradient based on |log2(zoom / targetZoom)| relative to 1:1 physical canvas DPI.
+    const float targetZoom = effectivePpi / (canvasDpi * dpi);
+    const float currentDpi = effectivePpi / static_cast<float>(screenPxPerCanvasPx);
+    const float dev = std::abs(std::log2(std::max(1e-6f, zoom / targetZoom)));
+    ImVec4 heat{};
+    if (dev <= 0.5f) {
+        heat = ImVec4(0.70f, 0.82f, 0.95f, 1.0f); // cool / neutral
+    } else if (dev <= 2.0f) {
+        const float t = (dev - 0.5f) / 1.5f;
+        heat = ImVec4(0.70f + (0.28f * t), 0.82f - (0.06f * t), 0.95f - (0.70f * t), 1.0f); // -> warm amber
+    } else {
+        const float t = std::clamp((dev - 2.0f) / 1.5f, 0.0f, 1.0f);
+        heat = ImVec4(0.98f - (0.03f * t), 0.76f - (0.46f * t), 0.25f - (0.03f * t), 1.0f); // -> hot red-orange
+    }
+    const float alphaMajor = baseOpacity;
+    const float alphaMinor = baseOpacity * (1.0f - smoothFrac);
+    const ImU32 majorColor = ImGui::GetColorU32(ImVec4(heat.x, heat.y, heat.z, alphaMajor));
+    const ImU32 minorColor = ImGui::GetColorU32(ImVec4(heat.x, heat.y, heat.z, alphaMinor));
+    const ImU32 originColor =
+        ImGui::GetColorU32(ImVec4(heat.x, heat.y, heat.z, std::min(1.0f, baseOpacity * 2.0f)));
+    const bool drawMinor = alphaMinor > 0.002f;
+
+    // Find visible canvas AABB from the 4 corners of view->rect.
+    const float rx0 = static_cast<float>(view->rect.x);
+    const float ry0 = static_cast<float>(view->rect.y);
+    const float rx1 = static_cast<float>(view->rect.x + view->rect.width);
+    const float ry1 = static_cast<float>(view->rect.y + view->rect.height);
+    const std::array<TagPoint, 4> corners = {
+        ScreenToCanvas(*view, dpi, ImVec2(rx0, ry0)),
+        ScreenToCanvas(*view, dpi, ImVec2(rx1, ry0)),
+        ScreenToCanvas(*view, dpi, ImVec2(rx1, ry1)),
+        ScreenToCanvas(*view, dpi, ImVec2(rx0, ry1)),
+    };
+    double minX = corners[0].x;
+    double maxX = corners[0].x;
+    double minY = corners[0].y;
+    double maxY = corners[0].y;
+    for (std::size_t i = 1; i < corners.size(); ++i) {
+        minX = std::min(minX, corners[i].x);
+        maxX = std::max(maxX, corners[i].x);
+        minY = std::min(minY, corners[i].y);
+        maxY = std::max(maxY, corners[i].y);
+    }
+
+    const auto ix0 = static_cast<std::int64_t>(std::floor(minX / spacingN));
+    const auto ix1 = static_cast<std::int64_t>(std::ceil(maxX / spacingN));
+    const auto iy0 = static_cast<std::int64_t>(std::floor(minY / spacingN));
+    const auto iy1 = static_cast<std::int64_t>(std::ceil(maxY / spacingN));
+
+    constexpr std::int64_t kMaxLinesPerAxis = 512;
+    ImDrawList* drawList = ImGui::GetBackgroundDrawList();
+    if (ix1 - ix0 <= kMaxLinesPerAxis) {
+        for (std::int64_t ix = ix0; ix <= ix1; ++ix) {
+            const bool isMajor = (ix & 1) == 0;
+            if (!isMajor && !drawMinor) {
+                continue;
+            }
+            const double cx = static_cast<double>(ix) * spacingN;
+            const ImVec2 a = CanvasToScreen(*view, dpi, cx, minY);
+            const ImVec2 b = CanvasToScreen(*view, dpi, cx, maxY);
+            const ImU32 color = ix == 0 ? originColor : (isMajor ? majorColor : minorColor);
+            drawList->AddLine(a, b, color, 1.0f);
+        }
+    }
+    if (iy1 - iy0 <= kMaxLinesPerAxis) {
+        for (std::int64_t iy = iy0; iy <= iy1; ++iy) {
+            const bool isMajor = (iy & 1) == 0;
+            if (!isMajor && !drawMinor) {
+                continue;
+            }
+            const double cy = static_cast<double>(iy) * spacingN;
+            const ImVec2 a = CanvasToScreen(*view, dpi, minX, cy);
+            const ImVec2 b = CanvasToScreen(*view, dpi, maxX, cy);
+            const ImU32 color = iy == 0 ? originColor : (isMajor ? majorColor : minorColor);
+            drawList->AddLine(a, b, color, 1.0f);
+        }
+    }
+
+    if (gUiState.preferences.moveGridShowScale) {
+        ImFont* font = ImGui::GetFont();
+        const float fontSize = ImGui::GetFontSize() * 0.85f;
+        const std::string badge =
+            spacingN >= 10.0
+                ? std::format("{:.0f} px  |  {:.0f}/{:.0f} DPI  |  {:.0f}%", spacingN, currentDpi, canvasDpi,
+                              zoom * 100.0f)
+                : std::format("{:.2f} px  |  {:.0f}/{:.0f} DPI  |  {:.0f}%", spacingN, currentDpi, canvasDpi,
+                              zoom * 100.0f);
+        const ImVec2 extent = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, badge.c_str());
+        const float padX = std::round(6.0f * dpi);
+        const float padY = std::round(3.0f * dpi);
+        const float margin = std::round(10.0f * dpi);
+        const ImVec2 bgMin(rx0 + margin, ry1 - margin - extent.y - (padY * 2.0f));
+        const ImVec2 bgMax(bgMin.x + extent.x + (padX * 2.0f), ry1 - margin);
+        drawList->AddRectFilled(bgMin, bgMax, IM_COL32(22, 24, 28, static_cast<int>(190.0f * track.alpha)),
+                                std::round(2.0f * dpi));
+        drawList->AddText(font, fontSize, ImVec2(bgMin.x + padX, bgMin.y + padY),
+                          ImGui::GetColorU32(ImVec4(heat.x, heat.y, heat.z, track.alpha)), badge.c_str());
+    }
+}
+
 // Document-like frames and labels for every export zone of `view`'s canvas, plus resize handles on selected zones
 // while an ExportZone tool is active and the preview box while creating one. Behind the UI windows.
-void ExportZonesOverlay(const CanvasViewState* view, const WindowState& windowState,
-                        const ToolsState& tools) noexcept {
+void ExportZonesOverlay(const CanvasViewState* view, const WindowState& windowState, const ToolsState& tools,
+                        bool uiHidden) noexcept {
     const CanvasState& canvas = gAppState.canvases[view->canvas];
-    const bool toolActive = ToolCurrent(tools).target == ToolTarget::ExportZone;
+    const bool toolActive = !uiHidden && ToolCurrent(tools).target == ToolTarget::ExportZone;
     const ExportZoneDragState& drag = gAppState.exportZoneDrag;
-    const bool creating = drag.mode == ExportZoneDragMode::Create && drag.view == view->id;
-    if (!toolActive && !gUiState.preferences.exportZoneFramesShown && !creating) {
+    const bool creating = !uiHidden && drag.mode == ExportZoneDragMode::Create && drag.view == view->id;
+    if (!uiHidden && !toolActive && !gUiState.preferences.exportZoneFramesShown && !creating) {
         return;
     }
     if (canvas.exportZones.empty() && !creating) {
@@ -2203,22 +2698,111 @@ void ExportZonesOverlay(const CanvasViewState* view, const WindowState& windowSt
                           selected ? IM_COL32_WHITE : IM_COL32(225, 230, 235, 240), text.c_str());
     };
 
+    const auto drawDashedLine = [&](ImVec2 a, ImVec2 b, ImU32 color, float thickness, float dashLen, float gapLen) {
+        const float dx = b.x - a.x;
+        const float dy = b.y - a.y;
+        const float len = std::hypot(dx, dy);
+        if (len < 1e-3f) {
+            return;
+        }
+        const float ux = dx / len;
+        const float uy = dy / len;
+        for (float d = 0.0f; d < len; d += dashLen + gapLen) {
+            const float end = std::min(d + dashLen, len);
+            drawList->AddLine(ImVec2(a.x + (ux * d), a.y + (uy * d)), ImVec2(a.x + (ux * end), a.y + (uy * end)), color,
+                              thickness);
+        }
+    };
+
+    const auto drawQuadStyled = [&](ImVec2 q0, ImVec2 q1, ImVec2 q2, ImVec2 q3, ImU32 color, float thickness,
+                                    bool dashed) {
+        if (!dashed) {
+            drawList->AddQuad(q0, q1, q2, q3, color, thickness);
+            return;
+        }
+        const float dash = std::round(6.0f * dpi);
+        const float gap = std::round(4.0f * dpi);
+        drawDashedLine(q0, q1, color, thickness, dash, gap);
+        drawDashedLine(q1, q2, color, thickness, dash, gap);
+        drawDashedLine(q2, q3, color, thickness, dash, gap);
+        drawDashedLine(q3, q0, color, thickness, dash, gap);
+    };
+
+    const auto toScreenAligned = [&](double cx, double cy) noexcept -> ImVec2 {
+        const ImVec2 p = CanvasToScreen(*view, dpi, cx, cy);
+        return ImVec2(std::round(p.x), std::round(p.y));
+    };
+
     for (const ExportZone& zone : canvas.exportZones) {
+        if (uiHidden && !zone.selected) {
+            continue;
+        }
         const double x0 = static_cast<double>(zone.x);
         const double y0 = static_cast<double>(zone.y);
         const double x1 = x0 + static_cast<double>(zone.width);
         const double y1 = y0 + static_cast<double>(zone.height);
-        const ImVec2 p0 = CanvasToScreen(*view, dpi, x0, y0);
-        const ImVec2 p1 = CanvasToScreen(*view, dpi, x1, y0);
-        const ImVec2 p2 = CanvasToScreen(*view, dpi, x1, y1);
-        const ImVec2 p3 = CanvasToScreen(*view, dpi, x0, y1);
+        const ImVec2 p0 = toScreenAligned(x0, y0);
+        const ImVec2 p1 = toScreenAligned(x1, y0);
+        const ImVec2 p2 = toScreenAligned(x1, y1);
+        const ImVec2 p3 = toScreenAligned(x0, y1);
+        if (uiHidden) {
+            if (!zone.bleed.Empty()) {
+                const double bx0 = x0 - std::round(static_cast<double>(zone.bleed.left));
+                const double by0 = y0 - std::round(static_cast<double>(zone.bleed.top));
+                const double bx1 = x1 + std::round(static_cast<double>(zone.bleed.right));
+                const double by1 = y1 + std::round(static_cast<double>(zone.bleed.bottom));
+                const ImVec2 bp0 = toScreenAligned(bx0, by0);
+                const ImVec2 bp1 = toScreenAligned(bx1, by0);
+                const ImVec2 bp2 = toScreenAligned(bx1, by1);
+                const ImVec2 bp3 = toScreenAligned(bx0, by1);
+                drawQuadStyled(bp0, bp1, bp2, bp3, IM_COL32(235, 95, 115, 75), 1.0f, true);
+            }
+            drawList->AddQuad(p0, p1, p2, p3, IM_COL32(180, 190, 205, 80), 1.0f);
+            continue;
+        }
         if (zone.selected && toolActive) {
             drawList->AddQuadFilled(p0, p1, p2, p3,
                                     ImGui::GetColorU32(ImVec4(accentVec.x, accentVec.y, accentVec.z, 0.06f)));
         }
+        if (gUiState.preferences.exportZoneGuidesShown) {
+            // Outward bleed frame
+            if (!zone.bleed.Empty()) {
+                const double bx0 = x0 - std::round(static_cast<double>(zone.bleed.left));
+                const double by0 = y0 - std::round(static_cast<double>(zone.bleed.top));
+                const double bx1 = x1 + std::round(static_cast<double>(zone.bleed.right));
+                const double by1 = y1 + std::round(static_cast<double>(zone.bleed.bottom));
+                const ImVec2 bp0 = toScreenAligned(bx0, by0);
+                const ImVec2 bp1 = toScreenAligned(bx1, by0);
+                const ImVec2 bp2 = toScreenAligned(bx1, by1);
+                const ImVec2 bp3 = toScreenAligned(bx0, by1);
+                const ImU32 bleedColor = IM_COL32(235, 95, 115, 200);
+                drawQuadStyled(bp0, bp1, bp2, bp3, bleedColor, 1.0f, true);
+            }
+            // Inner guides (safe space, inner frame / kihon-waku, etc.)
+            for (const ExportZoneGuide& guide : zone.guides) {
+                if (!guide.visible) {
+                    continue;
+                }
+                const double gx0 = x0 + std::round(static_cast<double>(guide.insets.left));
+                const double gy0 = y0 + std::round(static_cast<double>(guide.insets.top));
+                const double gx1 = x1 - std::round(static_cast<double>(guide.insets.right));
+                const double gy1 = y1 - std::round(static_cast<double>(guide.insets.bottom));
+                if (gx1 <= gx0 || gy1 <= gy0) {
+                    continue;
+                }
+                const ImVec2 gp0 = toScreenAligned(gx0, gy0);
+                const ImVec2 gp1 = toScreenAligned(gx1, gy0);
+                const ImVec2 gp2 = toScreenAligned(gx1, gy1);
+                const ImVec2 gp3 = toScreenAligned(gx0, gy1);
+                const ImU32 guideColor =
+                    ImGui::GetColorU32(ImVec4(guide.color.r, guide.color.g, guide.color.b, guide.color.a));
+                drawQuadStyled(gp0, gp1, gp2, gp3, guideColor, 1.0f, guide.dashed);
+            }
+        }
         drawList->AddQuad(p0, p1, p2, p3, zone.selected ? accent : frameIdle, 1.0f);
         if (zone.selected || zone.id == hoveredZone) {
-            const std::string caption = std::format("{}  {}x{}", ExportZoneLabel(zone), zone.width, zone.height);
+            const std::string caption =
+                std::format("{}  {}", ExportZoneLabel(zone), ExportZoneDimensionSummary(zone));
             drawLabel(p0, caption, zone.selected);
         }
         if (zone.selected && toolActive) {
@@ -2229,7 +2813,7 @@ void ExportZonesOverlay(const CanvasViewState* view, const WindowState& windowSt
                     }
                     const double cx = x0 + ((static_cast<double>(hx) + 1.0) * 0.5 * static_cast<double>(zone.width));
                     const double cy = y0 + ((static_cast<double>(hy) + 1.0) * 0.5 * static_cast<double>(zone.height));
-                    const ImVec2 handle = CanvasToScreen(*view, dpi, cx, cy);
+                    const ImVec2 handle = toScreenAligned(cx, cy);
                     const ImVec2 min(handle.x - half, handle.y - half);
                     const ImVec2 max(handle.x + half, handle.y + half);
                     drawList->AddRectFilled(min, max, IM_COL32_WHITE);
@@ -2249,10 +2833,10 @@ void ExportZonesOverlay(const CanvasViewState* view, const WindowState& windowSt
             const double y0 = static_cast<double>(y);
             const double x1 = x0 + static_cast<double>(width);
             const double y1 = y0 + static_cast<double>(height);
-            const ImVec2 p0 = CanvasToScreen(*view, dpi, x0, y0);
-            const ImVec2 p1 = CanvasToScreen(*view, dpi, x1, y0);
-            const ImVec2 p2 = CanvasToScreen(*view, dpi, x1, y1);
-            const ImVec2 p3 = CanvasToScreen(*view, dpi, x0, y1);
+            const ImVec2 p0 = toScreenAligned(x0, y0);
+            const ImVec2 p1 = toScreenAligned(x1, y0);
+            const ImVec2 p2 = toScreenAligned(x1, y1);
+            const ImVec2 p3 = toScreenAligned(x0, y1);
             drawList->AddQuadFilled(p0, p1, p2, p3,
                                     ImGui::GetColorU32(ImVec4(accentVec.x, accentVec.y, accentVec.z, 0.12f)));
             drawList->AddQuad(p0, p1, p2, p3, accent, 1.0f);
@@ -4235,11 +4819,15 @@ void SettingsWindow(Window window) noexcept {
     ImGui::SetItemTooltip("%s", TextGet(Text::TileTransferSlotsTip));
     // In percent, as the view panel shows the zoom.
     constexpr ImGuiSliderFlags kZoomFlags = ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp;
+    ImGui::Checkbox(TextLabel(Text::ZoomDefaultTargetDpi), &gAppState.zoomDefaultTargetDpi);
+    ImGui::SetItemTooltip("%s", TextGet(Text::ZoomDefaultTargetDpiTip));
+    ImGui::BeginDisabled(gAppState.zoomDefaultTargetDpi);
     float zoomDefault = gAppState.zoomDefault * 100.0f;
     if (ImGui::SliderFloat(TextLabel(Text::ZoomDefault), &zoomDefault, kViewportZoomMin * 100.0f,
                            kViewportZoomMax * 100.0f, "%.1f%%", kZoomFlags)) {
         gAppState.zoomDefault = std::clamp(zoomDefault / 100.0f, gAppState.zoomMin, gAppState.zoomMax);
     }
+    ImGui::EndDisabled();
     float zoomMin = gAppState.zoomMin * 100.0f;
     if (ImGui::SliderFloat(TextLabel(Text::ZoomMin), &zoomMin, kViewportZoomMin * 100.0f, kViewportZoomMax * 100.0f,
                            "%.1f%%", kZoomFlags)) {
@@ -4257,6 +4845,124 @@ void SettingsWindow(Window window) noexcept {
     ImGui::SetItemTooltip("%s", TextGet(Text::TagZoneShownTip));
     ImGui::Checkbox(TextLabel(Text::ExportZoneFramesShown), &gUiState.preferences.exportZoneFramesShown);
     ImGui::SetItemTooltip("%s", TextGet(Text::ExportZoneFramesShownTip));
+    ImGui::Checkbox(TextLabel(Text::ExportZoneGuidesShown), &gUiState.preferences.exportZoneGuidesShown);
+    ImGui::SliderFloat(TextLabel(Text::CanvasDpi), &gAppState.canvasDpi, kCanvasDpiMin, kCanvasDpiMax, "%.0f DPI",
+                       ImGuiSliderFlags_AlwaysClamp);
+    ImGui::SetItemTooltip("%s", TextGet(Text::CanvasDpiTip));
+    {
+        const auto ws = WindowGetState(window);
+        const float dpi = ws ? ws->dpiScale : 1.0f;
+        float displayPpi = EffectiveDisplayPpi(dpi);
+        const bool calibrated = gAppState.displayPpi > 0.0f;
+        const float resetW = calibrated
+                                 ? (ImGui::CalcTextSize(TextGet(Text::DisplayPpiReset)).x
+                                    + (ImGui::GetStyle().FramePadding.x * 2.0f) + ImGui::GetStyle().ItemInnerSpacing.x)
+                                 : 0.0f;
+        ImGui::SetNextItemWidth(std::max(60.0f, ImGui::CalcItemWidth() - resetW));
+        if (ImGui::SliderFloat(TextLabel(Text::DisplayPpi), &displayPpi, kDisplayPpiMin, kDisplayPpiMax,
+                               calibrated ? "%.1f PPI" : "%.1f PPI (Auto)", ImGuiSliderFlags_AlwaysClamp)) {
+            gAppState.displayPpi = displayPpi;
+        }
+        ImGui::SetItemTooltip("%s", TextGet(Text::DisplayPpiTip));
+        if (calibrated) {
+            ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
+            if (ImGui::Button(TextLabel(Text::DisplayPpiReset))) {
+                gAppState.displayPpi = 0.0f;
+            }
+        }
+
+        // Physical calibration ruler: metric (cm/mm) along the top edge, imperial (inches) along the bottom edge.
+        // Dragging horizontally stretches or shrinks the ruler to match a physical ruler held against the screen.
+        const float availW = std::max(120.0f, ImGui::GetContentRegionAvail().x);
+        const float rulerH = std::round(56.0f * dpi);
+        const ImVec2 origin = ImGui::GetCursorScreenPos();
+        ImGui::InvisibleButton("##DisplayPpiRuler", ImVec2(availW, rulerH));
+        if (ImGui::IsItemHovered() || ImGui::IsItemActive()) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+        }
+        if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+            const float dx = ImGui::GetIO().MouseDelta.x;
+            if (dx != 0.0f) {
+                const float factor = std::max(0.5f, 1.0f + (dx / std::max(120.0f, availW)));
+                gAppState.displayPpi = std::clamp(EffectiveDisplayPpi(dpi) * factor, kDisplayPpiMin, kDisplayPpiMax);
+            }
+        }
+        const float rulerPpi = EffectiveDisplayPpi(dpi);
+        const float pxPerInch = rulerPpi;
+        const float pxPerCm = rulerPpi / 2.54f;
+        const float pxPerMm = rulerPpi / 25.4f;
+        const float padL = std::round(8.0f * dpi);
+        const float startX = origin.x + padL;
+        const float endX = origin.x + availW - padL;
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ImFont* font = ImGui::GetFont();
+        const float fontSize = ImGui::GetFontSize() * 0.78f;
+
+        dl->AddRectFilled(origin, ImVec2(origin.x + availW, origin.y + rulerH), IM_COL32(24, 26, 30, 255),
+                          std::round(3.0f * dpi));
+        dl->AddRect(origin, ImVec2(origin.x + availW, origin.y + rulerH), IM_COL32(72, 78, 88, 255),
+                    std::round(3.0f * dpi));
+
+        const ImU32 tickMajor = IM_COL32(225, 232, 240, 235);
+        const ImU32 tickHalf = IM_COL32(175, 185, 198, 200);
+        const ImU32 tickMinor = IM_COL32(125, 135, 148, 150);
+        const ImU32 labelCol = IM_COL32(205, 214, 224, 230);
+
+        // Top edge: metric (cm / mm).
+        const int maxMm = static_cast<int>(std::floor((endX - startX) / std::max(1.0f, pxPerMm)));
+        for (int mm = 0; mm <= maxMm; ++mm) {
+            const float x = std::round(startX + (static_cast<float>(mm) * pxPerMm));
+            if (x > endX) {
+                break;
+            }
+            const bool isCm = (mm % 10) == 0;
+            const bool isHalfCm = (mm % 5) == 0;
+            const float len = std::round((isCm ? 13.0f : (isHalfCm ? 9.0f : 5.0f)) * dpi);
+            dl->AddLine(ImVec2(x, origin.y), ImVec2(x, origin.y + len),
+                        isCm ? tickMajor : (isHalfCm ? tickHalf : tickMinor), 1.0f);
+            if (isCm) {
+                const int cm = mm / 10;
+                const std::string lbl = cm == 0 ? "0 cm" : std::format("{}", cm);
+                dl->AddText(font, fontSize, ImVec2(x + std::round(2.0f * dpi), origin.y + std::round(13.0f * dpi)),
+                            labelCol, lbl.c_str());
+            }
+        }
+
+        // Bottom edge: imperial (inches, 1/8" subdivisions).
+        const float pxPerEighth = pxPerInch / 8.0f;
+        const int maxEighths = static_cast<int>(std::floor((endX - startX) / std::max(1.0f, pxPerEighth)));
+        const float bottomY = origin.y + rulerH;
+        for (int e = 0; e <= maxEighths; ++e) {
+            const float x = std::round(startX + (static_cast<float>(e) * pxPerEighth));
+            if (x > endX) {
+                break;
+            }
+            const bool isInch = (e % 8) == 0;
+            const bool isHalf = (e % 4) == 0;
+            const bool isQuarter = (e % 2) == 0;
+            const float len = std::round((isInch ? 13.0f : (isHalf ? 10.0f : (isQuarter ? 7.0f : 4.0f))) * dpi);
+            dl->AddLine(ImVec2(x, bottomY), ImVec2(x, bottomY - len),
+                        isInch ? tickMajor : (isHalf ? tickHalf : tickMinor), 1.0f);
+            if (isInch) {
+                const int in = e / 8;
+                const std::string lbl = in == 0 ? "0 in" : std::format("{}\"", in);
+                const ImVec2 sz = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, lbl.c_str());
+                dl->AddText(font, fontSize,
+                            ImVec2(x + std::round(2.0f * dpi), bottomY - std::round(13.0f * dpi) - sz.y), labelCol,
+                            lbl.c_str());
+            }
+        }
+        (void)pxPerCm;
+        ImGui::TextDisabled("%s", TextGet(Text::DisplayPpiRulerHint));
+    }
+    ImGui::Checkbox(TextLabel(Text::MoveGridEnabled), &gUiState.preferences.moveGridEnabled);
+    if (gUiState.preferences.moveGridEnabled) {
+        ImGui::SliderFloat(TextLabel(Text::MoveGridDensity), &gUiState.preferences.moveGridDensity, 0.25f, 4.0f,
+                           "%.2fx");
+        ImGui::SliderFloat(TextLabel(Text::MoveGridOpacity), &gUiState.preferences.moveGridOpacity, 0.05f, 0.8f,
+                           "%.2f");
+        ImGui::Checkbox(TextLabel(Text::MoveGridShowScale), &gUiState.preferences.moveGridShowScale);
+    }
     ImGui::Checkbox(TextLabel(Text::TransparentWindow), &gAppState.transparentWindow);
     ImGui::SetItemTooltip("%s", TextGet(Text::TransparentWindowTip));
     ImGui::Checkbox(TextLabel(Text::Vsync), &gAppState.vsync);
@@ -5413,9 +6119,8 @@ void UiWindowFrame(Window window, Viewport* viewport, Color::Srgb* backgroundCol
         RulersOverlay(&shown, *state, tools);
         LassoOverlay(&shown, *state);
         SelectionSizeOverlay(&shown, *state);
-        if (!gUiState.hidden[window]) {
-            ExportZonesOverlay(&shown, *state, tools);
-        }
+        MoveGridOverlay(&shown, *state);
+        ExportZonesOverlay(&shown, *state, tools, gUiState.hidden[window]);
         if (gUiState.tileCellsShown[window] && !gUiState.hidden[window]) {
             TileCellsOverlay(&shown, *state);
         }
@@ -5545,7 +6250,7 @@ void UiWindowFrame(Window window, Viewport* viewport, Color::Srgb* backgroundCol
             }
             ImGui::SameLine();
             if (ImGui::Button(ShortcutLabel(Text::Reset, ActionId::ViewReset).data())) {
-                const float zoom = std::clamp(gAppState.zoomDefault, gAppState.zoomMin, gAppState.zoomMax);
+                const float zoom = AppZoomDefault(state->dpiScale);
                 *viewport = ViewportSnap(ViewportResetZoomRotation(*viewport, zoom), state->dpiScale);
             }
             ImGui::ColorEdit4(TextLabel(Text::Background), &backgroundColor->r);

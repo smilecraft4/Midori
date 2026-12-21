@@ -121,6 +121,7 @@ struct PlatformImage {
     std::vector<std::byte> pixels;
     std::uint32_t width;
     std::uint32_t height;
+    float ppi{0.0f}; // when > 0, written as PNG pHYs resolution metadata
 };
 
 // An image wider or taller is not read.
