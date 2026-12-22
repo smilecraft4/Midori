@@ -5,6 +5,7 @@
 #include "midori/export_zone.hpp"
 #include "midori/platform.hpp"
 #include "midori/ruler.hpp"
+#include "midori/tile_map.hpp"
 #include "midori/viewport.hpp"
 #include <array>
 #include <cstddef>
@@ -491,7 +492,7 @@ struct RulerHistoryState {
 struct CanvasState {
     std::filesystem::path path; // empty until first saved
     std::vector<TileState> tiles;
-    std::unordered_map<TileKey, std::uint32_t> tileIndices;
+    TileIndexMap tileIndices;
     std::vector<TileKey> creates;              // new tiles waiting for their atlas cell to be filled
     std::vector<TileKey> mipBuilds;            // level-0 tiles whose new level 1-3 tiles the next submit builds
     std::vector<TileKey> tileDeletes;          // tiles in the file deleted since the last save

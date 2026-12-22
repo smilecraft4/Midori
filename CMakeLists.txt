@@ -86,6 +86,7 @@ target_include_directories(qoi SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendors
 set(MIDORI_SOURCES
     src/action.cpp
     src/app.cpp
+    src/arena.cpp
     src/base.cpp
     src/canvas.cpp
     src/color.cpp

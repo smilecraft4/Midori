@@ -280,6 +280,8 @@ enum struct Text : std::uint16_t {
     MaxFpsTip,
     TileTransferSlots,
     TileTransferSlotsTip,
+    TileUploadsPerFrame,
+    TileUploadsPerFrameTip,
     Smoothing,
     SmoothingTip,
     SmoothingTail,
@@ -712,6 +714,10 @@ constexpr std::array<TextInfo, std::to_underlying(Text::Count_)> kTexts = {{
     {.key = "tileTransferSlotsTip",
      .english = "Concurrent tile upload/download slots (256 KiB each direction). More slots speed up streaming at the "
                 "cost of mapped upload/readback memory. Requires a restart."},
+    {.key = "tileUploadsPerFrame", .english = "Tile uploads per frame"},
+    {.key = "tileUploadsPerFrameTip",
+     .english = "Maximum tiles uploaded to the GPU per frame (applies to both direct and async copy queues; lower "
+                "values keep frame pacing smoother under heavy streaming)."},
     {.key = "smoothing", .english = "Smoothing"},
     {.key = "smoothingTip",
      .english = "Smooths the stroke path with a Catmull-Rom spline: 0 draws straight segments, 1 fits the curve, "

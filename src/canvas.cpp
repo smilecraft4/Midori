@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <emmintrin.h>
 #include <format>
 #include <fstream>
 #include <functional>
@@ -197,26 +198,61 @@ namespace {
 // Every texel transparent: premultiplied, so every byte is zero. Only level-0 tiles are removed for it; an empty
 // level 1-3 tile of a painted one would only be built again.
 [[nodiscard]] bool TileEmpty(PixelFormat format, const std::byte* pixels) noexcept {
-    const std::size_t pitch = TileLevelPitch(0, format);
-    for (std::size_t row = 0; row < TileBytes(format); row += pitch) {
-        std::uint64_t bits = 0;
-        for (std::size_t i = row; i < row + pitch; i += sizeof(bits)) {
-            std::uint64_t word = 0;
-            std::memcpy(&word, pixels + i, sizeof(word));
-            bits |= word;
+    const std::size_t totalBytes = TileBytes(format);
+    const auto* p = reinterpret_cast<const char*>(pixels);
+    const __m128i zero = _mm_setzero_si128();
+    // 64 bytes (1 cache line) per iteration using SSE2 (guaranteed on x64).
+    std::size_t i = 0;
+    for (; i + 64 <= totalBytes; i += 64) {
+        const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+        const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i + 16));
+        const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i + 32));
+        const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i + 48));
+        const __m128i acc = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(acc, zero)) != 0xFFFF) {
+            return false;
         }
-        if (bits != 0) {
+    }
+    for (; i < totalBytes; ++i) {
+        if (p[i] != 0) {
             return false;
         }
     }
     return true;
 }
 
-// A tile of `level` laid out as TileLevelBytes in `pixels`. RGBA8 is a QOI stream in this thread's QOI buffer until its
-// next encode or decode; QOI keeps the premultiplied channels as they are. Other formats have no codec yet and are
-// `pixels` itself, raw. Null on failure.
+constexpr std::array<std::uint8_t, 4> kR8RleMagic = {'M', 'R', '8', '1'};
+
+// A tile of `level` laid out as TileLevelBytes in `pixels`. RGBA8 is a QOI stream in this thread's QOI buffer;
+// R8 (selection masks) uses a compact (count-1, value) RLE stream with fallback to raw if incompressible.
 [[nodiscard]] const void* TileEncode(TileMip level, PixelFormat format, const std::byte* pixels, int& size) noexcept {
     ZoneScopedN("TileEncode");
+    if (format == PixelFormat::R8) {
+        const std::size_t rawBytes = TileLevelBytes(level, format);
+        const auto* src = reinterpret_cast<const std::uint8_t*>(pixels);
+        thread_local std::vector<std::uint8_t> rleBuf;
+        rleBuf.clear();
+        rleBuf.reserve(4 + (rawBytes / 4));
+        rleBuf.insert(rleBuf.end(), kR8RleMagic.begin(), kR8RleMagic.end());
+        std::size_t i = 0;
+        while (i < rawBytes) {
+            const std::uint8_t val = src[i];
+            std::size_t run = 1;
+            const std::size_t maxRun = std::min<std::size_t>(256, rawBytes - i);
+            while (run < maxRun && src[i + run] == val) {
+                ++run;
+            }
+            if (rleBuf.size() + 2 >= rawBytes) {
+                size = static_cast<int>(rawBytes);
+                return pixels;
+            }
+            rleBuf.push_back(static_cast<std::uint8_t>(run - 1));
+            rleBuf.push_back(val);
+            i += run;
+        }
+        size = static_cast<int>(rleBuf.size());
+        return rleBuf.data();
+    }
     if (format != PixelFormat::RGBA8) {
         size = static_cast<int>(TileLevelBytes(level, format));
         return pixels;
@@ -241,6 +277,29 @@ namespace {
 [[nodiscard]] bool TileDecode(TileMip level, PixelFormat format, const MDBX_val& value, std::byte* pixels) noexcept {
     ZoneScopedN("TileDecode");
     const auto* data = static_cast<const unsigned char*>(value.iov_base);
+    if (format == PixelFormat::R8) {
+        const std::size_t expected = TileLevelBytes(level, format);
+        if (value.iov_len >= 4 && std::memcmp(data, kR8RleMagic.data(), 4) == 0) {
+            if (((value.iov_len - 4) & 1u) != 0) {
+                return false;
+            }
+            std::size_t out = 0;
+            for (std::size_t i = 4; i < value.iov_len; i += 2) {
+                const std::size_t run = std::size_t{data[i]} + 1u;
+                if (out + run > expected) {
+                    return false;
+                }
+                std::memset(pixels + out, data[i + 1], run);
+                out += run;
+            }
+            return out == expected;
+        }
+        if (value.iov_len != expected) {
+            return false;
+        }
+        std::memcpy(pixels, data, value.iov_len);
+        return true;
+    }
     if (format != PixelFormat::RGBA8) {
         if (value.iov_len != TileLevelBytes(level, format)) {
             return false;

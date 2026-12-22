@@ -29,6 +29,7 @@ struct Preferences {
     std::uint32_t historyVramBudgetMb{kHistoryVramBudgetDefaultMb}; // within [kHistoryVramBudgetMinMb, kHistoryVramBudgetMaxMb]
     std::uint32_t historyDiskBudgetMb{kHistoryDiskBudgetDefaultMb}; // within [kHistoryDiskBudgetMinMb, kHistoryDiskBudgetMaxMb]
     TileTransferSlot tileTransferSlots{kTileTransferSlotsDefault}; // within [kTileTransferSlotsMin, kTileTransferSlotsMax]
+    TileTransferSlot tileUploadsPerFrame{16};       // max GPU tile uploads per frame (1..kTileTransferSlotsMax)
     float zoomDefault{1.0f};                        // within [kViewportZoomMin, kViewportZoomMax]
     bool zoomDefaultTargetDpi{false};               // reset/default zoom uses target canvas DPI instead of pixel zoom
     float zoomMin{kViewportZoomMin};                // within [kViewportZoomMin, kViewportZoomMax], zoomMin <= zoomMax

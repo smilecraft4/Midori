@@ -1,9 +1,11 @@
 #pragma once
 
 #include "midori/canvas.hpp"
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <span>
+#include <thread>
 #include <vector>
 
 namespace Midori {
@@ -29,12 +31,33 @@ struct HistoryOp {
     bool swap;          // false: the cell's block goes into the slot; true: they trade places
 };
 
+enum struct HistorySpillStage : std::uint8_t {
+    Idle,     // no async spill in flight
+    Queued,   // slots queued for Pass 1 RecordHistorySpill()
+    Copying,  // GPU CopyBufferRegion submitted; waiting for fence
+    Encoding, // worker job encoding QOI into `blob`
+};
+
+struct HistorySpillState {
+    std::vector<std::uint32_t> slots;
+    std::vector<std::byte> rawPixels;
+    std::vector<std::byte> blob;
+    std::thread encodeThread;
+    std::uint64_t sequence{};
+    std::uint64_t fence{};
+    Canvas canvas{kCanvasInvalid};
+    HistorySpillStage stage{HistorySpillStage::Idle};
+    std::atomic<bool> encodeDone{false};
+    bool encodeOk{false};
+};
+
 // Owned by the main thread, in AppState. The next submit records `ops` before anything else, so a cell freed after
 // queuing its copy can be taken again: whatever fills it is recorded later. Pushes and steps wait for `ops` to be
 // recorded, so no slot is in two ops of one dispatch.
 struct HistoryPoolState {
     std::vector<std::uint32_t> freeSlots;
     std::vector<HistoryOp> ops; // at most `slotCapacity`, sorted by cell for TileEvictable
+    HistorySpillState spill;    // proactive background VRAM -> QOI disk spill
     CanvasFile diskCache;       // temp mmap libmdbx DB holding QOI-compressed spilled history records
     std::uint64_t diskQoiBytes{}; // live compressed QOI bytes stored in `diskCache`
     std::uint64_t sequence{};   // records pushed so far

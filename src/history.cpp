@@ -1,5 +1,7 @@
 #include "midori/history.hpp"
 
+#include "midori/arena.hpp"
+
 #include "midori/app.hpp"
 #include "midori/graphics.hpp"
 #include "midori/layer.hpp"
@@ -202,12 +204,15 @@ void HistoryDiskDelete(std::uint64_t sequence, std::uint32_t diskBytes) noexcept
     HistoryPoolState& pool = gAppState.historyPool;
     HistoryState& history = canvas.history;
 
-    std::vector<std::uint32_t> slots(record.blockCount);
+    Arena& scratch = ArenaThreadScratch();
+    ArenaScope scratchScope(scratch);
+    std::span<std::uint32_t> slots = ArenaPushArray<std::uint32_t>(scratch, record.blockCount);
     for (std::uint32_t i = 0; i < record.blockCount; ++i) {
         slots[i] = history.blocks[record.firstBlock + i].slot;
     }
-    std::vector<std::byte> rawPixels(std::size_t{record.blockCount} * kHistoryBlockBytes);
-    if (!GraphicsHistoryDownload(slots, rawPixels)) {
+    std::span<std::byte> rawPixels =
+        ArenaPushArray<std::byte>(scratch, std::size_t{record.blockCount} * kHistoryBlockBytes);
+    if (slots.empty() || rawPixels.empty() || !GraphicsHistoryDownload(slots, rawPixels)) {
         return false;
     }
     std::vector<std::byte> blob;
@@ -237,6 +242,9 @@ void HistoryDiskDelete(std::uint64_t sequence, std::uint32_t diskBytes) noexcept
 
 // Spills the oldest VRAM record (with blocks) across all canvases, optionally skipping `excludeSequence`.
 [[nodiscard]] bool HistorySpillOldest(std::uint64_t excludeSequence = std::numeric_limits<std::uint64_t>::max()) noexcept {
+    const HistorySpillState& spill = gAppState.historyPool.spill;
+    const std::uint64_t inFlightSeq =
+        spill.stage != HistorySpillStage::Idle ? spill.sequence : std::numeric_limits<std::uint64_t>::max();
     CanvasState* bestCanvas = nullptr;
     HistoryRecord* bestRecord = nullptr;
     for (CanvasState& canvas : gAppState.canvases) {
@@ -244,7 +252,8 @@ void HistoryDiskDelete(std::uint64_t sequence, std::uint32_t diskBytes) noexcept
             continue;
         }
         for (HistoryRecord& rec : canvas.history.records) {
-            if (rec.blockCount == 0 || rec.diskBytes != 0 || rec.sequence == excludeSequence) {
+            if (rec.blockCount == 0 || rec.diskBytes != 0 || rec.sequence == excludeSequence
+                || rec.sequence == inFlightSeq) {
                 continue;
             }
             if (!bestRecord || rec.sequence < bestRecord->sequence) {
@@ -254,6 +263,119 @@ void HistoryDiskDelete(std::uint64_t sequence, std::uint32_t diskBytes) noexcept
         }
     }
     return bestRecord && HistorySpillRecord(*bestCanvas, *bestRecord);
+}
+
+// Advances the non-blocking background VRAM -> QOI disk spill pipeline (proactively triggered at >= 75% VRAM).
+void HistorySpillPoll() noexcept {
+    HistoryPoolState& pool = gAppState.historyPool;
+    HistorySpillState& spill = pool.spill;
+
+    if (spill.stage == HistorySpillStage::Copying) {
+        if (GraphicsCompletedFence() < spill.fence) {
+            return;
+        }
+        const std::byte* mapped = GraphicsHistoryReadbackMemory();
+        const std::size_t bytes = spill.slots.size() * kHistoryBlockBytes;
+        if (!mapped || bytes == 0) {
+            spill.stage = HistorySpillStage::Idle;
+            spill.slots.clear();
+            return;
+        }
+        spill.rawPixels.resize(bytes);
+        std::memcpy(spill.rawPixels.data(), mapped, bytes);
+        spill.blob.clear();
+        spill.encodeOk = false;
+        spill.encodeDone.store(false, std::memory_order_relaxed);
+        spill.stage = HistorySpillStage::Encoding;
+        const std::uint32_t blockCount = static_cast<std::uint32_t>(spill.slots.size());
+        spill.encodeThread = std::thread([&spill, blockCount]() noexcept {
+            spill.encodeOk = HistoryQoiEncodeBlocks(spill.rawPixels, blockCount, spill.blob);
+            spill.encodeDone.store(true, std::memory_order_release);
+        });
+        return;
+    }
+
+    if (spill.stage == HistorySpillStage::Encoding) {
+        if (!spill.encodeDone.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (spill.encodeThread.joinable()) {
+            spill.encodeThread.join();
+        }
+        spill.rawPixels.clear();
+        if (spill.encodeOk && spill.canvas < kCanvasMax && gAppState.canvases[spill.canvas].id == spill.canvas
+            && HistoryDiskEnsureOpen()) {
+            CanvasState& canvas = gAppState.canvases[spill.canvas];
+            for (HistoryRecord& rec : canvas.history.records) {
+                if (rec.sequence != spill.sequence || rec.diskBytes != 0 || rec.blockCount != spill.slots.size()) {
+                    continue;
+                }
+                MDBX_txn* txn = nullptr;
+                if (mdbx_txn_begin(pool.diskCache.env, nullptr, MDBX_TXN_READWRITE, &txn) == MDBX_SUCCESS) {
+                    std::uint64_t seqKey = rec.sequence;
+                    MDBX_val key{.iov_base = &seqKey, .iov_len = sizeof(seqKey)};
+                    MDBX_val val{.iov_base = spill.blob.data(), .iov_len = spill.blob.size()};
+                    if (mdbx_put(txn, pool.diskCache.tilesDbi, &key, &val, MDBX_UPSERT) == MDBX_SUCCESS
+                        && mdbx_txn_commit(txn) == MDBX_SUCCESS) {
+                        for (std::uint32_t i = 0; i < rec.blockCount; ++i) {
+                            const std::uint32_t slot = canvas.history.blocks[rec.firstBlock + i].slot;
+                            if (slot != kHistorySlotInvalid) {
+                                pool.freeSlots.push_back(slot);
+                                canvas.history.blocks[rec.firstBlock + i].slot = kHistorySlotInvalid;
+                            }
+                        }
+                        rec.diskBytes = static_cast<std::uint32_t>(spill.blob.size());
+                        pool.diskQoiBytes += rec.diskBytes;
+                    } else {
+                        mdbx_txn_abort(txn);
+                    }
+                }
+                break;
+            }
+        }
+        spill.blob.clear();
+        spill.slots.clear();
+        spill.canvas = kCanvasInvalid;
+        spill.sequence = 0;
+        spill.stage = HistorySpillStage::Idle;
+        return;
+    }
+
+    if (spill.stage != HistorySpillStage::Idle || gAppState.historyDiskBudgetMb == 0 || pool.slotCapacity == 0) {
+        return;
+    }
+    const std::uint32_t usedSlots = pool.slotCapacity >= pool.freeSlots.size()
+                                      ? pool.slotCapacity - static_cast<std::uint32_t>(pool.freeSlots.size())
+                                      : 0u;
+    if (std::uint64_t{usedSlots} * 4 < std::uint64_t{pool.slotCapacity} * 3) {
+        return;
+    }
+    CanvasState* bestCanvas = nullptr;
+    HistoryRecord* bestRecord = nullptr;
+    for (CanvasState& canvas : gAppState.canvases) {
+        if (canvas.id == kCanvasInvalid) {
+            continue;
+        }
+        for (HistoryRecord& rec : canvas.history.records) {
+            if (rec.blockCount == 0 || rec.diskBytes != 0) {
+                continue;
+            }
+            if (!bestRecord || rec.sequence < bestRecord->sequence) {
+                bestCanvas = &canvas;
+                bestRecord = &rec;
+            }
+        }
+    }
+    if (!bestRecord) {
+        return;
+    }
+    spill.slots.resize(bestRecord->blockCount);
+    for (std::uint32_t i = 0; i < bestRecord->blockCount; ++i) {
+        spill.slots[i] = bestCanvas->history.blocks[bestRecord->firstBlock + i].slot;
+    }
+    spill.canvas = bestCanvas->id;
+    spill.sequence = bestRecord->sequence;
+    spill.stage = HistorySpillStage::Queued;
 }
 
 // Frees the slots, disk entries, and cells of records [first, end), leaving the records in place.
@@ -847,6 +969,7 @@ void HistoryPushLayers(Canvas canvasId, std::span<const Layer> orderBefore, std:
 }
 
 void HistoryUpdate(Canvas canvas) noexcept {
+    HistorySpillPoll();
     CanvasState& state = gAppState.canvases[canvas];
     HistoryState& history = state.history;
     HistoryPoolState& pool = gAppState.historyPool;
@@ -1131,6 +1254,13 @@ void HistoryCanvasClear(CanvasState& canvas) noexcept {
 
 void HistoryPoolShutdown() noexcept {
     HistoryPoolState& pool = gAppState.historyPool;
+    if (pool.spill.encodeThread.joinable()) {
+        pool.spill.encodeThread.join();
+    }
+    pool.spill.stage = HistorySpillStage::Idle;
+    pool.spill.slots.clear();
+    pool.spill.rawPixels.clear();
+    pool.spill.blob.clear();
     if (pool.diskCache.env) {
         const std::filesystem::path path = HistoryEnvPath(pool.diskCache.env);
         std::filesystem::path lock = path;

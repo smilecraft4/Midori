@@ -682,6 +682,9 @@ Result<Preferences> PreferencesLoad() noexcept {
     Read(root, "tileTransferSlots", tileTransferSlots, static_cast<int>(kTileTransferSlotsMin),
          static_cast<int>(kTileTransferSlotsMax));
     preferences.tileTransferSlots = static_cast<TileTransferSlot>(tileTransferSlots);
+    int tileUploadsPerFrame = static_cast<int>(preferences.tileUploadsPerFrame);
+    Read(root, "tileUploadsPerFrame", tileUploadsPerFrame, 1, static_cast<int>(kTileTransferSlotsMax));
+    preferences.tileUploadsPerFrame = static_cast<TileTransferSlot>(tileUploadsPerFrame);
     Read(root, "transparentWindow", preferences.transparentWindow);
     Read(root, "vsync", preferences.vsync);
     int maxFps = static_cast<int>(preferences.maxFps);
@@ -822,6 +825,7 @@ Result<void> PreferencesSave(const Preferences& preferences) noexcept {
         {"historyVramBudgetMb", preferences.historyVramBudgetMb},
         {"historyDiskBudgetMb", preferences.historyDiskBudgetMb},
         {"tileTransferSlots", preferences.tileTransferSlots},
+        {"tileUploadsPerFrame", preferences.tileUploadsPerFrame},
         {"transparentWindow", preferences.transparentWindow},
         {"vsync", preferences.vsync},
         {"maxFps", preferences.maxFps},

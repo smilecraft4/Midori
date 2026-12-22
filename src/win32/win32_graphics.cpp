@@ -1,4 +1,6 @@
 #include "win32_graphics.hpp"
+
+#include "midori/arena.hpp"
 #include "win32_shader.hpp"
 
 #include "midori/app.hpp"
@@ -761,6 +763,70 @@ void RecordHistory() noexcept {
     ops.clear();
 }
 
+[[nodiscard]] Result<ID3D12Resource*> TileBufferCreate(D3D12_HEAP_TYPE heap, std::size_t bytes) noexcept;
+
+[[nodiscard]] bool EnsureHistoryStaging(ID3D12Resource*& buf, std::byte*& mapped, std::size_t& cap,
+                                        D3D12_HEAP_TYPE type, std::size_t bytes) noexcept {
+    if (buf && cap >= bytes) {
+        return true;
+    }
+    if (buf) {
+        WaitIdle();
+        const D3D12_RANGE noWrite{.Begin = 0, .End = 0};
+        buf->Unmap(0, type == D3D12_HEAP_TYPE_READBACK ? &noWrite : nullptr);
+        buf->Release();
+        buf = nullptr;
+        mapped = nullptr;
+        cap = 0;
+    }
+    const std::size_t allocBytes = std::max(bytes, std::size_t{4} * 1024 * 1024);
+    const auto created = TileBufferCreate(type, allocBytes);
+    if (!created) {
+        return false;
+    }
+    void* ptr = nullptr;
+    const D3D12_RANGE noRead{.Begin = 0, .End = 0};
+    if (const HRESULT hr = (*created)->Map(0, type == D3D12_HEAP_TYPE_UPLOAD ? &noRead : nullptr, &ptr); FAILED(hr)) {
+        LogHresult("ID3D12Resource::Map (historyStaging)", hr);
+        (*created)->Release();
+        return false;
+    }
+    buf = *created;
+    mapped = static_cast<std::byte*>(ptr);
+    cap = allocBytes;
+    return true;
+}
+
+void RecordHistorySpill(bool historyRan) noexcept {
+    GraphicsState& state = gGraphicsState;
+    HistorySpillState& spill = gAppState.historyPool.spill;
+    if (spill.stage != HistorySpillStage::Queued || spill.slots.empty() || !state.historyStore) {
+        return;
+    }
+    const std::size_t bytes = spill.slots.size() * kHistoryBlockBytes;
+    if (!EnsureHistoryStaging(state.historyReadback, state.historyReadbackMapped, state.historyReadbackCapacity,
+                              D3D12_HEAP_TYPE_READBACK, bytes)) {
+        spill.stage = HistorySpillStage::Idle;
+        spill.slots.clear();
+        return;
+    }
+    ZoneScopedN("RecordHistorySpill");
+    TracyD3D12NamedZone(state.gpuProfiler, gpuHistorySpillZone, state.list, "GpuHistorySpill", true);
+    const D3D12_RESOURCE_BARRIER toSrc = CD3DX12_RESOURCE_BARRIER::Transition(
+        state.historyStore, historyRan ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_COPY_SOURCE);
+    state.list->ResourceBarrier(1, &toSrc);
+    for (std::size_t i = 0; i < spill.slots.size(); ++i) {
+        state.list->CopyBufferRegion(state.historyReadback, i * kHistoryBlockBytes, state.historyStore,
+                                     std::size_t{spill.slots[i]} * kHistoryBlockBytes, kHistoryBlockBytes);
+    }
+    const D3D12_RESOURCE_BARRIER toCommon = CD3DX12_RESOURCE_BARRIER::Transition(
+        state.historyStore, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    state.list->ResourceBarrier(1, &toCommon);
+    spill.fence = state.fenceValue + 1;
+    spill.stage = HistorySpillStage::Copying;
+}
+
 // New tiles start as a copy of the clear cell, mip 0 only like the pool's view. They are Loaded once the
 // copy is recorded: draws recorded after it see the copy.
 void RecordTileCreates() noexcept {
@@ -829,7 +895,7 @@ void StrokeDispatch(const StrokeConstants& constants, UINT width, UINT height) n
 
 // A transform's dirty texels from the backups of the tiles it lifted, whose pages go where the dabs would. While a
 // lifted tile is still streaming in, every tile is held. False when nothing was dispatched.
-[[nodiscard]] bool RecordColorAdjust(std::vector<bool>& held, std::size_t brushOffset) noexcept {
+[[nodiscard]] bool RecordColorAdjust(std::span<std::uint8_t> held, std::size_t brushOffset) noexcept {
     ZoneScopedN("RecordColorAdjust");
     GraphicsState& state = gGraphicsState;
     TracyD3D12NamedZone(state.gpuProfiler, gpuColorAdjustZone, state.list, "GpuStrokeColorAdjust", true);
@@ -857,7 +923,7 @@ void StrokeDispatch(const StrokeConstants& constants, UINT width, UINT height) n
                 if (HasAnyFlag(maskTile.flags, TileFlags::Loaded)) {
                     maskPage = SelectionCellPage(maskTile.cell);
                 } else {
-                    held[i] = true;
+                    held[i] = 1;
                     continue;
                 }
             }
@@ -886,7 +952,7 @@ void StrokeDispatch(const StrokeConstants& constants, UINT width, UINT height) n
     return painted;
 }
 
-[[nodiscard]] bool RecordTransform(std::vector<bool>& held, std::size_t frameDabs) noexcept {
+[[nodiscard]] bool RecordTransform(std::span<std::uint8_t> held, std::size_t frameDabs) noexcept {
     ZoneScopedN("RecordTransform");
     GraphicsState& state = gGraphicsState;
     TracyD3D12NamedZone(state.gpuProfiler, gpuTransformZone, state.list, "GpuStrokeTransform", true);
@@ -896,9 +962,9 @@ void StrokeDispatch(const StrokeConstants& constants, UINT width, UINT height) n
     const auto tileOf = [](double pos) {
         return static_cast<TileAxis>(std::floor(pos / kTileSize));
     };
-    const TileGridPos first{.x = tileOf(source.minX), .y = tileOf(source.minY)};
-    const auto width = static_cast<std::uint32_t>(tileOf(source.maxX) - first.x + 1);
-    const auto height = static_cast<std::uint32_t>(tileOf(source.maxY) - first.y + 1);
+    const TileGridPos first{.x = tileOf(source.minX - 1.0), .y = tileOf(source.minY - 1.0)};
+    const auto width = static_cast<std::uint32_t>(tileOf(source.maxX + 1.0) - first.x + 1);
+    const auto height = static_cast<std::uint32_t>(tileOf(source.maxY + 1.0) - first.y + 1);
     const std::size_t layerCount = std::max<std::size_t>(stroke.layers.size(), 1u);
     const std::size_t tableEntries = static_cast<std::size_t>(width) * height;
     const std::size_t extraEntries = stroke.warp.active ? 16u : 0u;
@@ -917,7 +983,7 @@ void StrokeDispatch(const StrokeConstants& constants, UINT width, UINT height) n
         waiting = waiting || tile.cell == kTileAtlasCellInvalid;
     }
     if (waiting) {
-        std::ranges::fill(held, true);
+        std::ranges::fill(held, std::uint8_t{1});
         return false;
     }
 
@@ -1066,7 +1132,7 @@ struct LiquifyConstants {
 constexpr std::uint32_t kLiquifyConstantCount = sizeof(LiquifyConstants) / sizeof(std::uint32_t);
 static_assert(kLiquifyConstantCount == 12);
 
-[[nodiscard]] bool RecordLiquify(std::vector<bool>& held, std::size_t frameDabs) noexcept {
+[[nodiscard]] bool RecordLiquify(std::span<std::uint8_t> held, std::size_t frameDabs) noexcept {
     ZoneScopedN("RecordLiquify");
     GraphicsState& state = gGraphicsState;
     TracyD3D12NamedZone(state.gpuProfiler, gpuLiquifyZone, state.list, "GpuStrokeLiquify", true);
@@ -1293,7 +1359,7 @@ void RecordStroke() noexcept {
     const CanvasState& strokeCanvas = gAppState.canvases[stroke.canvas];
     const bool clipped = strokeCanvas.selection != kLayerInvalid && stroke.layer != strokeCanvas.selection
                       && !SelectionEmpty(strokeCanvas.selectionBounds);
-    std::vector<bool> held(stroke.tiles.size());
+    std::span<std::uint8_t> held = ArenaPushArrayZero<std::uint8_t>(gFrameArena, stroke.tiles.size());
     bool painted = false;
     if (stroke.shape == StrokeShape::Transform) {
         painted = RecordTransform(held, frameDabs);
@@ -1318,7 +1384,7 @@ void RecordStroke() noexcept {
                            HasAnyFlag(maskTile.flags, TileFlags::Loaded)) {
                     constants.maskPage = SelectionCellPage(maskTile.cell);
                 } else {
-                    held[i] = true;
+                    held[i] = 1;
                     continue;
                 }
             }
@@ -1539,7 +1605,9 @@ void SubmitTileUploadsCopy(UINT frame) noexcept {
     {
         TracyD3D12NamedZone(state.copyProfiler, copyUploadsZone, state.copyList, "GpuTileUploadsCopy", true);
         const TileTransferSlot slotCount = gAppState.transfers.count;
-        for (TileTransferSlot i = 0; i < slotCount; ++i) {
+        const std::uint32_t maxPerFrame = std::clamp<std::uint32_t>(gAppState.tileUploadsPerFrame, 1u, kTileTransferSlotsMax);
+        std::uint32_t copied = 0;
+        for (TileTransferSlot i = 0; i < slotCount && copied < maxPerFrame; ++i) {
             TileSlot& slot = slots[i];
             if (!isAsyncFullSlice(slot)) {
                 continue;
@@ -1548,6 +1616,7 @@ void SubmitTileUploadsCopy(UINT frame) noexcept {
             slot.state = TileSlotState::Gpu;
             slot.fence = state.copyFenceValue + 1;
             slot.copyQueue = true;
+            ++copied;
         }
     }
     state.copyList->Close();
@@ -1572,7 +1641,9 @@ void RecordTileUploads() noexcept {
     TracyD3D12NamedZone(state.gpuProfiler, gpuUploadsZone, state.list, "GpuTileUploads", true);
     TilePoolsEnsureState(D3D12_RESOURCE_STATE_COPY_DEST);
     const TileTransferSlot slotCount = gAppState.transfers.count;
-    for (TileTransferSlot i = 0; i < slotCount; ++i) {
+    const std::uint32_t maxPerFrame = std::clamp<std::uint32_t>(gAppState.tileUploadsPerFrame, 1u, kTileTransferSlotsMax);
+    std::uint32_t copied = 0;
+    for (TileTransferSlot i = 0; i < slotCount && copied < maxPerFrame; ++i) {
         TileSlot& slot = slots[i];
         if (slot.state != TileSlotState::Record) {
             continue;
@@ -1581,6 +1652,7 @@ void RecordTileUploads() noexcept {
         slot.state = TileSlotState::Gpu;
         slot.fence = state.fenceValue + 1;
         slot.copyQueue = false;
+        ++copied;
     }
 }
 
@@ -1867,7 +1939,9 @@ void RecordTileDownloads() noexcept {
         state.list->SetDescriptorHeaps(1, &state.views);
         {
             TracyD3D12NamedZone(state.gpuProfiler, gpuComputeZone, state.list, "GpuCompute", true);
+            const bool historyRan = !gAppState.historyPool.ops.empty();
             RecordHistory();
+            RecordHistorySpill(historyRan);
             RecordTileCreates();
             RecordTileUploads();
             RecordStroke();
@@ -2644,6 +2718,19 @@ void GraphicsTerminate() noexcept {
     }
     Release(state.composition);
     Release(state.historyOps);
+    if (state.historyReadback) {
+        const D3D12_RANGE noWrite{.Begin = 0, .End = 0};
+        state.historyReadback->Unmap(0, &noWrite);
+        Release(state.historyReadback);
+        state.historyReadbackMapped = nullptr;
+        state.historyReadbackCapacity = 0;
+    }
+    if (state.historyUpload) {
+        state.historyUpload->Unmap(0, nullptr);
+        Release(state.historyUpload);
+        state.historyUploadMapped = nullptr;
+        state.historyUploadCapacity = 0;
+    }
     Release(state.historyStore);
     Release(state.historyPipeline);
     Release(state.historyRootSignature);
@@ -2814,8 +2901,8 @@ Result<void> GraphicsWindowInit(GraphicsWindowInitInfo initInfo) noexcept {
         return fail("IDXGISwapChain1::QueryInterface(IDXGISwapChain4)", queried);
     }
 
-    // One frame queued at most: the waitable then signals when the next frame can start.
-    slot.swapChain->SetMaximumFrameLatency(1);
+    // Two frames queued at most: allows pipelining the next frame without 33ms VSync stalls on minor GPU jitter.
+    slot.swapChain->SetMaximumFrameLatency(2);
     slot.frameWait = slot.swapChain->GetFrameLatencyWaitableObject();
     if (const auto acquired = AcquireBuffers(window); !acquired) {
         ReleaseWindow(slot);
@@ -3376,7 +3463,9 @@ bool GraphicsHistoryResize(std::uint32_t slotCapacity) noexcept {
         state.list->SetDescriptorHeaps(1, &state.views);
         const bool flushed = !gAppState.historyPool.ops.empty();
         if (flushed) {
+            const bool historyRan = !gAppState.historyPool.ops.empty();
             RecordHistory();
+            RecordHistorySpill(historyRan);
             TilePoolsEnsureState(D3D12_RESOURCE_STATE_COMMON);
         }
         const D3D12_RESOURCE_BARRIER toSrc = CD3DX12_RESOURCE_BARRIER::Transition(
@@ -3390,6 +3479,19 @@ bool GraphicsHistoryResize(std::uint32_t slotCapacity) noexcept {
         ListExecuteAndWait();
     }
 
+    if (state.historyReadback) {
+        const D3D12_RANGE noWrite{.Begin = 0, .End = 0};
+        state.historyReadback->Unmap(0, &noWrite);
+        Release(state.historyReadback);
+        state.historyReadbackMapped = nullptr;
+        state.historyReadbackCapacity = 0;
+    }
+    if (state.historyUpload) {
+        state.historyUpload->Unmap(0, nullptr);
+        Release(state.historyUpload);
+        state.historyUploadMapped = nullptr;
+        state.historyUploadCapacity = 0;
+    }
     Release(state.historyStore);
     Release(state.historyOps);
     state.historyStore = newStore;
@@ -3397,6 +3499,10 @@ bool GraphicsHistoryResize(std::uint32_t slotCapacity) noexcept {
     state.historyOpsMapped = static_cast<HistoryGpuOp*>(mapped);
     state.historySlotCapacity = slotCapacity;
     return true;
+}
+
+const std::byte* GraphicsHistoryReadbackMemory() noexcept {
+    return gGraphicsState.historyReadbackMapped;
 }
 
 bool GraphicsHistoryDownload(std::span<const std::uint32_t> slots, std::span<std::byte> pixels) noexcept {
@@ -3408,8 +3514,8 @@ bool GraphicsHistoryDownload(std::span<const std::uint32_t> slots, std::span<std
     if (!state.historyStore || pixels.size() != slots.size() * kHistoryBlockBytes) {
         return false;
     }
-    const auto readback = TileBufferCreate(D3D12_HEAP_TYPE_READBACK, pixels.size());
-    if (!readback) {
+    if (!EnsureHistoryStaging(state.historyReadback, state.historyReadbackMapped, state.historyReadbackCapacity,
+                              D3D12_HEAP_TYPE_READBACK, pixels.size())) {
         return false;
     }
     ListBeginAndWait();
@@ -3424,7 +3530,7 @@ bool GraphicsHistoryDownload(std::span<const std::uint32_t> slots, std::span<std
         D3D12_RESOURCE_STATE_COPY_SOURCE);
     state.list->ResourceBarrier(1, &toSrc);
     for (std::size_t i = 0; i < slots.size(); ++i) {
-        state.list->CopyBufferRegion(*readback, i * kHistoryBlockBytes, state.historyStore,
+        state.list->CopyBufferRegion(state.historyReadback, i * kHistoryBlockBytes, state.historyStore,
                                      std::size_t{slots[i]} * kHistoryBlockBytes, kHistoryBlockBytes);
     }
     const D3D12_RESOURCE_BARRIER toCommon = CD3DX12_RESOURCE_BARRIER::Transition(
@@ -3432,17 +3538,7 @@ bool GraphicsHistoryDownload(std::span<const std::uint32_t> slots, std::span<std
     state.list->ResourceBarrier(1, &toCommon);
     ListExecuteAndWait();
 
-    void* mapped = nullptr;
-    const D3D12_RANGE read{.Begin = 0, .End = pixels.size()};
-    if (const HRESULT hr = (*readback)->Map(0, &read, &mapped); FAILED(hr)) {
-        LogHresult("ID3D12Resource::Map (historyDownload)", hr);
-        (*readback)->Release();
-        return false;
-    }
-    std::memcpy(pixels.data(), mapped, pixels.size());
-    const D3D12_RANGE noWrite{.Begin = 0, .End = 0};
-    (*readback)->Unmap(0, &noWrite);
-    (*readback)->Release();
+    std::memcpy(pixels.data(), state.historyReadbackMapped, pixels.size());
     return true;
 }
 
@@ -3455,33 +3551,24 @@ bool GraphicsHistoryUpload(std::span<const std::uint32_t> slots, std::span<const
     if (!state.historyStore || pixels.size() != slots.size() * kHistoryBlockBytes) {
         return false;
     }
-    const auto upload = TileBufferCreate(D3D12_HEAP_TYPE_UPLOAD, pixels.size());
-    if (!upload) {
+    if (!EnsureHistoryStaging(state.historyUpload, state.historyUploadMapped, state.historyUploadCapacity,
+                              D3D12_HEAP_TYPE_UPLOAD, pixels.size())) {
         return false;
     }
-    void* mapped = nullptr;
-    const D3D12_RANGE noRead{.Begin = 0, .End = 0};
-    if (const HRESULT hr = (*upload)->Map(0, &noRead, &mapped); FAILED(hr)) {
-        LogHresult("ID3D12Resource::Map (historyUpload)", hr);
-        (*upload)->Release();
-        return false;
-    }
-    std::memcpy(mapped, pixels.data(), pixels.size());
-    (*upload)->Unmap(0, nullptr);
+    std::memcpy(state.historyUploadMapped, pixels.data(), pixels.size());
 
     ListBeginAndWait();
     const D3D12_RESOURCE_BARRIER toDst = CD3DX12_RESOURCE_BARRIER::Transition(
         state.historyStore, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
     state.list->ResourceBarrier(1, &toDst);
     for (std::size_t i = 0; i < slots.size(); ++i) {
-        state.list->CopyBufferRegion(state.historyStore, std::size_t{slots[i]} * kHistoryBlockBytes, *upload,
-                                     i * kHistoryBlockBytes, kHistoryBlockBytes);
+        state.list->CopyBufferRegion(state.historyStore, std::size_t{slots[i]} * kHistoryBlockBytes,
+                                     state.historyUpload, i * kHistoryBlockBytes, kHistoryBlockBytes);
     }
     const D3D12_RESOURCE_BARRIER toCommon = CD3DX12_RESOURCE_BARRIER::Transition(
         state.historyStore, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
     state.list->ResourceBarrier(1, &toCommon);
     ListExecuteAndWait();
-    (*upload)->Release();
     return true;
 }
 

@@ -125,6 +125,12 @@ struct GraphicsState {
     ID3D12Resource* historyOps;                  // upload heap, `historySlotCapacity` ops per frame in flight
     HistoryGpuOp* historyOpsMapped;
     std::uint32_t historySlotCapacity;           // current GPU historyStore capacity in 4 KiB slots
+    ID3D12Resource* historyReadback;             // persistently mapped readback buffer for history spills/downloads
+    std::byte* historyReadbackMapped;
+    std::size_t historyReadbackCapacity;
+    ID3D12Resource* historyUpload;               // persistently mapped upload buffer for history reloads
+    std::byte* historyUploadMapped;
+    std::size_t historyUploadCapacity;
     ID3D12Resource* strokeDabs;                  // upload heap, kStrokeDabMax dabs per frame in flight
     StrokeDab* strokeDabsMapped;
     ID3D12Resource* strokeBrush;                 // upload heap, one Brush cbuffer per frame in flight

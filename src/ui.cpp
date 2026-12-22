@@ -4817,6 +4817,12 @@ void SettingsWindow(Window window) noexcept {
         gAppState.tileTransferSlots = static_cast<TileTransferSlot>(transferSlots);
     }
     ImGui::SetItemTooltip("%s", TextGet(Text::TileTransferSlotsTip));
+    int uploadsPerFrame = static_cast<int>(gAppState.tileUploadsPerFrame);
+    if (ImGui::SliderInt(TextLabel(Text::TileUploadsPerFrame), &uploadsPerFrame, 1,
+                         static_cast<int>(kTileTransferSlotsMax), "%d", ImGuiSliderFlags_AlwaysClamp)) {
+        gAppState.tileUploadsPerFrame = static_cast<TileTransferSlot>(uploadsPerFrame);
+    }
+    ImGui::SetItemTooltip("%s", TextGet(Text::TileUploadsPerFrameTip));
     // In percent, as the view panel shows the zoom.
     constexpr ImGuiSliderFlags kZoomFlags = ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp;
     ImGui::Checkbox(TextLabel(Text::ZoomDefaultTargetDpi), &gAppState.zoomDefaultTargetDpi);

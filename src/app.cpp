@@ -1,4 +1,6 @@
 #include "midori/app.hpp"
+
+#include "midori/arena.hpp"
 #include "midori/embed/round_mdsl.h"
 #include "midori/graphics.hpp"
 #include "midori/history.hpp"
@@ -1655,8 +1657,8 @@ struct CanvasPoint {
     const auto tileOf = [](double pos) {
         return static_cast<std::int64_t>(std::floor(pos / kTileSize));
     };
-    return static_cast<std::size_t>((tileOf(bounds.maxX) - tileOf(bounds.minX) + 1)
-                                    * (tileOf(bounds.maxY) - tileOf(bounds.minY) + 1));
+    return static_cast<std::size_t>((tileOf(bounds.maxX + 1.0) - tileOf(bounds.minX - 1.0) + 1)
+                                    * (tileOf(bounds.maxY + 1.0) - tileOf(bounds.minY - 1.0) + 1));
 }
 
 // `a` after `b`.
@@ -7006,6 +7008,7 @@ void ActionEnd(ActionId action) noexcept {
     if (streaming || GraphicsTileAtlasPending() || GraphicsSelectionAtlasPending() || app.paste.canvas != kCanvasInvalid
         || app.exporting.canvas != kCanvasInvalid
         || !app.exportQueue.empty() || !app.historyPool.ops.empty()
+        || app.historyPool.spill.stage != HistorySpillStage::Idle
         || std::ranges::any_of(app.tools.shaders,
                                [](const ToolShader& shader) { return shader.compiling || shader.ready; })
         || (stroke.canvas != kCanvasInvalid
@@ -7158,6 +7161,7 @@ void RecoveredOpen(Window window, const RecoveredFile& file) noexcept {
 
 Result<void> AppInit(AppInitInfo initInfo) noexcept {
     ZoneScopedN("AppInit");
+    static_cast<void>(ArenaInit(gFrameArena));
     MIDORI_LOG_INFO("{} v{} {}-{} {}", MIDORI_NAME, MIDORI_VERSION_STRING, MIDORI_COMPILER, MIDORI_ARCHITECTURE,
                     MIDORI_PROFILE);
 
@@ -7180,6 +7184,7 @@ Result<void> AppInit(AppInitInfo initInfo) noexcept {
         gAppState.historyVramBudgetMb = preferences->historyVramBudgetMb;
         gAppState.historyDiskBudgetMb = preferences->historyDiskBudgetMb;
         gAppState.tileTransferSlots = preferences->tileTransferSlots;
+        gAppState.tileUploadsPerFrame = preferences->tileUploadsPerFrame;
         gAppState.transfers.count = preferences->tileTransferSlots;
         gAppState.transparentWindow = preferences->transparentWindow;
         gAppState.transparentWindowActive = preferences->transparentWindow;
@@ -7501,6 +7506,7 @@ void AppRequestFrames(bool streaming) noexcept {
 
 Result<void> AppUpdate() noexcept {
     ZoneScopedN("AppUpdate");
+    ArenaReset(gFrameArena);
     // A limit changed in the settings may leave a view past it.
     for (CanvasViewState& view : gAppState.canvasViews) {
         if (view.id != kCanvasViewInvalid) {
@@ -7611,6 +7617,7 @@ void AppTerminate() noexcept {
         .historyVramBudgetMb = gAppState.historyVramBudgetMb,
         .historyDiskBudgetMb = gAppState.historyDiskBudgetMb,
         .tileTransferSlots = gAppState.tileTransferSlots,
+        .tileUploadsPerFrame = gAppState.tileUploadsPerFrame,
         .zoomDefault = gAppState.zoomDefault,
         .zoomDefaultTargetDpi = gAppState.zoomDefaultTargetDpi,
         .zoomMin = gAppState.zoomMin,
@@ -7642,6 +7649,7 @@ void AppTerminate() noexcept {
     }
     HistoryPoolShutdown();
     JobsTerminate();
+    ArenaDestroy(gFrameArena);
 }
 
 Result<void> AppCanvasNew(Window window) noexcept {

@@ -413,6 +413,7 @@ struct AppState {
     std::uint32_t historyVramBudgetMb{kHistoryVramBudgetDefaultMb}; // user VRAM budget for undo/redo history store (MiB)
     std::uint32_t historyDiskBudgetMb{kHistoryDiskBudgetDefaultMb}; // user QOI disk spill budget for undo/redo (MiB)
     TileTransferSlot tileTransferSlots{kTileTransferSlotsDefault}; // preference: transfer ring slots (restart required)
+    TileTransferSlot tileUploadsPerFrame{16};                      // max GPU tile uploads per frame (DIRECT + COPY)
     std::uint32_t gpuVramMb{};                                  // detected dedicated GPU VRAM in MiB (0 if unknown)
     std::uint32_t systemRamMb{};                                // detected system physical RAM in MiB (0 if unknown)
     bool transparentWindow{false};                     // preference: DirectComposition alpha window (restart required)

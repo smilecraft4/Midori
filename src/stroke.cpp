@@ -1206,6 +1206,8 @@ void StrokeBegin(const StrokeBeginInfo& beginInfo) noexcept {
     stroke.liquifyDabs.clear();
     stroke.transform = {};
     stroke.transformApplied = {};
+    stroke.warp = {};
+    stroke.warpApplied = {};
     stroke.transformDirty = false;
     stroke.colorAdjust = {};
     stroke.ended = false;
@@ -1235,6 +1237,10 @@ void StrokeBegin(const StrokeBeginInfo& beginInfo) noexcept {
         const auto tileOf = [](double pos) {
             return static_cast<TileAxis>(std::floor(pos / kTileSize));
         };
+        const TileAxis minTileX = tileOf(source.minX - 1.0);
+        const TileAxis maxTileX = tileOf(source.maxX + 1.0);
+        const TileAxis minTileY = tileOf(source.minY - 1.0);
+        const TileAxis maxTileY = tileOf(source.maxY + 1.0);
         const bool includeSelection = stroke.shape == StrokeShape::Transform;
         std::vector<TileKey> lifted;
         for (const TileState& tile : canvas.tiles) {
@@ -1242,8 +1248,8 @@ void StrokeBegin(const StrokeBeginInfo& beginInfo) noexcept {
             const TileGridPos gridPos = TileKeyGridPos(tile.key);
             const bool isTarget = std::ranges::contains(stroke.layers, layer);
             if ((isTarget || (includeSelection && layer == canvas.selection)) && TileKeyMip(tile.key) == 0
-                && gridPos.x >= tileOf(source.minX) && gridPos.x <= tileOf(source.maxX)
-                && gridPos.y >= tileOf(source.minY) && gridPos.y <= tileOf(source.maxY)) {
+                && gridPos.x >= minTileX && gridPos.x <= maxTileX
+                && gridPos.y >= minTileY && gridPos.y <= maxTileY) {
                 lifted.push_back(tile.key);
             }
         }

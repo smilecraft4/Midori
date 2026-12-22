@@ -121,5 +121,7 @@ constexpr SelectionPage kSelectionAtlasDebugRows =
 // Waits for GPU, then uploads `pixels` (4 KiB per slot) into `slots` of the GPU history store.
 [[nodiscard]] bool GraphicsHistoryUpload(std::span<const std::uint32_t> slots,
                                          std::span<const std::byte> pixels) noexcept;
+// Persistently mapped readback memory filled by async RecordHistorySpill() once its fence completes.
+[[nodiscard]] const std::byte* GraphicsHistoryReadbackMemory() noexcept;
 
 } // namespace Midori
